@@ -1,18 +1,29 @@
 #!/usr/bin/env python3
 """Load the cleaned ski data into a local PostGIS database.
 
-Reads <data-dir>/out/ski_nature_merged.gpkg (the output of merge_features.py, never
-changed) and writes a PostgreSQL database, by default one named "skiing":
+Reads <data-dir>/out/ski_nature_merged.gpkg (the output of merge_features.py) and, when
+they exist, <data-dir>/out/ski_elevation.gpkg (elevation.py) and <data-dir>/dem/
+dem_index.gpkg (download_dem.py); none are changed. Writes a PostgreSQL database, by
+default one named "skiing":
 
-    osm schema   one table per GeoPackage layer (points, lines, multilinestrings,
-                 multipolygons, other_relations) with the same fids and columns, plus
-                 load_info, one row describing what was loaded. other_tags and
-                 merge_conflicts are jsonb and merged_ids is a text array.
-    ski schema   views over those tables: runs, run_areas, run_routes, lifts, resorts.
+    osm schema      one table per GeoPackage layer (points, lines, multilinestrings,
+                    multipolygons, other_relations) with the same fids and columns, plus
+                    load_info, one row describing what was loaded. other_tags and
+                    merge_conflicts are jsonb and merged_ids is a text array.
+    terrain schema  way_elevation (one row per ski way, keyed by layer + osm_key),
+                    way_profiles (3D lines) and dem_tiles (the DEM cells used).
+    ski schema      views over those tables: runs, run_areas, run_routes, lifts, resorts,
+                    with elevation columns joined from terrain.way_elevation (NULL when
+                    there is no elevation data).
 
-The load builds everything in a staging schema (osm_new), then swaps it in for osm in one
-transaction, so a failed or interrupted load leaves the previous database as it was. The
-swap replaces the osm schema and the views above. It deliberately doesn't cascade: if you
+If ski_elevation.gpkg is missing the load goes ahead without terrain data, with a warning.
+If it was built from a different ski_nature_merged.gpkg the load stops: run elevation.py
+first.
+
+The load builds everything in staging schemas (osm_new, terrain_new), then swaps them in
+for osm and terrain in one transaction, so a failed or interrupted load leaves the
+previous database as it was. The swap replaces the osm and terrain schemas and the views
+above. It deliberately doesn't cascade: if you
 add your own view or foreign key that depends on them, the swap fails instead of silently
 deleting it. Keep your own tables in another schema.
 
@@ -46,9 +57,17 @@ from pathlib import Path
 from common import DEFAULT_DATA_DIR, connect_ro, log, read_json, setup_logging
 
 INPUT_NAME = "ski_nature_merged.gpkg"
+ELEVATION_NAME = "ski_elevation.gpkg"
 DEFAULT_DBNAME = "skiing"
-# Where a load is built before it replaces the live "osm" schema.
+# Where a load is built before it replaces the live "osm" and "terrain" schemas.
 STAGING = "osm_new"
+TERRAIN_STAGING = "terrain_new"
+# terrain tables: name -> (source file key, GeoPackage layer, PostGIS geometry type or None).
+TERRAIN_TABLES = {
+    "way_elevation": ("elevation", "way_elevation", None),
+    "way_profiles": ("elevation", "way_profiles", "MULTILINESTRINGZ"),
+    "dem_tiles": ("dem_index", "tiles", "MULTIPOLYGON"),
+}
 
 # GeoPackage layer -> PostGIS geometry type. The lines layer mixes LineString and
 # MultiLineString (merged lines), so it takes any geometry type.
@@ -73,50 +92,80 @@ LIFT_TYPES = ["cable_car", "gondola", "mixed_lift", "chair_lift", "drag_lift", "
               "j-bar", "platter", "rope_tow", "magic_carpet"]
 
 # piste:type can list several uses ("downhill;sled"), so match any one of them.
-IS_DOWNHILL = "'downhill' = ANY (string_to_array(replace(piste_type, ' ', ''), ';'))"
+IS_DOWNHILL = "'downhill' = ANY (string_to_array(replace(t.piste_type, ' ', ''), ';'))"
 
-# Views over the loaded tables: name -> SELECT. Lengths and areas are measured on the
-# WGS84 ellipsoid.
-VIEWS = {
+# The OSM object each row stands for, as in terrain.way_elevation.osm_key ("w123", "r456").
+OSM_KEY = {
+    "lines": "'w' || t.osm_id",
+    "multilinestrings": "'r' || t.osm_id",
+    "multipolygons": "CASE WHEN t.osm_id IS NOT NULL THEN 'r' || t.osm_id ELSE 'w' || t.osm_way_id END",
+}
+# Elevation columns each view gets from terrain.way_elevation, and their SQL types.
+LINE_ELEVATION = {"ele_start": "float8", "ele_end": "float8", "ele_min": "float8", "ele_max": "float8",
+                  "drop_m": "float8", "ascent_m": "float8", "descent_m": "float8", "avg_grade_pct": "float8",
+                  "max_grade_pct": "float8", "dem_res_m": "float8", "flags": "text"}
+AREA_ELEVATION = {"ele_min": "float8", "ele_max": "float8", "ele_mean": "float8", "dem_res_m": "float8",
+                  "flags": "text"}
+
+# Views over the loaded tables: name -> (layer, elevation columns, select list, WHERE).
+# Lengths and areas are measured on the WGS84 ellipsoid.
+VIEW_PARTS = {
     # Run centerlines.
-    "runs": f"""
-        SELECT fid, osm_id, coalesce(name, piste_name) AS name,
-               piste_difficulty AS difficulty, piste_grooming AS grooming,
-               piste_oneway AS oneway, gladed,
-               ST_Length(geom::geography) AS length_m,
-               merged_ids, other_tags AS tags, geom
-        FROM osm.lines
-        WHERE {IS_DOWNHILL}""",
+    "runs": ("lines", LINE_ELEVATION, """t.fid, t.osm_id, coalesce(t.name, t.piste_name) AS name,
+               t.piste_difficulty AS difficulty, t.piste_grooming AS grooming,
+               t.piste_oneway AS oneway, t.gladed,
+               ST_Length(t.geom::geography) AS length_m,
+               t.merged_ids, t.other_tags AS tags""", IS_DOWNHILL),
     # Runs mapped as areas. Kept apart from the centerlines, not linked to them.
-    "run_areas": f"""
-        SELECT fid, osm_id, osm_way_id, coalesce(name, piste_name) AS name,
-               piste_difficulty AS difficulty, piste_grooming AS grooming, gladed,
-               ST_Area(geom::geography) AS area_m2,
-               merged_ids, other_tags AS tags, geom
-        FROM osm.multipolygons
-        WHERE {IS_DOWNHILL}""",
+    "run_areas": ("multipolygons", AREA_ELEVATION, """t.fid, t.osm_id, t.osm_way_id,
+               coalesce(t.name, t.piste_name) AS name,
+               t.piste_difficulty AS difficulty, t.piste_grooming AS grooming, t.gladed,
+               ST_Area(t.geom::geography) AS area_m2,
+               t.merged_ids, t.other_tags AS tags""", IS_DOWNHILL),
     # Downhill route relations that weren't merged into their ways. They can overlap
     # rows in ski.runs, so they are not part of that view.
-    "run_routes": f"""
-        SELECT fid, osm_id, coalesce(name, piste_name) AS name,
-               piste_difficulty AS difficulty,
-               merged_ids, other_tags AS tags, geom
-        FROM osm.multilinestrings
-        WHERE {IS_DOWNHILL}""",
-    "lifts": f"""
-        SELECT fid, osm_id, name, aerialway AS lift_type,
-               ST_Length(geom::geography) AS length_m,
-               merged_ids, other_tags AS tags, geom
-        FROM osm.lines
-        WHERE aerialway IN ({", ".join(f"'{t}'" for t in LIFT_TYPES)})""",
+    "run_routes": ("multilinestrings", LINE_ELEVATION, """t.fid, t.osm_id,
+               coalesce(t.name, t.piste_name) AS name, t.piste_difficulty AS difficulty,
+               t.merged_ids, t.other_tags AS tags""", IS_DOWNHILL),
+    "lifts": ("lines", LINE_ELEVATION, """t.fid, t.osm_id, t.name, t.aerialway AS lift_type,
+               ST_Length(t.geom::geography) AS length_m,
+               t.merged_ids, t.other_tags AS tags""",
+              "t.aerialway IN (" + ", ".join(f"'{x}'" for x in LIFT_TYPES) + ")"),
     # Ski area outlines. Not every real resort has one in OpenStreetMap.
-    "resorts": """
-        SELECT fid, osm_id, osm_way_id, name,
-               ST_Area(geom::geography) AS area_m2,
-               merged_ids, other_tags AS tags, geom
-        FROM osm.multipolygons
-        WHERE landuse = 'winter_sports'""",
+    "resorts": ("multipolygons", AREA_ELEVATION, """t.fid, t.osm_id, t.osm_way_id, t.name,
+               ST_Area(t.geom::geography) AS area_m2,
+               t.merged_ids, t.other_tags AS tags""", "t.landuse = 'winter_sports'"),
 }
+
+
+def views(terrain: bool) -> dict[str, str]:
+    """The ski views: name -> SELECT.
+
+    Args:
+        terrain: Join the elevation columns from terrain.way_elevation. Without terrain
+            data the same columns are there, all NULL, so the views keep one shape.
+
+    Returns:
+        The view queries.
+    """
+    out = {}
+    for name, (layer, elevation, columns, where) in VIEW_PARTS.items():
+        if terrain:
+            extra = [f"e.{c}" if c != "flags" else "e.flags AS elevation_flags" for c in elevation]
+            join = (f"LEFT JOIN terrain.way_elevation e ON e.layer = '{layer}' "
+                    f"AND e.osm_key = {OSM_KEY[layer]}")
+        else:
+            extra = [f"NULL::{typ} AS {c if c != 'flags' else 'elevation_flags'}" for c, typ in elevation.items()]
+            join = ""
+        out[name] = f"""
+        SELECT {columns},
+               {", ".join(extra)}, t.geom
+        FROM osm.{layer} t {join}
+        WHERE {where}"""
+    return out
+
+
+VIEWS = views(terrain=True)   # view names; main() builds the queries for the load at hand
 
 
 def find_tool(name: str) -> str:
@@ -203,14 +252,15 @@ def ensure_database(psql: str, dbname: str) -> None:
                       "CREATE EXTENSION IF NOT EXISTS pg_trgm;")
 
 
-def input_signature(gpkg: Path) -> dict:
+def input_signature(gpkg: Path, terrain: dict[str, Path] | None) -> dict:
     """Describe what a load would be built from, to tell whether it needs redoing.
 
     Args:
         gpkg: The input GeoPackage.
+        terrain: The terrain input files (see terrain_inputs), or None.
 
     Returns:
-        A dict with the input's path, size and modification time, and a hash of this
+        A dict with the inputs' paths, sizes and modification times, and a hash of this
         script.
     """
     stat = gpkg.stat()
@@ -218,8 +268,42 @@ def input_signature(gpkg: Path) -> dict:
         "source": str(gpkg.resolve()),
         "source_size": stat.st_size,
         "source_mtime_ns": stat.st_mtime_ns,
+        "terrain": {k: [str(f.resolve()), f.stat().st_size, f.stat().st_mtime_ns]
+                    for k, f in (terrain or {}).items()},
         "loader_hash": hashlib.md5(Path(__file__).read_bytes()).hexdigest(),
     }
+
+
+def terrain_inputs(data_dir: Path, gpkg: Path) -> dict[str, Path] | None:
+    """Find the elevation files to load, and check they match the merged GeoPackage.
+
+    Args:
+        data_dir: The data folder.
+        gpkg: The merged GeoPackage being loaded.
+
+    Returns:
+        {"elevation": ski_elevation.gpkg, "dem_index": dem_index.gpkg}, or None (with a
+        warning) if ski_elevation.gpkg doesn't exist.
+
+    Raises:
+        SystemExit: If ski_elevation.gpkg was built from a different merged GeoPackage, or
+            dem_index.gpkg is missing.
+    """
+    elevation = gpkg.with_name(ELEVATION_NAME)
+    if not elevation.exists():
+        log.warning("%s not found: loading without terrain data (run download_dem.py and "
+                    "elevation.py to add it)", elevation.name)
+        return None
+    built_from = (read_json(elevation.with_suffix(".json")) or {}).get("input") or {}
+    stat = gpkg.stat()
+    if (built_from.get("path") != str(gpkg.resolve()) or built_from.get("size") != stat.st_size
+            or built_from.get("mtime_ns") != stat.st_mtime_ns):
+        sys.exit(f"{elevation.name} was built from a different {gpkg.name}. "
+                 "Run elevation.py first (or delete it to load without terrain data).")
+    index = data_dir / "dem" / "dem_index.gpkg"
+    if not index.exists():
+        sys.exit(f"{index} not found. Run download_dem.py first.")
+    return {"elevation": elevation, "dem_index": index}
 
 
 def loaded_signature(psql: str, dbname: str) -> dict | None:
@@ -257,8 +341,9 @@ def select_for(gpkg: Path, layer: str) -> str:
     return f'SELECT {", ".join(parts)} FROM "{layer}"'
 
 
-def load_layer(psql: str, dbname: str, gpkg: Path, layer: str) -> None:
-    """Copy one GeoPackage layer into a table in the staging schema.
+def load_layer(psql: str, dbname: str, gpkg: Path, layer: str, table: str | None = None,
+               schema: str = STAGING, geometry_type: str | None = "", osm: bool = True) -> None:
+    """Copy one GeoPackage layer into a table in a staging schema.
 
     ogr2ogr writes a PostgreSQL dump to its output and psql reads it as it is written,
     so no dump file is stored on disk.
@@ -268,18 +353,27 @@ def load_layer(psql: str, dbname: str, gpkg: Path, layer: str) -> None:
         dbname: Name of the database.
         gpkg: The input GeoPackage.
         layer: Name of the layer.
+        table: Name of the table (default: the layer name).
+        schema: Staging schema to write into.
+        geometry_type: PostGIS geometry type; "" means LAYERS[layer], None means the layer
+            has no geometry.
+        osm: The layer is an OSM layer (other_tags and merge_conflicts become jsonb).
 
     Raises:
         SystemExit: If either program fails.
     """
-    json_columns = "other_tags=jsonb,merge_conflicts=jsonb"
+    geometry_type = LAYERS[layer] if geometry_type == "" else geometry_type
+    source = ["-sql", select_for(gpkg, layer)] if osm else [layer]
+    geometry = [] if geometry_type is None else [
+        "-nlt", geometry_type, "-a_srs", "EPSG:4326", "-lco", "GEOMETRY_NAME=geom", "-lco", "SPATIAL_INDEX=NONE"]
+    if geometry_type and geometry_type.endswith("Z"):
+        geometry += ["-dim", "XYZ"]
     export = [
-        "ogr2ogr", "-f", "PGDUMP", "/vsistdout/", str(gpkg),
-        "-sql", select_for(gpkg, layer), "-nln", layer, "-nlt", LAYERS[layer],
-        "-a_srs", "EPSG:4326", "-preserve_fid",
-        "-lco", f"SCHEMA={STAGING}", "-lco", "CREATE_SCHEMA=OFF",
-        "-lco", "DROP_TABLE=OFF", "-lco", "FID=fid", "-lco", "GEOMETRY_NAME=geom",
-        "-lco", "SPATIAL_INDEX=NONE", "-lco", f"COLUMN_TYPES={json_columns}",
+        "ogr2ogr", "-f", "PGDUMP", "/vsistdout/", str(gpkg), *source,
+        "-nln", table or layer, *geometry, "-preserve_fid",
+        "-lco", f"SCHEMA={schema}", "-lco", "CREATE_SCHEMA=OFF",
+        "-lco", "DROP_TABLE=OFF", "-lco", "FID=fid",
+        *(["-lco", "COLUMN_TYPES=other_tags=jsonb,merge_conflicts=jsonb"] if osm else []),
         "--config", "PG_USE_COPY", "YES",
     ]
     log.info("loading %s", layer)
@@ -347,7 +441,45 @@ def finish_staging(psql: str, dbname: str, gpkg: Path) -> dict[str, int]:
     return counts
 
 
-def swap_in(psql: str, dbname: str, signature: dict, counts: dict, merge_info: dict) -> None:
+def load_terrain(psql: str, dbname: str, terrain: dict[str, Path]) -> dict[str, int]:
+    """Load the elevation tables into the terrain staging schema, check and index them.
+
+    Args:
+        psql: Path to psql.
+        dbname: Name of the database.
+        terrain: The terrain input files (see terrain_inputs).
+
+    Returns:
+        The number of rows in each terrain table.
+
+    Raises:
+        SystemExit: If a table's row count differs from its GeoPackage layer.
+    """
+    sql(psql, dbname, f"SET client_min_messages = warning; "
+                      f"DROP SCHEMA IF EXISTS {TERRAIN_STAGING} CASCADE; CREATE SCHEMA {TERRAIN_STAGING};")
+    counts = {}
+    for table, (key, layer, geometry_type) in TERRAIN_TABLES.items():
+        load_layer(psql, dbname, terrain[key], layer, table=table, schema=TERRAIN_STAGING,
+                   geometry_type=geometry_type, osm=False)
+        with connect_ro(terrain[key]) as con:
+            expected = con.execute(f'SELECT count(*) FROM "{layer}"').fetchone()[0]
+        counts[table] = int(sql(psql, dbname, f"SELECT count(*) FROM {TERRAIN_STAGING}.{table};"))
+        if counts[table] != expected:
+            sys.exit(f"terrain.{table}: loaded {counts[table]:,} rows but the input has "
+                     f"{expected:,}. The live database is unchanged.")
+    t = TERRAIN_STAGING
+    sql(psql, dbname, "\n".join([
+        f"CREATE UNIQUE INDEX way_elevation_key ON {t}.way_elevation (layer, osm_key);",
+        f"CREATE INDEX way_profiles_key ON {t}.way_profiles (layer, osm_key);",
+        f"CREATE INDEX way_profiles_geom ON {t}.way_profiles USING gist (geom);",
+        f"CREATE INDEX dem_tiles_geom ON {t}.dem_tiles USING gist (geom);",
+        *[f"ANALYZE {t}.{table};" for table in TERRAIN_TABLES],
+    ]))
+    return counts
+
+
+def swap_in(psql: str, dbname: str, signature: dict, counts: dict, merge_info: dict,
+            terrain: bool) -> None:
     """Replace the live osm schema and ski views with the staged load.
 
     Runs as one transaction, so readers see either the old data or the new.
@@ -358,9 +490,12 @@ def swap_in(psql: str, dbname: str, signature: dict, counts: dict, merge_info: d
         signature: What this load was built from (see input_signature).
         counts: Rows per table.
         merge_info: Contents of ski_nature_merged.json, or {} if it is missing.
+        terrain: Whether terrain_new was loaded. Either way the old terrain schema goes,
+            so it can never be left over from a different load.
     """
     snapshot = merge_info.get("input_snapshot")
     old_tables = ", ".join(f"osm.{t}" for t in [*LAYERS, "load_info"])
+    old_terrain = ", ".join(f"terrain.{t}" for t in TERRAIN_TABLES)
     statements = [
         # Hides the "already exists, skipping" notices from the IF EXISTS statements.
         "SET client_min_messages = warning;",
@@ -376,7 +511,10 @@ def swap_in(psql: str, dbname: str, signature: dict, counts: dict, merge_info: d
         f"DROP TABLE IF EXISTS {old_tables};",
         "DROP SCHEMA IF EXISTS osm;",
         f"ALTER SCHEMA {STAGING} RENAME TO osm;",
-        *[f"CREATE VIEW ski.{name} AS {query};" for name, query in VIEWS.items()],
+        f"DROP TABLE IF EXISTS {old_terrain};",
+        "DROP SCHEMA IF EXISTS terrain;",
+        *([f"ALTER SCHEMA {TERRAIN_STAGING} RENAME TO terrain;"] if terrain else []),
+        *[f"CREATE VIEW ski.{name} AS {query};" for name, query in views(terrain).items()],
         "COMMIT;",
     ]
     sql(psql, dbname, "\n".join(statements))
@@ -408,8 +546,9 @@ def main() -> None:
     if ready.returncode:
         sys.exit("PostgreSQL isn't running. Start it: brew services start postgresql@18")
 
+    terrain = terrain_inputs(args.data_dir, gpkg)
     ensure_database(psql, args.dbname)
-    signature = input_signature(gpkg)
+    signature = input_signature(gpkg, terrain)
     if not args.force and loaded_signature(psql, args.dbname) == signature:
         log.info("database %s is already up to date", args.dbname)
         return
@@ -421,8 +560,10 @@ def main() -> None:
     for layer in LAYERS:
         load_layer(psql, args.dbname, gpkg, layer)
     counts = finish_staging(psql, args.dbname, gpkg)
+    if terrain:
+        counts |= {f"terrain.{k}": v for k, v in load_terrain(psql, args.dbname, terrain).items()}
     merge_info = read_json(gpkg.with_suffix(".json")) or {}
-    swap_in(psql, args.dbname, signature, counts, merge_info)
+    swap_in(psql, args.dbname, signature, counts, merge_info, terrain=bool(terrain))
 
     size = sql(psql, args.dbname,
                "SELECT pg_size_pretty(pg_database_size(current_database()));")
@@ -430,6 +571,8 @@ def main() -> None:
     for name in VIEWS:
         rows = int(sql(psql, args.dbname, f"SELECT count(*) FROM ski.{name};"))
         log.info("  ski.%-12s %9s rows", name, f"{rows:,}")
+    for table in TERRAIN_TABLES if terrain else []:
+        log.info("  terrain.%-14s %9s rows", table, f"{counts[f'terrain.{table}']:,}")
 
 
 if __name__ == "__main__":
