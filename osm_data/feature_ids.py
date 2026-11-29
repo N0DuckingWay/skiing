@@ -545,14 +545,26 @@ def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, resu
 # ---------------------------------------------------------------- reading
 
 def members_of(merged_ids, osm_id) -> tuple:
-    """List a row's OSM objects, the representative first.
+    """List the OpenStreetMap objects a run or lift is made of, the representative first.
+
+    A run or lift in the lines layer can be one OSM way, or several ways and relations that
+    merge_features.py joined into one feature. Each OSM object is written as a type letter
+    plus its OSM id: "w" for a way, "r" for a relation, "n" for a node (so "w4271938" is
+    way 4271938 on openstreetmap.org). These strings are the "members" that the matching
+    rules compare between loads, and they become the rows of registry.feature_members.
 
     Args:
-        merged_ids: The merged_ids column ("w1;w2;r3"), or None/NaN if not merged.
-        osm_id: The row's osm_id (a way id in the lines layer).
+        merged_ids: The merged_ids column written by merge_features.py: the members of a
+            merged feature separated by ";" ("w1;w2;r3"), the representative (the longest
+            piece, whose osm_id the row keeps) first. None or NaN if the row was never
+            merged.
+        osm_id: The row's own OSM id (a way id in the lines layer). Used only when
+            merged_ids is empty, because then the feature is that single way.
 
     Returns:
-        The members as a tuple of strings such as "w123".
+        The members as a tuple of strings such as "w123". The first is the representative,
+        which also names a new permanent id. A feature that was never merged has exactly
+        one member, "w<osm_id>".
     """
     if present(merged_ids) and str(merged_ids).strip():
         return tuple(m for m in str(merged_ids).split(";") if m)
