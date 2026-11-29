@@ -357,7 +357,25 @@ def match(new: list[NewFeature], old: list[OldFeature], taken: set) -> Result:
 
 
 def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, result: Result) -> None:
-    """Run the matching rules for one kind of feature. See match() and the module docs."""
+    """Match the new features of one kind to old ids and record the outcome.
+
+    Applies the rules in order (exact, overlap, history, name_shape, new); a feature or id
+    that an earlier rule has taken is not offered to a later one. Overlap also detects
+    splits and joins. A new feature that shares members with an old id but loses the
+    overlap contest gets a new id with split_from set (rule "split"). Old ids that lose
+    their members to a join become merged; active ids nothing matched are retired. See
+    the module docs for the rules in full.
+
+    Args:
+        news: The new features of a single kind.
+        olds: The registry ids of that same kind, in any status.
+        taken: Every id ever used. Ids minted here are added to it.
+        result: Filled in place. Assignments are appended in fid order, and merged or
+            retired old ids are appended to old_changes.
+
+    Returns:
+        None. The decisions are written to result.
+    """
     by_id = {o.feature_id: o for o in olds}
     length = {i: n.length_m for i, n in enumerate(news)}
     done: dict[int, Assignment] = {}
