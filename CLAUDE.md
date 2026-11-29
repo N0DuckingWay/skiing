@@ -24,7 +24,7 @@ This file must stay accurate. **Before finishing any task that changes the repo,
 - Facts derivable from code (every function name) don't belong here; record what is non-obvious: purpose, decisions, gotchas, how to run things.
 
 ## Status
-- Done: download Geofabrik US + Canada OSM extracts and keep them current; extract downhill runs; extract all features within 10 mi of any run; first cleaning pass (`clean_features.py`) keeping ski and nature features; second cleaning pass (`merge_features.py`) joining features split across several OSM objects. `ski_nature_merged.gpkg` is the current hand-off dataset for later stages; it is also loaded into a local PostGIS database (`load_database.py`).
+- Done: download Geofabrik US + Canada OSM extracts and keep them current; extract downhill runs; extract all features within 10 mi of any run; first cleaning pass (`clean_features.py`) keeping ski and nature features; second cleaning pass (`merge_features.py`) joining features split across several OSM objects. `ski_nature_merged.gpkg` is the current hand-off dataset for later stages; it is also loaded into a local PostGIS database (`load_database.py`), where every run and lift has a permanent `feature_id` (`feature_ids.py`, schema `registry`).
 - Not started: run difficulty/rating model, personalization, conditions data, routing, iOS app.
 
 ## Repository layout
@@ -39,8 +39,9 @@ osm_data/                      OSM data pipeline (all Python so far)
   clean_features.py            keep only ski and nature features
   merge_features.py            join features split across several OSM objects
   load_database.py             load the merged data into local PostGIS
+  feature_ids.py               permanent ids for runs and lifts (registry schema)
   check_outputs.py             sanity checks on filter output
-  tests/                       pytest suite (merge_features only so far)
+  tests/                       pytest suite (merge_features, feature_ids)
   osmconf.ini                  GDAL OSM driver config (project copy)
   data/                        GIT-IGNORED; multi-GB inputs and outputs
 scripts/check_claude_md.sh     Stop-hook helper (CLAUDE.md freshness reminder)
@@ -65,10 +66,10 @@ Geofabrik us + canada .osm.pbf  --download_osm.py-->  data/raw/
 data/raw  --filter_near_runs.py-->  data/out/{runs.*, zone_10mi.gpkg, near_runs.osm.pbf, features_near_runs.gpkg, manifest.json}
 features_near_runs.gpkg  --clean_features.py-->  data/out/{ski_nature.gpkg, ski_nature.json}
 ski_nature.gpkg + near_runs.osm.pbf  --merge_features.py-->  data/out/{ski_nature_merged.gpkg, ski_nature_merged.json, merge_*.csv, merge_review.html}
-ski_nature_merged.gpkg  --load_database.py-->  PostGIS database "skiing" (schemas osm, ski)
+ski_nature_merged.gpkg  --load_database.py (+ feature_ids.py)-->  PostGIS database "skiing" (schemas osm, ski, registry) + data/out/feature_ids_review.{csv,html}
 data/out  --check_outputs.py-->  PASS/FAIL report (filter outputs only)
 ```
-`osm_id` / `osm_way_id` is the only id that is stable across files; `fid` is a row number within one GeoPackage. `input_snapshot` (the OSM snapshot time) is copied into every manifest.
+`osm_id` / `osm_way_id` is the only OSM id that is stable across files; `fid` is a row number within one GeoPackage. For anything that can't be regenerated (user data, history, app references) use the registry's `feature_id`, which survives reloads and OSM splits/merges/redraws. `input_snapshot` (the OSM snapshot time) is copied into every manifest.
 
 ### `download_osm.py`
 - Downloads `north-america/us` and `north-america/canada` from Geofabrik, verified against `.md5`, resumable via `.part` files.
@@ -105,12 +106,21 @@ data/out  --check_outputs.py-->  PASS/FAIL report (filter outputs only)
 - Tests: `python -m pytest osm_data/tests`.
 
 ### `load_database.py`
-- Loads `ski_nature_merged.gpkg` into PostGIS: schema `osm` (one table per layer, same fids; `load_info`) and views in schema `ski` (`runs`, `run_areas`, `run_routes`, `lifts`, `resorts`). Later stages should query these. View definitions (including which `aerialway` values count as lifts) are `VIEWS`/`LIFT_TYPES` in the script.
-- Changes no features, so needs no review output.
+- Loads `ski_nature_merged.gpkg` into PostGIS: schema `osm` (one table per layer, same fids; `load_info`; `feature_ids` = this load's fid -> permanent id) and views in schema `ski` (`runs`, `run_areas`, `run_routes`, `lifts`, `resorts`; `runs` and `lifts` carry `feature_id`). Later stages should query these. View definitions (including which `aerialway` values count as lifts) are `VIEWS`/`LIFT_TYPES` in the script.
+- Changes no features. Between staging and the swap it calls `feature_ids.assign()`; the registry updates run inside the swap transaction, and `feature_ids_review.*` is written after.
 - Builds in schema `osm_new`, then swaps in one transaction. No `CASCADE`: outside objects depending on `osm` tables or `ski` views make the swap fail by design. Put app/ratings tables in their own schema; fids are not permanent keys.
 - Gotchas: conda GDAL has no live PostgreSQL driver, so `ogr2ogr -f PGDUMP` is piped into `psql`. `other_tags` is converted from JSON5 to `jsonb` with SQLite `json()` on export. Quote `"natural"` in SQL.
-- Skips if input size/mtime and the script's hash match `osm.load_info` (so any edit to the script triggers a reload).
+- Skips if input size/mtime and the hash of `load_database.py` + `feature_ids.py` match `osm.load_info` (so any edit to either triggers a reload).
 - Flags: `--data-dir`, `--input`, `--dbname`, `--force`.
+
+### `feature_ids.py`
+- Permanent ids for runs and lifts, kept in schema `registry` (created idempotently by the loader, never dropped): `features` (id, kind, status active/retired/merged, name, detail, first/last snapshot, `merged_into`, `split_from`, `last_geom`), `feature_members` (OSM objects per id with first/last snapshot; NULL last = current), `match_log` (every decision of every load).
+- Ids are the representative OSM id the feature first appeared with (`w4271938`), suffixed `-2`, `-3` if ever used before; never reused, never changed, so don't parse them as OSM ids.
+- Matching per kind (runs never match lifts), first rule wins: exact member set -> overlap (shared members >= `MIN_OVERLAP` 50% of the larger member set; split: id to the piece sharing most, ties to the longer; join: the id sharing most) -> history (same 50% against the members the id had at any one earlier load, read from `match_log`; members it still has don't count; revives retired ids) -> name_shape (same name via `merge_features.compare_names`, same lift type, Hausdorff <= `SHAPE_MATCH_M` 30 m) -> new. Unmatched active ids are retired.
+- Split/join lineage is recorded separately from keeping the id, from all shared members: `split_from` if >= 50% of the new feature's own members came from the old id; `merged` + `merged_into` if >= 50% of an unmatched old id's members are in one new feature. Don't filter weak pairs before this step, or saved data loses its trail.
+- `match()` is pure (tested in `tests/test_feature_ids.py`); reading/writing is separate. A line that is both a lift and a run counts as a lift.
+- Review output: `out/feature_ids_review.csv`/`.html`, every non-exact decision with OSM links before/after (first load: a sample only).
+- `--report` (with `--data-dir`, `--input`, `--dbname`) prints what the next load would decide; writes nothing.
 
 ### `check_outputs.py`
 - Checks: counts, known resorts have runs, zone covers runs, zone edge distance, sampled exactness, pass-2 areas present, state polygons, `osmium check-refs`.
@@ -136,7 +146,7 @@ Project copy of GDAL's OSM config: more closed-way polygon keys, ski and land-co
 - Scripts are re-runnable and idempotent: skip when output is newer than input; write via `tmp_` file then rename; clean intermediates.
 - Docs live next to code: update `osm_data/README.md` whenever behavior, flags or outputs change.
 - Never commit data (`*.osm.pbf`, `osm_data/data/`, indexes) or credentials (`proxyinfo.txt`).
-- Tests: `python -m pytest osm_data/tests` (merge_features only). `check_outputs.py` validates the filter outputs; cleaning steps are checked by hand through their review files. The database loader has no automated tests.
+- Tests: `python -m pytest osm_data/tests` (merge_features, feature_ids matching). `check_outputs.py` validates the filter outputs; cleaning steps and id changes are checked by hand through their review files. The database loading itself has no automated tests.
 
 ## CI and GitHub
 - Default branch on GitHub (`N0DuckingWay/skiing`): `main`; open PRs against it. `ci.yml` runs on pushes to `main` and on PRs, with a size gate for PRs (PRs touching one file and 50 or fewer changed lines, clean merges of `main`, and workflow-only PRs skip).
