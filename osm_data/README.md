@@ -284,7 +284,7 @@ Every run and lift gets a `feature_id` that stays the same across reloads, even 
 
 **How each load matches features to ids** (runs only to runs, lifts only to lifts), in this order:
 1. **exact:** the same OSM objects as the id's current members. Almost every feature on a reload.
-2. **overlap:** shares some current members.
+2. **overlap:** shares at least 50% of current members (`MIN_OVERLAP`): shared members divided by the larger of the two member counts. A weaker overlap is not a match; the feature falls through to the later rules, and the old id is retired if nothing else claims it.
    - When a feature split, its id goes to the piece sharing the most members (ties: the longer one), and the other pieces get new ids with `split_from` set (decision `split`).
    - When features were joined, the result keeps the id it shares the most with, and the other ids become `merged`, with `merged_into` set.
 3. **history:** shares a former member, such as a way that was deleted and restored. A retired feature that matches this way comes back.

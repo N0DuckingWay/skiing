@@ -20,7 +20,8 @@ same transaction as the swap (apply_statements), so a failed load changes nothin
 
 Each run or lift in the new data is matched to an existing id by these rules, in order:
     exact       the same set of OSM objects as the id's current members.
-    overlap     shares current members. When an old feature split, its id goes to the
+    overlap     shares at least MIN_OVERLAP (50%) of current members, counted against the
+                larger of the two member sets. When an old feature split, its id goes to the
                 piece sharing the most members (ties: the longer piece) and the other
                 pieces get new ids with split_from set. When old features were joined, the
                 new feature keeps the id it shares the most with and the others become
@@ -78,6 +79,9 @@ KINDS = ("run", "lift")
 # How far (metres, on the ground) a redrawn feature may lie from its old shape: every
 # point of each must be this close to the other (Hausdorff distance).
 SHAPE_MATCH_M = 30.0
+# Smallest share of members an old and a new feature must have in common to match by
+# overlap: shared members / the larger of the two member counts.
+MIN_OVERLAP = 0.5
 # Rows of the review file on the first load, when every feature is new.
 BOOTSTRAP_SAMPLE = 200
 # OSM type letters used in merged_ids and member lists.
@@ -397,6 +401,9 @@ def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, resu
         for m in n.member_set:
             for oid in holder.get(m, ()):
                 shared[(i, oid)] += 1
+    # Weak overlaps (under MIN_OVERLAP of the larger side) are not matches at all.
+    shared = {(i, oid): c for (i, oid), c in shared.items()
+              if c / max(len(news[i].member_set), len(by_id[oid].current)) >= MIN_OVERLAP}
     per_new, per_old = defaultdict(dict), defaultdict(dict)
     for (i, oid), c in shared.items():
         per_new[i][oid] = c

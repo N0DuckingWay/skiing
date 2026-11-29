@@ -105,10 +105,22 @@ def test_split_gives_id_to_longer_piece_and_suffixes_the_clash():
 
 
 def test_merge_keeps_id_sharing_most_and_marks_the_other_merged():
-    olds = [old("w6002400", "w6002400", "w6002401"), old("w6002417", "w6002417")]
-    r = run_match([new(1, "w6002400", "w6002401", "w6002417", name="Ridge Run")], olds)
+    # Each old id is half of the joined feature, so both pass the 50% share; the tie goes
+    # to the lower id.
+    olds = [old("w6002400", "w6002400", "w6002401"), old("w6002417", "w6002417", "w6002418")]
+    r = run_match([new(1, "w6002400", "w6002401", "w6002417", "w6002418", name="Ridge Run")], olds)
     assert ids(r) == {1: ("w6002400", "overlap")}
     assert changes(r) == {"w6002417": ("merged", "w6002400")}
+
+
+def test_overlap_needs_half_the_larger_member_set():
+    """One shared member out of ten is not a match; five out of ten is."""
+    members = [f"w{n}" for n in range(100, 110)]
+    weak = run_match([new(1, "w100", name="Other")], [old("w100", *members)])
+    assert ids(weak)[1][1] != "overlap"
+    assert changes(weak) == {"w100": ("retired", None)}
+    half = run_match([new(1, *members[:5], name="Other")], [old("w100", *members)])
+    assert ids(half) == {1: ("w100", "overlap")}
 
 
 def test_missing_feature_is_retired():
