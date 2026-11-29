@@ -24,8 +24,10 @@ Each run or lift in the new data is matched to an existing id by these rules, in
                 larger of the two member sets. When an old feature split, its id goes to the
                 piece sharing the most members (ties: the longer piece). When old features
                 were joined, the new feature keeps the id it shares the most with.
-    history     shares a past member of an active or retired feature (a way that was
-                restored, for example). A retired feature that matches comes back.
+    history     shares at least MIN_OVERLAP of the members an active or retired feature had
+                at some earlier load, counted against the larger of the two member sets (a
+                way that was restored, for example). Members it still has don't count:
+                overlap has already judged those. A retired feature that matches comes back.
     name_shape  none of the above, but the same name (spelling rules of merge_features.py),
                 the same lift type for lifts, and every point within SHAPE_MATCH_M of the
                 old shape: a feature that was drawn again.
@@ -85,7 +87,8 @@ KINDS = ("run", "lift")
 # point of each must be this close to the other (Hausdorff distance).
 SHAPE_MATCH_M = 30.0
 # Smallest share of members an old and a new feature must have in common to match by
-# overlap: shared members / the larger of the two member counts. Also the smallest share of
+# overlap or history: shared members / the larger of the two member counts. For history
+# the old count is the members the id had at one earlier load. Also the smallest share of
 # a piece's own members for split_from, and of an old id's members for merged_into.
 MIN_OVERLAP = 0.5
 # Rows of the review file on the first load, when every feature is new.
@@ -202,7 +205,8 @@ class OldFeature:
         kind: "run" or "lift".
         status: "active", "retired" or "merged".
         current: Its current members ("w123"); empty unless active.
-        past: Members it had before.
+        earlier: The member sets it had at earlier loads, in any order. May include the
+            current one.
         name: Last known name, or None.
         detail: Last known difficulty or lift type, or None.
         geom: Last known shape (EPSG:4326), or None.
@@ -212,10 +216,19 @@ class OldFeature:
     kind: str
     status: str
     current: frozenset
-    past: frozenset = frozenset()
+    earlier: tuple = ()
     name: str | None = None
     detail: str | None = None
     geom: object = None
+
+    @property
+    def past(self) -> frozenset:
+        """Every member it ever had and doesn't have now.
+
+        Returns:
+            The members.
+        """
+        return frozenset().union(*self.earlier) - self.current
 
 
 @dataclass
@@ -472,20 +485,22 @@ def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, resu
 
     mark_merged()
 
-    # 3. history: past members of ids still free (active or retired). A member that left and
-    # came back is both past and current; overlap has already judged it for an active id.
+    # 3. history: ids still free (active or retired) that had at least MIN_OVERLAP of these
+    # members at some earlier load. Members an id has now don't count (see past).
     free = [o for o in olds if o.feature_id not in used and o.status in ("active", "retired")]
     past_holder = defaultdict(list)
     for o in free:
-        for m in o.past - o.current:
+        for m in o.past:
             past_holder[m].append(o.feature_id)
     hist: dict[tuple[int, str], int] = defaultdict(int)
     for i, n in enumerate(news):
         if i in done or i in settled:
             continue
-        for m in n.member_set:
-            for oid in past_holder.get(m, ()):
-                hist[(i, oid)] += 1
+        for oid in {oid for m in n.member_set for oid in past_holder.get(m, ())}:
+            for had in by_id[oid].earlier:
+                c = len((n.member_set & had) - by_id[oid].current)
+                if c / max(len(n.member_set), len(had)) >= MIN_OVERLAP:
+                    hist[(i, oid)] = max(hist[(i, oid)], c)
     for i, oid, _ in _greedy(hist, length):
         o = by_id[oid]
         take(i, o, "history", "came back" if o.status == "retired" else "")
@@ -634,7 +649,11 @@ def copy_out(psql_cmd: list[str], query: str) -> list[list[str]]:
 
 
 def read_registry(psql_cmd: list[str]) -> tuple[list[OldFeature], set]:
-    """Read every id in the registry with its current and past members.
+    """Read every id in the registry with its current and earlier members.
+
+    The earlier member sets come from match_log, which has each load's exact set;
+    feature_members alone can't tell which members were there together when two loads had
+    the same snapshot.
 
     Args:
         psql_cmd: The psql command line.
@@ -647,14 +666,21 @@ def read_registry(psql_cmd: list[str]) -> tuple[list[OldFeature], set]:
         return [], set()
     rows = copy_out(psql_cmd, """
         SELECT f.feature_id, f.kind, f.status, f.name, f.detail, ST_AsText(f.last_geom),
-               array_to_string(array_agg(m.osm_type || m.osm_id) FILTER (WHERE m.last_seen_snapshot IS NULL), ';'),
-               array_to_string(array_agg(m.osm_type || m.osm_id) FILTER (WHERE m.last_seen_snapshot IS NOT NULL), ';')
+               array_to_string(array_agg(m.osm_type || m.osm_id) FILTER (WHERE m.last_seen_snapshot IS NULL), ';')
         FROM registry.features f LEFT JOIN registry.feature_members m USING (feature_id)
         GROUP BY f.feature_id""")
+    # Only ids that ever lost a member need their earlier sets. The new_members of retired and
+    # merged decisions belong to another feature (or none).
+    earlier = defaultdict(set)
+    for fid, members in copy_out(psql_cmd, """
+            SELECT DISTINCT feature_id, array_to_string(new_members, ';') FROM registry.match_log
+            WHERE rule NOT IN ('retired', 'merged') AND feature_id IN
+                  (SELECT feature_id FROM registry.feature_members WHERE last_seen_snapshot IS NOT NULL)"""):
+        earlier[fid].add(frozenset(m for m in members.split(";") if m))
     out = []
-    for fid, kind, status, name, detail, wkt, cur, past in rows:
+    for fid, kind, status, name, detail, wkt, cur in rows:
         out.append(OldFeature(fid, kind, status, frozenset(m for m in cur.split(";") if m),
-                              frozenset(m for m in past.split(";") if m), name or None, detail or None,
+                              tuple(earlier.get(fid, ())), name or None, detail or None,
                               shapely.from_wkt(wkt) if wkt else None))
     return out, {o.feature_id for o in out}
 

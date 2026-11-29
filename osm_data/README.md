@@ -278,7 +278,7 @@ Every run and lift gets a `feature_id` that stays the same across reloads, even 
 |---|---|
 | `registry.features` | One row per id: `kind` (`run`/`lift`), `status` (`active`, `retired`, `merged`), last known `name`, `detail` (difficulty or lift type), first and last OSM snapshot it was seen in, `merged_into`, `split_from`, and `last_geom`, its last known shape. |
 | `registry.feature_members` | The OSM objects (`osm_type` `w`/`r`, `osm_id`) each id is made of, with the snapshot they were first and last part of it. `last_seen_snapshot` is empty while they still are. |
-| `registry.match_log` | Every decision of every load, with the members before and after. |
+| `registry.match_log` | Every decision of every load, with the members before and after. The `history` rule reads it, so don't delete rows. |
 
 `osm.feature_ids` holds this load's `fid` → `feature_id`, which the views join.
 
@@ -287,7 +287,7 @@ Every run and lift gets a `feature_id` that stays the same across reloads, even 
 2. **overlap:** shares at least 50% of current members (`MIN_OVERLAP`): shared members divided by the larger of the two member counts. A weaker overlap does not keep the id; the feature falls through to the later rules.
    - When a feature split, its id goes to the piece sharing the most members (ties: the longer one).
    - When features were joined, the result keeps the id it shares the most with.
-3. **history:** shares a former member, such as a way that was deleted and restored. A retired feature that matches this way comes back.
+3. **history:** shares at least 50% of the objects the id had at some earlier load (`MIN_OVERLAP`, again divided by the larger of the two counts), such as a way that was deleted and restored. Objects the id still has don't count; `overlap` has already judged them. A retired feature that matches this way comes back.
 4. **name_shape:** none of the above, but the same name (the spelling rules of the merge step), the same lift type for lifts, and every point within 30 m of the old shape. This catches a run or lift drawn again from scratch.
 5. **new:** nothing matches, so a new id is made.
 

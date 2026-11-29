@@ -36,13 +36,15 @@ def new(fid, *members, name="Cougar", kind="run", detail="advanced", length=1000
     return fi.NewFeature(kind, fid, tuple(members), name, detail, length, geom)
 
 
-def old(feature_id, *current, past=(), status="active", name="Cougar", kind="run", detail="advanced", geom=LINE):
+def old(feature_id, *current, past=(), earlier=(), status="active", name="Cougar", kind="run", detail="advanced",
+        geom=LINE):
     """Make an OldFeature (a registry id) for a test.
 
     Args:
         feature_id: The id.
         *current: Its current members.
-        past: Its past members.
+        past: The members it had together at an earlier load.
+        earlier: Several earlier member sets, instead of past.
         status: active, retired or merged.
         name: Last known name.
         kind: "run" or "lift".
@@ -52,7 +54,8 @@ def old(feature_id, *current, past=(), status="active", name="Cougar", kind="run
     Returns:
         The OldFeature.
     """
-    return fi.OldFeature(feature_id, kind, status, frozenset(current), frozenset(past), name, detail, geom)
+    sets = tuple(frozenset(s) for s in (earlier or ([past] if past else [])))
+    return fi.OldFeature(feature_id, kind, status, frozenset(current), sets, name, detail, geom)
 
 
 def ids(result):
@@ -217,6 +220,32 @@ def test_history_brings_back_a_retired_feature():
     r = run_match([new(1, "w30")], olds)
     assert ids(r) == {1: ("w30", "history")}
     assert "came back" in r.assignments[0].note
+
+
+def test_history_needs_half_the_larger_member_set():
+    """One former member out of ten doesn't bring an id back; five out of ten does."""
+    members = [f"w{n}" for n in range(100, 110)]
+    olds = [old("w100", past=members, status="retired")]
+    assert ids(run_match([new(1, "w100", name="Other", geom=FAR)], olds)) == {1: ("w100-2", "new")}
+    assert ids(run_match([new(1, *members[:5], name="Other", geom=FAR)], olds)) == {1: ("w100", "history")}
+    # The new feature can be the larger one: 1 of its 10 members is too little as well.
+    olds = [old("w100", past=("w100",), status="retired")]
+    assert ids(run_match([new(1, *members, name="Other", geom=FAR)], olds)) == {1: ("w100-2", "new")}
+
+
+def test_history_judges_each_earlier_member_set_on_its_own():
+    """An id remade from new ways several times comes back for any one of its earlier sets."""
+    olds = [old("w1", earlier=[("w1",), ("w2",), ("w3",), ("w4",)], status="retired")]
+    assert ids(run_match([new(1, "w3", name="Other", geom=FAR)], olds)) == {1: ("w1", "history")}
+    # Two ways that were never in it together don't add up.
+    olds = [old("w1", earlier=[("w1", "w5", "w6"), ("w2", "w7", "w8")], status="retired")]
+    assert ids(run_match([new(1, "w1", "w2", name="Other", geom=FAR)], olds)) == {1: ("w1-2", "new")}
+
+
+def test_history_of_an_active_id():
+    """An active id whose new ways vanished goes back to the way it had before."""
+    olds = [old("w30", "w31", earlier=[("w30",), ("w31",)])]
+    assert ids(run_match([new(1, "w30", name="Other", geom=FAR)], olds)) == {1: ("w30", "history")}
 
 
 def test_current_members_win_over_history():
