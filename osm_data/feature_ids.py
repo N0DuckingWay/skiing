@@ -22,18 +22,23 @@ Each run or lift in the new data is matched to an existing id by these rules, in
     exact       the same set of OSM objects as the id's current members.
     overlap     shares at least MIN_OVERLAP (50%) of current members, counted against the
                 larger of the two member sets. When an old feature split, its id goes to the
-                piece sharing the most members (ties: the longer piece) and the other
-                pieces get new ids with split_from set. When old features were joined, the
-                new feature keeps the id it shares the most with and the others become
-                merged, with merged_into set.
+                piece sharing the most members (ties: the longer piece). When old features
+                were joined, the new feature keeps the id it shares the most with.
     history     shares a past member of an active or retired feature (a way that was
                 restored, for example). A retired feature that matches comes back.
-    name_shape  no shared OSM ids, but the same name (spelling rules of merge_features.py),
+    name_shape  none of the above, but the same name (spelling rules of merge_features.py),
                 the same lift type for lifts, and every point within SHAPE_MATCH_M of the
                 old shape: a feature that was drawn again.
     new         a new id: the feature's first OSM id (w4271938), with -2, -3, ... added if
                 that id was ever used before. Ids are never reused.
 An active id that nothing matched is retired. Runs only match runs and lifts only lifts.
+
+Splits and joins are recorded even when too little is shared to keep the id, so saved data
+can still follow a feature to where it went:
+    split_from  set on a new id if at least MIN_OVERLAP of the new feature's own members
+                came from that old id (rule "split").
+    merged_into set on an old id nothing matched if at least MIN_OVERLAP of its members are
+                now in that one feature; the old id becomes merged instead of retired.
 
 Every decision except exact is written to <data-dir>/out/feature_ids_review.csv and
 feature_ids_review.html, with openstreetmap.org links before and after.
@@ -80,7 +85,8 @@ KINDS = ("run", "lift")
 # point of each must be this close to the other (Hausdorff distance).
 SHAPE_MATCH_M = 30.0
 # Smallest share of members an old and a new feature must have in common to match by
-# overlap: shared members / the larger of the two member counts.
+# overlap: shared members / the larger of the two member counts. Also the smallest share of
+# a piece's own members for split_from, and of an old id's members for merged_into.
 MIN_OVERLAP = 0.5
 # Rows of the review file on the first load, when every feature is new.
 BOOTSTRAP_SAMPLE = 200
@@ -179,6 +185,11 @@ class NewFeature:
 
     @property
     def member_set(self) -> frozenset:
+        """The members as a set, for comparing regardless of order.
+
+        Returns:
+            The members.
+        """
         return frozenset(self.members)
 
 
@@ -364,11 +375,12 @@ def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, resu
     """Match the new features of one kind to old ids and record the outcome.
 
     Applies the rules in order (exact, overlap, history, name_shape, new); a feature or id
-    that an earlier rule has taken is not offered to a later one. Overlap also detects
-    splits and joins. A new feature that shares members with an old id but loses the
-    overlap contest gets a new id with split_from set (rule "split"). Old ids that lose
-    their members to a join become merged; active ids nothing matched are retired. See
-    the module docs for the rules in full.
+    that an earlier rule has taken is not offered to a later one. Splits and joins are
+    recorded from all shared members, not only from pairs strong enough to match by
+    overlap. A piece of an old id that another feature kept gets a new id with split_from
+    set and skips history and name_shape. Old ids that went into another feature become
+    merged; other active ids nothing matched are retired. See the module docs for the
+    rules in full.
 
     Args:
         news: The new features of a single kind.
@@ -376,9 +388,6 @@ def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, resu
         taken: Every id ever used. Ids minted here are added to it.
         result: Filled in place. Assignments are appended in fid order, and merged or
             retired old ids are appended to old_changes.
-
-    Returns:
-        None. The decisions are written to result.
     """
     by_id = {o.feature_id: o for o in olds}
     length = {i: n.length_m for i, n in enumerate(news)}
@@ -386,6 +395,14 @@ def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, resu
     used: set[str] = set()
 
     def take(i: int, o: OldFeature, rule: str, note: str = "") -> None:
+        """Give old id o to new feature i, so later rules offer neither again.
+
+        Args:
+            i: Index of the new feature in news.
+            o: The old id it keeps.
+            rule: The rule that matched them.
+            note: Details for the review file.
+        """
         done[i] = Assignment(news[i], o.feature_id, rule, note, old_members=o.current or o.past,
                              old_name=o.name, old_geom=o.geom)
         used.add(o.feature_id)
@@ -401,13 +418,14 @@ def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, resu
         for m in n.member_set:
             for oid in holder.get(m, ()):
                 shared[(i, oid)] += 1
-    # Weak overlaps (under MIN_OVERLAP of the larger side) are not matches at all.
-    shared = {(i, oid): c for (i, oid), c in shared.items()
-              if c / max(len(news[i].member_set), len(by_id[oid].current)) >= MIN_OVERLAP}
+    # per_new and per_old hold every shared pair, for splits and joins. Only strong pairs
+    # (at least MIN_OVERLAP of the larger side) may keep an id.
     per_new, per_old = defaultdict(dict), defaultdict(dict)
     for (i, oid), c in shared.items():
         per_new[i][oid] = c
         per_old[oid][i] = c
+    strong = {(i, oid): c for (i, oid), c in shared.items()
+              if c / max(len(news[i].member_set), len(by_id[oid].current)) >= MIN_OVERLAP}
 
     # 1. exact
     for i, n in enumerate(news):
@@ -417,7 +435,7 @@ def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, resu
                 break
 
     # 2. overlap, then splits and merges
-    open_pairs = {k: c for k, c in shared.items() if k[0] not in done and k[1] not in used}
+    open_pairs = {k: c for k, c in strong.items() if k[0] not in done and k[1] not in used}
     for i, oid, _ in _greedy(open_pairs, length):
         notes = []
         if len(per_old[oid]) > 1:
@@ -428,28 +446,42 @@ def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, resu
             others = sorted(o for o in per_new[i] if o != oid)
             notes.append("joined with " + ", ".join(others))
         take(i, by_id[oid], "overlap", "; ".join(notes))
-    split_from = {i: max(per_new[i], key=lambda o: (per_new[i][o], o))
-                  for i in range(len(news)) if i not in done and per_new[i]}
-    for oid, news_of in per_old.items():
-        if oid in used:
-            continue
-        best = max((i for i in news_of if i in done), key=lambda i: (news_of[i], length[i]), default=None)
-        if best is None:
-            continue
-        target = done[best]
-        result.old_changes.append(OldChange(by_id[oid], "merged", target.feature_id,
-                                            f"merged into {target.feature_id}", target.feature.member_set))
-        used.add(oid)
+    # The old id each remaining new feature is a piece of, if at least MIN_OVERLAP of its own
+    # members came from there.
+    split_from = {}
+    for i, n in enumerate(news):
+        if i not in done and per_new[i]:
+            src = max(per_new[i], key=lambda oid: (per_new[i][oid], oid))
+            if per_new[i][src] / len(n.member_set) >= MIN_OVERLAP:
+                split_from[i] = src
+    # Pieces of an id that another feature kept are settled: they get a new id in step 5.
+    settled = {i for i, src in split_from.items() if src in used}
 
-    # 3. history: past members of ids still free (active or retired)
+    def mark_merged() -> None:
+        """Mark free active ids merged if at least MIN_OVERLAP of them is in one matched feature."""
+        for oid, news_of in per_old.items():
+            if oid in used:
+                continue
+            best = max((i for i in news_of if i in done), key=lambda i: (news_of[i], length[i]), default=None)
+            if best is None or news_of[best] / len(by_id[oid].current) < MIN_OVERLAP:
+                continue
+            target = done[best]
+            result.old_changes.append(OldChange(by_id[oid], "merged", target.feature_id,
+                                                f"merged into {target.feature_id}", target.feature.member_set))
+            used.add(oid)
+
+    mark_merged()
+
+    # 3. history: past members of ids still free (active or retired). A member that left and
+    # came back is both past and current; overlap has already judged it for an active id.
     free = [o for o in olds if o.feature_id not in used and o.status in ("active", "retired")]
     past_holder = defaultdict(list)
     for o in free:
-        for m in o.past | (o.current if o.status == "retired" else frozenset()):
+        for m in o.past - o.current:
             past_holder[m].append(o.feature_id)
     hist: dict[tuple[int, str], int] = defaultdict(int)
     for i, n in enumerate(news):
-        if i in done or i in split_from:
+        if i in done or i in settled:
             continue
         for m in n.member_set:
             for oid in past_holder.get(m, ()):
@@ -461,7 +493,7 @@ def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, resu
     # 4. name_shape: drawn again with new OSM ids
     free = [o for o in olds if o.feature_id not in used and o.status in ("active", "retired")
             and o.geom is not None and name_key(o.name) is not None]
-    todo = [i for i, n in enumerate(news) if i not in done and i not in split_from
+    todo = [i for i, n in enumerate(news) if i not in done and i not in settled
             and n.geom is not None and name_key(n.name) is not None]
     if free and todo:
         tree = shapely.STRtree(to_metric([o.geom for o in free]))
@@ -500,7 +532,9 @@ def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, resu
         else:
             done[i] = Assignment(n, fid, "new", note, is_new=True)
 
-    # Active ids nothing matched are retired.
+    # Ids that went into a feature matched or minted since step 2 are merged; the active
+    # ids then left are retired.
+    mark_merged()
     for o in olds:
         if o.status == "active" and o.feature_id not in used:
             result.old_changes.append(OldChange(o, "retired", note="not found in this load"))
@@ -526,7 +560,14 @@ def members_of(merged_ids, osm_id) -> tuple:
 
 
 def is_downhill(piste_type) -> bool:
-    """Check whether a piste:type value includes downhill ("downhill;sled" does)."""
+    """Check whether a piste:type value includes downhill ("downhill;sled" does).
+
+    Args:
+        piste_type: The piste_type column, or None/NaN if not set.
+
+    Returns:
+        True if one of its ;-separated values is downhill.
+    """
     return present(piste_type) and "downhill" in str(piste_type).replace(" ", "").split(";")
 
 
@@ -609,7 +650,14 @@ def read_registry(psql_cmd: list[str]) -> tuple[list[OldFeature], set]:
 # ---------------------------------------------------------------- writing
 
 def pg_array(members) -> str:
-    """Format members as a PostgreSQL text[] literal: {w1,w2}."""
+    """Format members as a PostgreSQL array literal.
+
+    Args:
+        members: OSM objects such as "w123".
+
+    Returns:
+        A text[] literal such as "{w1,w2}".
+    """
     return "{" + ",".join(members) + "}"
 
 
@@ -695,7 +743,14 @@ def apply_statements(staging: str, snapshot_sql: str) -> list[str]:
 
 
 def links(members) -> str:
-    """Return the openstreetmap.org links of members, space-separated."""
+    """List the openstreetmap.org pages of a feature's members.
+
+    Args:
+        members: OSM objects such as "w123".
+
+    Returns:
+        The links, sorted by member and separated by spaces.
+    """
     return " ".join(osm_link(OSM_TYPES[m[0]], int(m[1:])) for m in sorted(members))
 
 
@@ -827,7 +882,10 @@ def assign(gpkg: Path, psql_cmd: list[str], lift_types: list[str]) -> Result:
 
 
 def main() -> None:
-    """Print what the next load would decide (--report). Changes nothing."""
+    """Print what the next load would decide (--report). Changes nothing.
+
+    Reads the command line; see --help for the flags.
+    """
     from load_database import DEFAULT_DBNAME, INPUT_NAME, LIFT_TYPES, find_tool, psql_cmd
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])

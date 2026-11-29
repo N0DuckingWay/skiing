@@ -284,14 +284,19 @@ Every run and lift gets a `feature_id` that stays the same across reloads, even 
 
 **How each load matches features to ids** (runs only to runs, lifts only to lifts), in this order:
 1. **exact:** the same OSM objects as the id's current members. Almost every feature on a reload.
-2. **overlap:** shares at least 50% of current members (`MIN_OVERLAP`): shared members divided by the larger of the two member counts. A weaker overlap is not a match; the feature falls through to the later rules, and the old id is retired if nothing else claims it.
-   - When a feature split, its id goes to the piece sharing the most members (ties: the longer one), and the other pieces get new ids with `split_from` set (decision `split`).
-   - When features were joined, the result keeps the id it shares the most with, and the other ids become `merged`, with `merged_into` set.
+2. **overlap:** shares at least 50% of current members (`MIN_OVERLAP`): shared members divided by the larger of the two member counts. A weaker overlap does not keep the id; the feature falls through to the later rules.
+   - When a feature split, its id goes to the piece sharing the most members (ties: the longer one).
+   - When features were joined, the result keeps the id it shares the most with.
 3. **history:** shares a former member, such as a way that was deleted and restored. A retired feature that matches this way comes back.
-4. **name_shape:** no shared OSM objects, but the same name (the spelling rules of the merge step), the same lift type for lifts, and every point within 30 m of the old shape. This catches a run or lift drawn again from scratch.
+4. **name_shape:** none of the above, but the same name (the spelling rules of the merge step), the same lift type for lifts, and every point within 30 m of the old shape. This catches a run or lift drawn again from scratch.
 5. **new:** nothing matches, so a new id is made.
 
-An active id that nothing matched becomes `retired`. Its row and history stay, so old references still resolve and `last_geom` shows where it was.
+**Splits and joins** are recorded even when too little is shared to keep the id, so saved data can still follow a feature to where it went:
+- A new id gets `split_from` (decision `split`) if at least 50% of the new feature's own objects came from that old id.
+- An old id nothing matched becomes `merged`, with `merged_into` set, if at least 50% of its objects are now in that one feature.
+- For example, a run of 4 ways split 3+1: the larger piece keeps the id and the smaller one gets `split_from`. Three 1-way runs joined into one: each is only a third of the result, so it gets a new id, and all three become `merged` into it. A 3-way run split into three single ways: none keeps the id, which is retired, and each piece gets `split_from`.
+
+Any other active id that nothing matched becomes `retired`. Its row and history stay, so old references still resolve and `last_geom` shows where it was.
 
 **Review files** (`out/feature_ids_review.csv` and `.html`, written by every load): every decision except `exact`, and every retired or merged id, with openstreetmap.org links to the objects before and after and a map link. The first load lists only a sample, because every id is new.
 
