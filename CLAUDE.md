@@ -8,7 +8,7 @@ An **iOS app that helps skiers find useful information about the mountain they'r
 - and more as the product grows.
 
 Planned order of work:
-1. **Dataset of ski runs and resorts** (in progress): built from OpenStreetMap for the US and Canada, plus elevation for every ski way from free USGS/NRCan elevation models.
+1. **Dataset of ski runs and resorts** (in progress): built from OpenStreetMap for the US and Canada, plus elevation for every ski way from free USGS/NRCan/LidarBC/DOGAMI elevation models.
 2. **Personalized run ratings and recommendations**: score runs for each skier (ability, preferences, terrain such as glades or groomed).
 3. **Localized run condition information**: current conditions per run.
 4. The iOS app itself. No app code exists yet.
@@ -25,7 +25,7 @@ This file must stay accurate. **Before finishing any task that changes the repo,
 
 ## Status
 - Done: download Geofabrik US + Canada OSM extracts and keep them current; extract downhill runs; extract all features within 10 mi of any run; first cleaning pass (`clean_features.py`) keeping ski and nature features; second cleaning pass (`merge_features.py`) joining features split across several OSM objects; elevation for every ski way (`download_dem.py` fetches free 1 m–30 m DEMs around ski ways, `elevation.py` measures profiles, drops, grades). `ski_nature_merged.gpkg` plus `ski_elevation.gpkg` are the current hand-off datasets for later stages; both are loaded into a local PostGIS database (`load_database.py`).
-- Roadmap: slope and aspect on and around runs (from the cached DEM cells; downhill runs and lifts have 300 m of cells around them), elevation for nature features (streams, forests; would need 10 m/30 m data, too large at 1 m), LidarBC as a source if BC resorts lack HRDEM.
+- Roadmap: slope and aspect on and around runs (from the cached DEM cells; downhill runs and lifts have 300 m of cells around them), elevation for nature features (streams, forests; would need 10 m/30 m data, too large at 1 m), free lidar for the resorts still on coarse data (Alberta has none openly licensed today; recheck LidarBC coverage as new projects land).
 - Not started: run difficulty/rating model, personalization, conditions data, routing, iOS app.
 
 ## Repository layout
@@ -59,8 +59,8 @@ scripts/check_claude_md.sh     Stop-hook helper (CLAUDE.md freshness reminder)
 - Scripts import `common` directly, so run them as `python osm_data/<script>.py` (script dir is on `sys.path`).
 - **Data directory**: keep real data in the main checkout, not a git worktree, so worktree cleanup doesn't delete it:
   `/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data`. Always pass `--data-dir` explicitly when working from a worktree (default is `osm_data/data` beside the script).
-- Disk: ~32 GB kept, ~55 GB peak while filtering (72 GB with `--keep-work`). First download ~19 GB. DEM cells in `data/dem/` add 9.1 GB (21,914 cells; first download ~2 h 15 min, mostly slow USGS catalog queries and 1 h 45 min of range reads); `ski_elevation.gpkg` ~900 MB; the database grows to ~3.1 GB.
-- Network hosts the elevation steps use: `tnmaccess.nationalmap.gov` (USGS catalog, often slow with 504s; requests retry), `prd-tnm.s3.amazonaws.com` (USGS COGs), `datacube.services.geo.ca` (NRCan STAC), `canelevation-dem.s3.ca-central-1.amazonaws.com` (NRCan COGs). Scripts writing to the main checkout's data dir run outside Claude's sandbox.
+- Disk: ~32 GB kept, ~55 GB peak while filtering (72 GB with `--keep-work`). First download ~19 GB. DEM cells in `data/dem/` add 10.4 GB (23,114 cells; first download ~2 h 15 min, mostly slow USGS catalog queries and 1 h 45 min of range reads; LidarBC + DOGAMI added 23 min); `ski_elevation.gpkg` ~900 MB; the database grows to ~3.1 GB.
+- Network hosts the elevation steps use: `tnmaccess.nationalmap.gov` (USGS catalog, often slow with 504s; requests retry), `prd-tnm.s3.amazonaws.com` (USGS COGs), `datacube.services.geo.ca` (NRCan STAC), `canelevation-dem.s3.ca-central-1.amazonaws.com` (NRCan COGs), `nrs.objectstore.gov.bc.ca` (LidarBC tile index and DEM tiles), `gis.dogami.oregon.gov` (DOGAMI image service). Scripts writing to the main checkout's data dir run outside Claude's sandbox.
 
 ## Data pipeline (`osm_data/`)
 Data flow:
@@ -69,7 +69,7 @@ Geofabrik us + canada .osm.pbf  --download_osm.py-->  data/raw/
 data/raw  --filter_near_runs.py-->  data/out/{runs.*, zone_10mi.gpkg, near_runs.osm.pbf, features_near_runs.gpkg, manifest.json}
 features_near_runs.gpkg  --clean_features.py-->  data/out/{ski_nature.gpkg, ski_nature.json}
 ski_nature.gpkg + near_runs.osm.pbf  --merge_features.py-->  data/out/{ski_nature_merged.gpkg, ski_nature_merged.json, merge_*.csv, merge_review.html}
-ski_nature_merged.gpkg + USGS/NRCan COGs  --download_dem.py-->  data/dem/{need_area.gpkg, <source>/<file>/c*_r*.tif, dem_index.gpkg, catalog.json, manifest.json}, data/out/dem_coverage.csv
+ski_nature_merged.gpkg + USGS/NRCan/LidarBC COGs + DOGAMI image service  --download_dem.py-->  data/dem/{need_area.gpkg, <source>/<file>/x*_y*.tif, dem_index.gpkg, catalog.json, lidarbc_index.gpkg, manifest.json}, data/out/dem_coverage.csv
 ski_nature_merged.gpkg + dem/  --elevation.py-->  data/out/{ski_elevation.gpkg, ski_elevation.json, elevation_review.csv, elevation_review.html}
 ski_nature_merged.gpkg + ski_elevation.gpkg + dem_index.gpkg  --load_database.py-->  PostGIS database "skiing" (schemas osm, terrain, ski)
 data/out  --check_outputs.py-->  PASS/FAIL report (filter outputs only)
@@ -112,12 +112,15 @@ data/out  --check_outputs.py-->  PASS/FAIL report (filter outputs only)
 
 ### `download_dem.py`
 - Ski ways = rows with `piste_type`, `aerialway` or `landuse=winter_sports` (lines, multilinestrings, multipolygons); `read_ski_ways`, `osm_key` and `way_kind` here are shared with `elevation.py`. Need area = ways + 300 m (downhill runs, run areas, run routes, lifts: room for later slope/aspect) or 30 m (other ski ways, resort outlines); about 5,700 km².
-- Sources in priority order (`SOURCES`): USGS S1M 1 m, USGS 1 m projects, HRDEM 1 m, HRDEM 2 m, USGS Alaska 5 m IfSAR, USGS 1/3″ (~10 m), MRDEM-30. All free bare-earth DTMs and COGs. Catalogs: USGS TNM Access API, NRCan STAC (`dtm` asset). Within a source, newest file first.
+- Sources in priority order (`SOURCES`): USGS S1M 1 m, USGS 1 m projects, HRDEM 1 m, HRDEM 2 m, LidarBC 1 m (`lidarbc-1m`), DOGAMI 3 ft (`dogami-1m`), USGS Alaska 5 m IfSAR, USGS 1/3″ (~10 m), MRDEM-30. All free bare-earth DTMs. Catalogs: USGS TNM Access API, NRCan STAC (`dtm` asset), the LidarBC tile index shapefile, the DOGAMI image service's raster catalog. Within a source, newest file first.
+- LidarBC: tile index = `index/update_<date>/lidar_dem_index_*.shp` in the public bucket `nrs.objectstore.gov.bc.ca/gdwuts` (newest dated folder; date separators vary). Its .dbf is ~300 MB, so it is downloaded once and kept slim as `dem/lidarbc_index.gpkg` (`--refresh` re-downloads); querying it remotely takes ~45 s per box. Only `open = 1` tiles (OGL-BC) and spacing ≤ 2 m (blank spacing kept). Tiles are tiled GeoTIFFs with overviews in UTM, read by range like the COGs. Datum CGVD2013 (provincial DEM spec).
+- DOGAMI: no COG tiles (only 60,000 ft zip downloads), so `ImageService` makes the statewide `DIGITAL_TERRAIN_MODEL_MOSAIC` ImageServer look like a rasterio dataset: each cell is one `exportImage` on the service's own 3 ft grid (EPSG:6557, feet), nearest neighbour, `noData=-9999`; heights are converted ft → m (`Source.z_factor`) and cells stay in EPSG:6557 (`pixel_size_m` honours CRS units). The whole service is one catalog item; query cells' project outlines are unioned (`Catalog.items`). Its "ETag" is the newest project year. No formal licence is stated (free public data; credit DOGAMI / Oregon Lidar Consortium). The service sometimes drops a connection; requests retry.
+- Alberta: no free, openly licensed lidar DEM (ABMI's 1 m DEM is non-commercial only; provincial lidar is sold through AltaLIS; nothing published for Banff National Park), so Alberta resorts stay on MRDEM-30.
 - Fetches 2048-px cells (+1 px overlap) only where no better file has valid data yet (`Remaining`, a 0.1° grid of the uncovered area). Cells keep the source CRS/grid (never resampled), NaN = no data. Valid-data outlines are traced on all-valid 16 m blocks (conservative).
 - Cells are masked: pixels more than 40 m outside the area a cell was fetched for are NaN (compresses to nothing), so disk follows the need area. Cell files are named by window (`x<col>_y<row>_<w>x<h>.tif`); a changed need area (manifest `need_hash`) refetches all cells.
 - Catalogs are asked lazily: each source only about the 1° cells that better sources left uncovered.
 - Gotchas: TNM is slow and often returns 504 (retries with backoff). TNM lists 1/3″ tiles only as dated copies under `historical/`, so `usgs-13` skips TNM and addresses `13/TIFF/current/<n..w...>/USGS_13_<name>.tif` directly (missing tiles 404 and are skipped). TNM labels Alaska GeoTIFFs "ArcGrid", so that source queries without `prodFormats`; others keep `prodFormats=GeoTIFF` (much faster). HRDEM/MRDEM items are 500 km tiles / one national file: never download whole files. Vertical datums differ (NAVD88 vs CGVD2013) and are not converted. Valid outlines fall back to pixel outlines when no 16 m block is fully valid, because GDAL's PGDUMP COPY writer fails on null geometries.
-- Coverage (first run): 78% of ski-way length on 1 m data, 16% on 30 m (BC/Alberta resorts without HRDEM lidar: Whistler, Sun Peaks, Big White, Lake Louise...), 3% on 10 m (incl. Mt. Hood Meadows, Mt. Bachelor). LidarBC and Oregon DOGAMI lidar are the candidate next sources (no COG/STAC; need custom access).
+- Coverage (2026-11-29): 84% of ski-way length on 1 m data, 13% on 30 m, 0.7% on 10 m, 2% on 5 m. Oregon resorts ~99% 1 m (DOGAMI); Red Mountain, Apex, Silver Star 100% 1 m and Big White 37% (LidarBC). Still 30 m for lack of openly licensed lidar: Whistler Blackcomb, Mt Seymour (LidarBC has only valley floodplain tiles there, though the index lists whole 1:20k sheets), Sun Peaks (its 2019 project is `open = 0`), Mount Washington, all Alberta resorts. HRDEM 2 m outranks LidarBC per the source order; only ~11 km² of BC is affected.
 - Review output: `out/dem_coverage.csv` (per resort, share of ski-way length at each resolution). Rebuilds when the merged GeoPackage is newer or settings/script changed; cells on disk are reused, stale ones deleted. Flags: `--data-dir`, `--buffer-m`, `--narrow-buffer-m`, `--sources`, `--report` (overviews only, approximate coverage, no downloads), `--refresh` (re-query catalogs, re-check ETags), `--force`.
 
 ### `elevation.py`

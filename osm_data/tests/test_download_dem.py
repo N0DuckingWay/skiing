@@ -217,3 +217,251 @@ def test_coverage_rows_handle_unnamed_resorts():
     inside = by_name["(unnamed resort)"]
     assert 0 < inside["pct_1m"] < 100 and inside["pct_1m"] + inside["pct_none"] == pytest.approx(100, abs=0.2)
     assert by_name["(outside resort outlines)"]["pct_none"] == 100
+
+
+# ---------------------------------------------------------------- LidarBC
+
+def s3_page(prefixes, keys, token=None):
+    """A ListObjectsV2 answer, as the BC objectstore sends it."""
+    ns = "http://s3.amazonaws.com/doc/2006-03-01/"
+    body = "".join(f"<CommonPrefixes><Prefix>{p}</Prefix></CommonPrefixes>" for p in prefixes)
+    body += "".join(f"<Contents><Key>{k}</Key><Size>{s}</Size></Contents>" for k, s in keys)
+    more = f"<IsTruncated>true</IsTruncated><NextContinuationToken>{token}</NextContinuationToken>" if token \
+        else "<IsTruncated>false</IsTruncated>"
+    return f'<?xml version="1.0"?><ListBucketResult xmlns="{ns}">{more}{body}</ListBucketResult>'.encode()
+
+
+def test_s3_list_follows_continuation_tokens(monkeypatch):
+    pages = [s3_page(["index/update_2025-06-30/"], [("index/a.shp", 10)], token="t1"),
+             s3_page(["index/update_2026_09_15/"], [("index/a.dbf", 20)])]
+    calls = []
+    monkeypatch.setattr(dd, "http_bytes", lambda url, **kw: (calls.append(url), pages[len(calls) - 1])[1])
+    folders, files = dd.s3_list(dd.LIDARBC_URL, "index/")
+    assert folders == ["index/update_2025-06-30/", "index/update_2026_09_15/"]
+    assert files == [("index/a.shp", 10), ("index/a.dbf", 20)]
+    assert "continuation-token=t1" in calls[1]
+
+
+def test_newest_index_folder_reads_mixed_date_formats():
+    folders = ["index/update_2025-09-22/", "index/update_2026_01_16/", "index/update_2023_02-22/",
+               "index/update_initial_index/"]
+    assert dd.newest_index_folder(folders) == "index/update_2026_01_16/"
+    assert dd.newest_index_folder(["index/update_initial_index/"]) == "index/"
+
+
+@pytest.mark.parametrize("url, year, date", [
+    ("https://x/bc_082f039_1_1_4_xli1m_utm11_20241008_20250813.tif", 2024, "2024-10-08"),
+    ("https://x/bc_092j006_xl1m_utm10_170601.tif", 2016, "2016"),     # processing date only
+    ("https://x/bc_092j006_xl1m_utm10_2019.tif", 2019.0, "2019"),
+    ("https://x/odd.tif", None, ""),
+])
+def test_tile_date(url, year, date):
+    assert dd.tile_date(url, year) == date
+
+
+def test_spacing_m():
+    assert dd.spacing_m("1 metre") == 1.0
+    assert dd.spacing_m("0.5 m") == 0.5
+    assert dd.spacing_m("") is None and dd.spacing_m(None) is None
+
+
+def write_bc_index(folder: Path) -> Path:
+    """A four-tile LidarBC index shapefile in BC Albers, like the official one."""
+    import pyogrio
+
+    def albers_box(lon0, lat0, lon1, lat1):
+        return gpd.GeoSeries([shapely.box(lon0, lat0, lon1, lat1)], crs=4326).to_crs(3005).iloc[0]
+
+    frame = gpd.GeoDataFrame({
+        "filename": ["a.tif", "b.tif", "c.tif", "d.tif"],
+        "s3Url": ["https://nrs.objectstore.gov.bc.ca/gdwuts/092/092j/2020/dem/bc_092j013_xli1m_utm10_20200812.tif",
+                  "https://nrs.objectstore.gov.bc.ca/gdwuts/092/092j/2019/dem/bc 092j013 old_utm10_2019.tif",
+                  "https://nrs.objectstore.gov.bc.ca/gdwuts/092/092j/2018/dem/bc_092j014_xli2m_utm10_2018.tif",
+                  "https://nrs.objectstore.gov.bc.ca/gdwuts/092/092j/2012/dem/bcts_092j024_x_2012_dem.tif"],
+        "year": [2020, 2019, 2018, 2012], "spacing": ["1 metre", "1 metre", "5 metre", ""],
+        "open": ["1", "0", "1", "1"],
+        "oper_name": ["LidarBC Program", "NDMP", "BCTS", "BCTS"], "maptile": ["092j013", "092j013", "092j014", "092j024"],
+    }, geometry=[albers_box(-122.96, 50.05, -122.92, 50.08), albers_box(-122.96, 50.05, -122.92, 50.08),
+                 albers_box(-122.92, 50.05, -122.88, 50.08), albers_box(-122.92, 50.08, -122.88, 50.1)], crs=3005)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "lidar_dem_index_112720.shp"
+    pyogrio.write_dataframe(frame, path)
+    return path
+
+
+def test_load_lidarbc_index_and_items(tmp_path, monkeypatch):
+    remote = write_bc_index(tmp_path / "remote")
+    listing = {"index/": (["index/update_2025_01_29/", "index/update_2026_09_15/"], []),
+               "index/update_2026_09_15/": ([], [(f"index/update_2026_09_15/{f.name}", f.stat().st_size)
+                                                 for f in remote.parent.iterdir()])}
+    monkeypatch.setattr(dd, "s3_list", lambda url, prefix: listing[prefix])
+    fetched = []
+
+    def fake_download(url, dest):
+        fetched.append(url)
+        dest.write_bytes((remote.parent / ("lidar_dem_index_112720" + Path(url).suffix)).read_bytes())
+
+    monkeypatch.setattr(dd, "download", fake_download)
+    local = tmp_path / "dem" / "lidarbc_index.gpkg"
+    index = dd.load_lidarbc_index(local, refresh=False)
+    assert local.exists() and not (tmp_path / "dem" / "tmp_lidarbc_index").exists()
+    assert all("/index/update_2026_09_15/lidar_dem_index_112720." in u for u in fetched)
+    assert index.crs.to_epsg() == 4326 and len(index) == 4
+    assert "%20" in index["url"].iloc[1]                        # spaces percent-encoded
+    assert list(index["date"]) == ["2020-08-12", "2019", "2018", "2012"]
+    # A second load reads the local copy only.
+    fetched.clear()
+    assert len(dd.load_lidarbc_index(local, refresh=False)) == 4 and not fetched
+
+    src = dd.SOURCE_BY_KEY["lidarbc-1m"]
+    items = dd.lidarbc_items(src, (-123.0, 50.0, -122.8, 50.1), index)
+    # The closed (open = 0) tile and the 5 m tile are left out; a blank spacing is kept.
+    assert [it.item_id for it in items] == ["092j013", "092j024"]
+    assert items[0].slug == "bc_092j013_xli1m_utm10_20200812"
+    assert items[0].footprint.contains(shapely.Point(-122.94, 50.06))
+    assert dd.lidarbc_items(src, (-120.0, 49.0, -119.9, 49.1), index) == []
+
+
+# ---------------------------------------------------------------- image services
+
+def test_esri_polygon_keeps_holes():
+    outer = [[0, 0], [0, 10], [10, 10], [10, 0], [0, 0]]       # clockwise: boundary
+    hole = [[2, 2], [4, 2], [4, 4], [2, 4], [2, 2]]            # counter-clockwise: hole
+    shape = dd.esri_polygon({"rings": [outer, hole]})
+    assert shape.area == pytest.approx(96)
+    assert dd.esri_polygon({"rings": [hole]}) is None
+
+
+def test_imageserver_items_join_projects(monkeypatch):
+    def ring(x0, y0, x1, y1):
+        return [[x0, y0], [x0, y1], [x1, y1], [x1, y0], [x0, y0]]
+
+    pages = [{"features": [{"attributes": {"Name": "OLC_HOOD_2007", "ZOrder": 2007},
+                            "geometry": {"rings": [ring(-121.7, 45.3, -121.6, 45.4)]}}],
+              "exceededTransferLimit": True},
+             {"features": [{"attributes": {"Name": "OLC_WASCO_2015", "ZOrder": 2015},
+                            "geometry": {"rings": [ring(-121.65, 45.3, -121.5, 45.4)]}}]}]
+    calls = []
+    monkeypatch.setattr(dd, "http_json", lambda url: (calls.append(url), pages[len(calls) - 1])[1])
+    src = dd.SOURCE_BY_KEY["dogami-1m"]
+    (item,) = dd.imageserver_items(src, (-121.7, 45.3, -121.6, 45.4))
+    assert item.url == dd.DOGAMI_DTM_URL and item.slug == "DIGITAL_TERRAIN_MODEL_MOSAIC"
+    assert item.date == "2015"
+    assert item.footprint.area == pytest.approx(0.2 * 0.1)
+    assert "where=Category%3D1" in calls[0] and "resultOffset=1" in calls[1]
+
+
+def test_catalog_joins_an_item_listed_by_several_cells_and_skips_cells_outside_the_source(monkeypatch, tmp_path):
+    need = shapely.MultiPolygon([shapely.box(-122.4, 45.3, -121.1, 45.4),     # two 1° cells in Oregon
+                                 shapely.box(-110.9, 43.5, -110.8, 43.6)])    # Wyoming: outside the bbox
+    asked = []
+
+    def fake(src, bbox):
+        asked.append(bbox)
+        return [dd.Item(src.key, "mosaic", src.dataset, str(2000 + len(asked)), shapely.box(*bbox))]
+
+    monkeypatch.setattr(dd, "imageserver_items", fake)
+    (item,) = dd.Catalog(tmp_path / "catalog.json", refresh=False).items(dd.SOURCE_BY_KEY["dogami-1m"], need)
+    assert len(asked) == 2 and all(b[0] < -116 for b in asked)
+    assert item.footprint.contains(shapely.box(-122.35, 45.31, -121.15, 45.39))
+    assert item.date == "2002"
+
+
+def fake_export_service(monkeypatch, nodata_east_of=None):
+    """An ImageService over a feet-based Oregon Lambert grid, answered locally.
+
+    Heights are the plane z_ft = 5000 + 0.1 * (x - x0) - 0.05 * (y0 - y) in feet; pixels
+    east of nodata_east_of (feet) come back as IMAGE_NODATA, as from the real service.
+    """
+    from affine import Affine
+    from rasterio.crs import CRS
+
+    x0, y0, px = 1_354_604.208, 337_971.042, 3.0
+    service = dd.ImageService(dd.DOGAMI_DTM_URL, CRS.from_epsg(6557), 6557,
+                              Affine(px, 0, x0 - 3000 * px, 0, -px, y0 + 3000 * px), 6000, 6000)
+    requests = []
+
+    def plane_ft(x, y):
+        return 5000 + 0.1 * (x - x0) - 0.05 * (y0 - y)
+
+    def fake_bytes(url, data=None, accept="*/*", attempts=6):
+        import urllib.parse
+
+        from rasterio.io import MemoryFile
+        from rasterio.transform import from_bounds
+
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
+        requests.append(q)
+        bx0, by0, bx1, by1 = map(float, q["bbox"].split(","))
+        w, h = map(int, q["size"].split(","))
+        t = from_bounds(bx0, by0, bx1, by1, w, h)
+        cols, rows = np.meshgrid(np.arange(w) + 0.5, np.arange(h) + 0.5)
+        xs, ys = t @ (cols, rows)
+        z = plane_ft(xs, ys).astype(np.float32)
+        if nodata_east_of is not None:
+            z[xs > nodata_east_of] = float(q["noData"])
+        with MemoryFile() as mem:
+            with mem.open(driver="GTiff", width=w, height=h, count=1, dtype="float32", crs="EPSG:6557",
+                          transform=t) as ds:
+                ds.write(z, 1)
+            return mem.read()
+
+    monkeypatch.setattr(dd, "image_service", lambda url: service)
+    monkeypatch.setattr(dd, "http_bytes", fake_bytes)
+    return service, plane_ft, requests, (x0, y0)
+
+
+def test_image_service_cells_are_on_its_grid_in_metres(tmp_path, monkeypatch):
+    monkeypatch.setattr(dd, "CELL_PX", 256)
+    service, plane_ft, requests, (x0, y0) = fake_export_service(monkeypatch, nodata_east_of=1_354_604.208 + 300)
+    to_ll = __import__("pyproj").Transformer.from_crs(6557, 4326, always_xy=True)
+    lon, lat = to_ll.transform([x0 - 600, x0 + 600], [y0 - 600, y0 + 600])
+    target = shapely.box(lon[0], lat[0], lon[1], lat[1])
+    item = dd.Item("dogami-1m", "DIGITAL_TERRAIN_MODEL_MOSAIC", dd.DOGAMI_DTM_URL, "2015", target)
+    with dd.open_item(item) as ds:
+        assert dd.pixel_size_m(ds) == pytest.approx(0.9144)
+        cells = dd.plan_cells(item, target, tmp_path / "dem", ds)
+    assert cells and all(c.path.parent.name == "DIGITAL_TERRAIN_MODEL_MOSAIC" for c in cells)
+    infos = [dd.fetch_cell(c, full=True) for c in cells]
+    # Every request asked for exactly the window's pixels with nearest-neighbour sampling.
+    for c, q in zip(cells, requests):
+        assert q["size"] == f"{c.window[2]},{c.window[3]}"
+        assert q["interpolation"] == "RSP_NearestNeighbor" and q["bboxSR"] == q["imageSR"] == "6557"
+    assert all(i is None or i["res_m"] == pytest.approx(0.9144) for i in infos)
+    import rasterio
+
+    for c in cells:
+        if not c.path.exists():
+            continue
+        with rasterio.open(c.path) as ds:
+            arr = ds.read(1)
+            assert ds.crs.to_epsg() == 6557 and ds.res == (3.0, 3.0)
+            cols, rows = np.meshgrid(np.arange(ds.width) + 0.5, np.arange(ds.height) + 0.5)
+            xs, ys = ds.transform @ (cols, rows)
+            ok = np.isfinite(arr)
+            # Heights are metres, and the service's no-data pixels became NaN.
+            assert np.allclose(arr[ok], plane_ft(xs[ok], ys[ok]) * 0.3048, atol=1e-2)
+            assert not ok[xs > x0 + 300].any()
+
+
+def test_image_service_report_mode_reads_a_coarser_overview(tmp_path, monkeypatch):
+    monkeypatch.setattr(dd, "CELL_PX", 256)
+    service, _, requests, (x0, y0) = fake_export_service(monkeypatch)
+    to_ll = __import__("pyproj").Transformer.from_crs(6557, 4326, always_xy=True)
+    lon, lat = to_ll.transform([x0 - 100, x0 + 100], [y0 - 100, y0 + 100])
+    target = shapely.box(lon[0], lat[0], lon[1], lat[1])
+    item = dd.Item("dogami-1m", "m", dd.DOGAMI_DTM_URL, "2015", target)
+    with dd.open_item(item) as ds:
+        cells = dd.plan_cells(item, target, tmp_path / "dem", ds)
+    info = dd.fetch_cell(cells[0], full=False)
+    w, h = map(int, requests[0]["size"].split(","))
+    assert (w, h) == (cells[0].window[2] // dd.REPORT_DECIMATE, cells[0].window[3] // dd.REPORT_DECIMATE)
+    assert info is not None and not cells[0].path.exists()
+
+
+def test_sources_are_ranked_by_resolution_and_provincial_lidar_follows_hrdem():
+    keys = [s.key for s in sorted(dd.SOURCES, key=lambda s: s.priority)]
+    assert keys.index("lidarbc-1m") == keys.index("hrdem-2m") + 1
+    assert keys.index("dogami-1m") < keys.index("usgs-ak5m")
+    assert len({s.priority for s in dd.SOURCES}) == len(dd.SOURCES)
+    assert dd.SOURCE_BY_KEY["dogami-1m"].z_factor == pytest.approx(0.3048)

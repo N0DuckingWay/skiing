@@ -3,8 +3,9 @@
 
 Reads the ski ways in <data-dir>/out/ski_nature_merged.gpkg (never changed): every line,
 route relation and polygon with piste:type, aerialway or landuse=winter_sports. Buffers
-them, asks the USGS and NRCan catalogs which elevation files cover that area, and copies
-only the parts of each file that the area touches. Writes, under <data-dir>:
+them, asks the USGS, NRCan, LidarBC and DOGAMI catalogs which elevation files cover that
+area, and copies only the parts of each file that the area touches. Writes, under
+<data-dir>:
 
     dem/need_area.gpkg       the area that needs elevation data (ski ways + buffer)
     dem/<source>/<file>/*.tif   pieces of the source files ("cells", 1024 x 1024 pixels
@@ -15,6 +16,8 @@ only the parts of each file that the area touches. Writes, under <data-dir>:
                              vertical datum, source file and date; the geometry is the
                              part of the cell with valid data
     dem/catalog.json         cached catalog answers (re-queried with --refresh)
+    dem/lidarbc_index.gpkg   slim copy of the official LidarBC DEM tile index (downloaded
+                             once, about 320 MB; again with --refresh)
     dem/manifest.json        settings, sources with licences and attribution, counts
     out/dem_coverage.csv     review file: for each resort, the share of ski-way length
                              covered by each resolution
@@ -26,12 +29,17 @@ there (details and licences in SOURCES):
     2 usgs-1m    USGS 3DEP 1 m DEMs, by lidar project           1 m    US
     3 hrdem-1m   NRCan HRDEM mosaic, 1 m                        1 m    Canada
     4 hrdem-2m   NRCan HRDEM mosaic, 2 m                        2 m    Canada
-    5 usgs-ak5m  USGS 3DEP Alaska 5 m IfSAR DTM                 5 m    Alaska
-    6 usgs-13    USGS 3DEP 1/3 arc-second (current tiles)       ~10 m  US
-    7 mrdem-30   NRCan MRDEM-30 DTM                             30 m   Canada
+    5 lidarbc-1m LidarBC 1 m DEM tiles (GeoBC)                  1 m    British Columbia
+    6 dogami-1m  DOGAMI statewide lidar bare-earth mosaic       3 ft   Oregon
+    7 usgs-ak5m  USGS 3DEP Alaska 5 m IfSAR DTM                 5 m    Alaska
+    8 usgs-13    USGS 3DEP 1/3 arc-second (current tiles)       ~10 m  US
+    9 mrdem-30   NRCan MRDEM-30 DTM                             30 m   Canada
 
-All are bare-earth terrain models (DTMs), free to use. Every source is a Cloud Optimized
-GeoTIFF, so only the needed blocks are downloaded (GDAL HTTP range requests).
+All are bare-earth terrain models (DTMs), free to use. The USGS, NRCan and LidarBC files
+are tiled GeoTIFFs (mostly Cloud Optimized), so only the needed blocks are downloaded
+(GDAL HTTP range requests). DOGAMI publishes its mosaic only as an ArcGIS image service:
+each cell is one exportImage request on the service's own 3 ft grid (no resampling), and
+its heights are converted from feet to metres.
 
 Downhill runs, run areas, run routes and lifts get a wide buffer (--buffer-m, 300 m), so
 that slope and aspect around them can be computed later. Other ski ways (nordic, skitour,
@@ -52,10 +60,16 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
+import functools
 import hashlib
+import http.client
 import json
 import math
+import re
+import shutil
 import sys
+import xml.etree.ElementTree as ET
 import time
 import urllib.error
 import urllib.parse
@@ -98,14 +112,19 @@ class Source:
         key: Short name, also the folder under dem/.
         priority: Lower is better. A place uses the best source with data there.
         res_m: Nominal pixel size in metres.
-        catalog: "tnm" (USGS TNM Access API), "stac" (NRCan CCMEO STAC API) or "grid13"
-            (the USGS 1/3 arc-second tiles, whose addresses follow from the 1° grid).
-        dataset: TNM dataset name or STAC collection id.
+        catalog: "tnm" (USGS TNM Access API), "stac" (NRCan CCMEO STAC API), "grid13"
+            (the USGS 1/3 arc-second tiles, whose addresses follow from the 1° grid),
+            "lidarbc" (the LidarBC tile index shapefile) or "imageserver" (an ArcGIS
+            image service, read with exportImage).
+        dataset: TNM dataset name, STAC collection id, or the image service URL.
         datum: Vertical datum of the heights.
         licence: Licence name.
         attribution: Credit line to show wherever the data is used.
         tnm_format: prodFormats filter for TNM queries, or None. The filter keeps TNM fast;
             the Alaska GeoTIFFs are labelled "ArcGrid" and need None.
+        z_factor: Multiplies the source's heights to get metres (0.3048 for feet).
+        bbox: (min lon, min lat, max lon, max lat) the source can cover, or None. Query
+            cells outside it are never asked about.
     """
 
     key: str
@@ -117,19 +136,30 @@ class Source:
     licence: str
     attribution: str
     tnm_format: str | None = "GeoTIFF"
+    z_factor: float = 1.0
+    bbox: tuple | None = None
 
 
 USGS_CREDIT = "U.S. Geological Survey, 3D Elevation Program"
 NRCAN_CREDIT = "Contains information licensed under the Open Government Licence – Canada (Natural Resources Canada, CanElevation Series)"
+LIDARBC_CREDIT = "Contains information licensed under the Open Government Licence – British Columbia (GeoBC, LidarBC)"
+DOGAMI_CREDIT = "Oregon Department of Geology and Mineral Industries (DOGAMI), Oregon Lidar Consortium"
+DOGAMI_DTM_URL = "https://gis.dogami.oregon.gov/arcgis/rest/services/lidar/DIGITAL_TERRAIN_MODEL_MOSAIC/ImageServer"
+FOOT_M = 0.3048           # international foot, the unit of the Oregon mosaic (CRS and heights)
 SOURCES = [
     Source("usgs-s1m", 1, 1.0, "tnm", "Seamless 1-m DEM (S1M)", "NAVD88", "public domain", USGS_CREDIT),
     Source("usgs-1m", 2, 1.0, "tnm", "Digital Elevation Model (DEM) 1 meter", "NAVD88", "public domain", USGS_CREDIT),
     Source("hrdem-1m", 3, 1.0, "stac", "hrdem-mosaic-1m", "CGVD2013", "Open Government Licence – Canada", NRCAN_CREDIT),
     Source("hrdem-2m", 4, 2.0, "stac", "hrdem-mosaic-2m", "CGVD2013", "Open Government Licence – Canada", NRCAN_CREDIT),
-    Source("usgs-ak5m", 5, 5.0, "tnm", "Alaska IFSAR 5 meter DEM", "NAVD88", "public domain", USGS_CREDIT, None),
-    Source("usgs-13", 6, 10.0, "grid13", "National Elevation Dataset (NED) 1/3 arc-second", "NAVD88", "public domain",
+    Source("lidarbc-1m", 5, 1.0, "lidarbc", "LidarBC DEM tile index", "CGVD2013",
+           "Open Government Licence – British Columbia", LIDARBC_CREDIT, bbox=(-139.1, 48.2, -114.0, 60.1)),
+    Source("dogami-1m", 6, 3 * FOOT_M, "imageserver", DOGAMI_DTM_URL, "NAVD88",
+           "free public data (DOGAMI states no licence)", DOGAMI_CREDIT, z_factor=FOOT_M,
+           bbox=(-124.8, 41.9, -116.4, 46.3)),
+    Source("usgs-ak5m", 7, 5.0, "tnm", "Alaska IFSAR 5 meter DEM", "NAVD88", "public domain", USGS_CREDIT, None),
+    Source("usgs-13", 8, 10.0, "grid13", "National Elevation Dataset (NED) 1/3 arc-second", "NAVD88", "public domain",
            USGS_CREDIT),
-    Source("mrdem-30", 7, 30.0, "stac", "mrdem-30", "CGVD2013", "Open Government Licence – Canada", NRCAN_CREDIT),
+    Source("mrdem-30", 9, 30.0, "stac", "mrdem-30", "CGVD2013", "Open Government Licence – Canada", NRCAN_CREDIT),
 ]
 SOURCE_BY_KEY = {s.key: s for s in SOURCES}
 
@@ -141,6 +171,15 @@ USGS_13_URL = "https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF
 STAC_URL = "https://datacube.services.geo.ca/stac/api"
 STAC_ASSET = "dtm"   # bare earth; the HRDEM/MRDEM items also have a "dsm" (tree tops)
 USER_AGENT = "skiing-osm-data/1.0 (elevation download)"
+# LidarBC: an S3-compatible bucket that anyone can list. index/ holds the tile index
+# shapefile (lidar_dem_index_*.shp, one row per DEM tile with its s3Url), refreshed in
+# dated index/update_<date>/ folders; the newest one is used.
+LIDARBC_URL = "https://nrs.objectstore.gov.bc.ca/gdwuts"
+LIDARBC_INDEX_COLUMNS = ["s3Url", "year", "spacing", "open", "oper_name", "maptile"]
+LIDARBC_MAX_RES_M = 2.0   # tiles coarser than this are left to the national sources
+# DOGAMI image service: pixels outside every lidar project come back as this value.
+IMAGE_NODATA = -9999.0
+IMAGE_FOOTPRINT_TOLERANCE_DEG = 0.0002   # project outlines are simplified this much (~20 m)
 
 # ---------------------------------------------------------------- settings
 
@@ -357,8 +396,12 @@ class Item:
 
     @property
     def slug(self) -> str:
-        """Folder name for this file's cells: the file name without extension."""
-        return Path(urllib.parse.urlparse(self.url).path).stem
+        """Folder name for this file's cells: the file name without extension.
+
+        For an image service (".../<name>/ImageServer") it is the service name.
+        """
+        path = Path(urllib.parse.urlparse(self.url).path)
+        return path.parent.name if path.name == "ImageServer" else path.stem
 
     def to_json(self) -> dict:
         return {"source": self.source, "item_id": self.item_id, "url": self.url, "date": self.date,
@@ -367,6 +410,37 @@ class Item:
     @classmethod
     def from_json(cls, d: dict) -> "Item":
         return cls(d["source"], d["item_id"], d["url"], d["date"], shapely.from_wkt(d["footprint"]), d.get("size"))
+
+
+def http_bytes(url: str, data: bytes | None = None, accept: str = "*/*", attempts: int = 6) -> bytes:
+    """GET (or POST, with data) a URL, retrying with backoff.
+
+    Args:
+        url: The address.
+        data: A JSON body to POST, or None for GET.
+        accept: The Accept header.
+        attempts: How many tries before giving up.
+
+    Returns:
+        The response body.
+
+    Raises:
+        urllib.error.URLError: If every attempt fails (or another network error).
+    """
+    headers = {"User-Agent": USER_AGENT, "Accept": accept}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers), timeout=300) as r:
+                return r.read()
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException) as e:
+            if attempt == attempts - 1:
+                raise
+            wait = 2 ** attempt * 3
+            log.info("  request failed (%s); retrying in %ds", e, wait)
+            time.sleep(wait)
+    raise AssertionError("unreachable")
 
 
 def http_json(url: str, data: bytes | None = None, attempts: int = 6) -> dict:
@@ -383,20 +457,38 @@ def http_json(url: str, data: bytes | None = None, attempts: int = 6) -> dict:
     Raises:
         urllib.error.URLError: If every attempt fails.
     """
-    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
-    if data is not None:
-        headers["Content-Type"] = "application/json"
     for attempt in range(attempts):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers), timeout=120) as r:
-                return json.loads(r.read())
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+            return json.loads(http_bytes(url, data, "application/json", attempts))
+        except json.JSONDecodeError as e:
             if attempt == attempts - 1:
                 raise
-            wait = 2 ** attempt * 3
-            log.info("  catalog request failed (%s); retrying in %ds", e, wait)
-            time.sleep(wait)
+            log.info("  catalog answer was not JSON (%s); retrying", e)
+            time.sleep(2 ** attempt * 3)
     raise AssertionError("unreachable")
+
+
+def download(url: str, dest: Path, attempts: int = 6) -> None:
+    """Download a file through a .part file, retrying with backoff.
+
+    Args:
+        url: The address.
+        dest: Where to save it (replaced only once complete).
+        attempts: How many tries before giving up.
+    """
+    part = dest.with_name(dest.name + ".part")
+    for attempt in range(attempts):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=300) as r, open(part, "wb") as f:
+                shutil.copyfileobj(r, f, 1 << 20)
+            part.replace(dest)
+            return
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as e:
+            if attempt == attempts - 1:
+                raise
+            log.info("  download of %s failed (%s); retrying", url, e)
+            time.sleep(2 ** attempt * 3)
 
 
 def head_etag(url: str) -> str | None:
@@ -489,6 +581,327 @@ def grid13_items(source: Source, cx: int, cy: int) -> list[Item]:
     return [Item(source.key, name, USGS_13_URL.format(name=name), "current", foot)]
 
 
+# ---------------------------------------------------------------- LidarBC
+
+def s3_list(bucket_url: str, prefix: str) -> tuple[list[str], list[tuple[str, int]]]:
+    """List one level of a public S3-compatible bucket.
+
+    Args:
+        bucket_url: The bucket's address (no trailing slash).
+        prefix: Folder to list, ending in "/".
+
+    Returns:
+        (folders, files): sub-folder prefixes, and (key, size) per file directly in it.
+    """
+    ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+    folders, files, token = [], [], None
+    while True:
+        params = {"list-type": 2, "prefix": prefix, "delimiter": "/", "max-keys": 1000}
+        if token:
+            params["continuation-token"] = token
+        url = f"{bucket_url}?{urllib.parse.urlencode(params)}"
+        for attempt in range(4):
+            try:
+                root = ET.fromstring(http_bytes(url, accept="application/xml"))
+                break
+            except ET.ParseError:   # a body cut off mid-transfer
+                if attempt == 3:
+                    raise
+                time.sleep(2 ** attempt * 3)
+        folders += [p.text for p in root.iterfind("s3:CommonPrefixes/s3:Prefix", ns)]
+        files += [(c.findtext("s3:Key", namespaces=ns), int(c.findtext("s3:Size", "0", ns)))
+                  for c in root.iterfind("s3:Contents", ns)]
+        token = root.findtext("s3:NextContinuationToken", namespaces=ns)
+        if root.findtext("s3:IsTruncated", namespaces=ns) != "true" or not token:
+            return folders, files
+
+
+def newest_index_folder(folders: list[str]) -> str:
+    """The newest index/update_<date>/ folder, or index/ itself if there is none.
+
+    Folder names mix separators (update_2025-06-30, update_2025_07_14, update_2023_02-22).
+
+    Args:
+        folders: Sub-folders of index/.
+
+    Returns:
+        The folder prefix to read the tile index from.
+    """
+    dated = []
+    for f in folders:
+        m = re.search(r"update_(\d{4})\D?(\d{2})\D?(\d{2})/?$", f)
+        if m:
+            dated.append(("".join(m.groups()), f))
+    return max(dated)[1] if dated else "index/"
+
+
+def spacing_m(text_value) -> float | None:
+    """Pixel size from the index's spacing field ("1 metre", "0.5 m", "2 metres")."""
+    m = re.match(r"\s*(\d+(?:\.\d+)?)", str(text_value or ""))
+    return float(m.group(1)) if m else None
+
+
+def tile_date(url: str, year) -> str:
+    """Acquisition date of a LidarBC tile, from its file name, else its year.
+
+    Newer names carry it after the UTM zone ("..._utm11_20241008_20250813.tif"); older
+    ones only a processing date ("..._utm10_170601.tif"), so the index's year is used.
+
+    Args:
+        url: The tile's address.
+        year: The index's year field.
+
+    Returns:
+        "YYYY-MM-DD", or "YYYY" (or "" if neither is known).
+    """
+    m = re.search(r"_utm\d+_((?:19|20)\d{2})(\d{2})(\d{2})(?:_|\.)", url)
+    if m and 1 <= int(m.group(2)) <= 12 and 1 <= int(m.group(3)) <= 31:
+        return "-".join(m.groups())
+    try:
+        return str(int(float(year)))
+    except (TypeError, ValueError):
+        return ""
+
+
+def load_lidarbc_index(path: Path, refresh: bool) -> gpd.GeoDataFrame:
+    """The LidarBC DEM tile index, from a local slim copy (downloaded when missing).
+
+    The official index is a shapefile in BC Albers whose .dbf is about 300 MB (wide text
+    columns); it is downloaded once, reduced to the columns needed, saved as a small
+    GeoPackage in EPSG:4326 and deleted.
+
+    Args:
+        path: The local copy (dem/lidarbc_index.gpkg).
+        refresh: Download it again even if the local copy exists.
+
+    Returns:
+        One row per DEM tile: url, date, res_m, open (True if released under the open
+        licence), project, tile and geometry (the tile footprint).
+    """
+    if path.exists() and not refresh:
+        return pyogrio.read_dataframe(path)
+    folders, _ = s3_list(LIDARBC_URL, "index/")
+    folder = newest_index_folder(folders)
+    _, files = s3_list(LIDARBC_URL, folder)
+    shp = next((k for k, _ in files if re.search(r"/lidar_dem_index_[^/]*\.shp$", k)), None)
+    if shp is None:
+        raise RuntimeError(f"no lidar_dem_index_*.shp in {LIDARBC_URL}/{folder}")
+    stem = shp[:-4]
+    sizes = dict(files)
+    work = path.parent / "tmp_lidarbc_index"
+    work.mkdir(parents=True, exist_ok=True)
+    total = sum(sizes.get(stem + ext, 0) for ext in (".shp", ".shx", ".dbf", ".prj", ".cpg"))
+    log.info("downloading the LidarBC tile index %s (%s)", shp, human_size(total))
+    for ext in (".shp", ".shx", ".dbf", ".prj", ".cpg"):
+        if stem + ext in sizes:
+            download(f"{LIDARBC_URL}/{stem}{ext}", work / ("index" + ext))
+    raw = pyogrio.read_dataframe(work / "index.shp", columns=LIDARBC_INDEX_COLUMNS)
+    raw = raw[raw.geometry.notna()].to_crs(4326)
+    # A few old addresses hold literal spaces; percent-encode everything but the scheme.
+    urls = [urllib.parse.quote(str(u).strip(), safe=":/") for u in raw["s3Url"]]
+    frame = gpd.GeoDataFrame({
+        "url": urls,
+        "date": [tile_date(u, y) for u, y in zip(urls, raw["year"])],
+        "res_m": [spacing_m(s) for s in raw["spacing"]],
+        "open": [str(o).strip() == "1" for o in raw["open"]],
+        "project": [text(str(p).strip()) for p in raw["oper_name"]],
+        "tile": [text(str(t).strip()) for t in raw["maptile"]],
+        "index_folder": folder,
+    }, geometry=raw.geometry.values, crs=4326)
+    frame = frame[frame["url"].str.lower().str.endswith(".tif")]
+    tmp = tmp_path(path)
+    tmp.unlink(missing_ok=True)
+    pyogrio.write_dataframe(frame, tmp, layer="tiles")
+    finish(tmp, path)
+    shutil.rmtree(work)
+    log.info("LidarBC index: %d DEM tiles (%d openly licensed)", len(frame), int(frame["open"].sum()))
+    return pyogrio.read_dataframe(path)
+
+
+def lidarbc_items(source: Source, bbox: tuple, index: gpd.GeoDataFrame) -> list[Item]:
+    """The LidarBC DEM tiles that overlap a box.
+
+    Only tiles released under the open licence (index field open = 1) and no coarser than
+    LIDARBC_MAX_RES_M are kept; tiles whose spacing the index leaves blank are kept too
+    (each cell's real pixel size is measured from the file). Projects overlap; catalog()
+    puts the newest first.
+
+    Args:
+        source: The lidarbc-1m source.
+        bbox: (min lon, min lat, max lon, max lat).
+        index: Output of load_lidarbc_index.
+
+    Returns:
+        One Item per tile, pointing at its GeoTIFF on the objectstore.
+    """
+    hits = index.sindex.query(shapely.box(*bbox), predicate="intersects")
+    rows = index.iloc[np.sort(hits)]
+    rows = rows[rows["open"].astype(bool) & (rows["res_m"].fillna(0) <= LIDARBC_MAX_RES_M)]
+    return [Item(source.key, r.tile or Path(r.url).stem, r.url, r.date or "", r.geometry)
+            for r in rows.itertuples()]
+
+
+# ---------------------------------------------------------------- ArcGIS image services
+
+def esri_polygon(geom: dict):
+    """An Esri JSON polygon as a shapely geometry.
+
+    Esri rings are clockwise for outer boundaries and counter-clockwise for holes.
+
+    Args:
+        geom: {"rings": [[[x, y], ...], ...]}.
+
+    Returns:
+        A (Multi)Polygon, or None if it has no area.
+    """
+    outer, holes = [], []
+    for ring in geom.get("rings") or []:
+        if len(ring) < 4:
+            continue
+        lr = shapely.LinearRing([p[:2] for p in ring])
+        (holes if lr.is_ccw else outer).append(shapely.Polygon(lr))
+    if not outer:
+        return None
+    shape = shapely.union_all(shapely.make_valid(np.array(outer, dtype=object)))
+    if holes:
+        shape = shapely.difference(shape, shapely.union_all(shapely.make_valid(np.array(holes, dtype=object))))
+    return polygonal(shape)
+
+
+def imageserver_items(source: Source, bbox: tuple) -> list[Item]:
+    """The lidar projects of an image service mosaic that overlap a box, as one Item.
+
+    The service is read as a whole (exportImage), so it is one "file"; its footprint is
+    the union of the projects' outlines. Every query cell returns this same Item with the
+    footprint of its own projects; catalog() joins them.
+
+    Args:
+        source: A source with catalog "imageserver" (dataset = the service URL).
+        bbox: (min lon, min lat, max lon, max lat).
+
+    Returns:
+        [Item], or [] if no project overlaps the box.
+    """
+    shapes, years, offset = [], [], 0
+    while True:
+        params = {"f": "json", "where": "Category=1", "geometry": ",".join(f"{v:.6f}" for v in bbox),
+                  "geometryType": "esriGeometryEnvelope", "inSR": 4326, "outSR": 4326,
+                  "spatialRel": "esriSpatialRelIntersects", "outFields": "Name,ZOrder", "returnGeometry": "true",
+                  "maxAllowableOffset": IMAGE_FOOTPRINT_TOLERANCE_DEG, "resultOffset": offset}
+        page = http_json(f"{source.dataset}/query?{urllib.parse.urlencode(params)}")
+        if "error" in page:
+            raise RuntimeError(f"{source.dataset} query failed: {page['error']}")
+        feats = page.get("features") or []
+        for f in feats:
+            shape = esri_polygon(f.get("geometry") or {})
+            if shape is not None:
+                shapes.append(shape)
+                z = (f.get("attributes") or {}).get("ZOrder")
+                if isinstance(z, (int, float)) and 1900 < z < 2100:
+                    years.append(int(z))
+        offset += len(feats)
+        if not feats or not page.get("exceededTransferLimit"):
+            break
+    if not shapes:
+        return []
+    name = Path(urllib.parse.urlparse(source.dataset).path).parent.name
+    return [Item(source.key, name, source.dataset, str(max(years)) if years else "", shapely.union_all(shapes))]
+
+
+@dataclass
+class ImageService:
+    """An ArcGIS image service, read like a (huge) rasterio dataset.
+
+    Only what plan_cells and fetch_cell use is provided: crs, transform, width, height,
+    nodata, window_transform() and read(). read() asks exportImage for exactly the
+    window's pixels on the service's own grid, with nearest-neighbour sampling, so the
+    values are the mosaic's own.
+
+    Attributes:
+        url: The ImageServer address.
+        crs: Its CRS (rasterio CRS).
+        epsg: The CRS's EPSG code, for the requests.
+        transform: Affine transform of its pixel grid.
+        width, height: Size of the pixel grid.
+        nodata: The value requested for pixels without data.
+    """
+
+    url: str
+    crs: object
+    epsg: int
+    transform: object
+    width: int
+    height: int
+    nodata: float = IMAGE_NODATA
+
+    def window_transform(self, window):
+        from rasterio.windows import transform as window_transform
+
+        return window_transform(window, self.transform)
+
+    def read(self, band: int = 1, window=None, out_shape=None, resampling=None) -> np.ndarray:
+        """Pixels of one window, optionally at a coarser out_shape (rows, cols)."""
+        import rasterio
+        from rasterio.windows import bounds as window_bounds
+
+        h, w = out_shape or (int(window.height), int(window.width))
+        x0, y0, x1, y1 = window_bounds(window, self.transform)
+        params = {"bbox": f"{x0!r},{y0!r},{x1!r},{y1!r}", "bboxSR": self.epsg, "imageSR": self.epsg,
+                  "size": f"{w},{h}", "format": "tiff", "pixelType": "F32", "noData": self.nodata,
+                  "noDataInterpretation": "esriNoDataMatchAny", "interpolation": "RSP_NearestNeighbor",
+                  "compression": "LZ77", "f": "image"}
+        data = http_bytes(f"{self.url}/exportImage?{urllib.parse.urlencode(params)}", accept="image/tiff")
+        try:
+            with rasterio.MemoryFile(data) as mem, mem.open() as ds:
+                arr = ds.read(band)
+        except rasterio.errors.RasterioIOError:
+            raise RuntimeError(f"exportImage did not return a GeoTIFF: {data[:300]!r}") from None
+        if arr.shape != (h, w):
+            raise RuntimeError(f"exportImage returned {arr.shape}, asked for {(h, w)}")
+        return arr
+
+
+@functools.lru_cache(maxsize=None)
+def image_service(url: str) -> ImageService:
+    """Open an ArcGIS image service: its CRS and pixel grid, from the service description.
+
+    Args:
+        url: The ImageServer address.
+
+    Returns:
+        An ImageService.
+    """
+    from affine import Affine
+    from rasterio.crs import CRS
+
+    info = http_json(f"{url}?f=json")
+    sr, e = info["spatialReference"], info["extent"]
+    epsg = int(sr.get("latestWkid") or sr["wkid"])
+    px, py = float(info["pixelSizeX"]), float(info["pixelSizeY"])
+    width = round((e["xmax"] - e["xmin"]) / px)
+    height = round((e["ymax"] - e["ymin"]) / py)
+    return ImageService(url, CRS.from_epsg(epsg), epsg, Affine(px, 0, e["xmin"], 0, -py, e["ymax"]), width, height)
+
+
+@contextlib.contextmanager
+def open_item(item: Item):
+    """Open a catalog item for reading: a rasterio dataset, or an ImageService.
+
+    Args:
+        item: The remote file (or service).
+
+    Yields:
+        An object with crs, transform, width, height, nodata, window_transform() and read().
+    """
+    if SOURCE_BY_KEY[item.source].catalog == "imageserver":
+        yield image_service(item.url)
+        return
+    import rasterio
+
+    with rasterio.Env(**GDAL_OPTIONS), rasterio.open(item.url) as ds:
+        yield ds
+
+
 def query_cells(need) -> list[tuple[int, int, tuple]]:
     """The catalog query grid cells that the need area touches.
 
@@ -522,19 +935,30 @@ class Catalog:
     sources left uncovered, which keeps the slow coarse-data queries few.
 
     Args:
-        path: Path of catalog.json.
-        refresh: Ignore the cached answers and ask again.
+        path: Path of catalog.json. The LidarBC tile index is kept beside it.
+        refresh: Ignore the cached answers (and the LidarBC index) and ask again.
     """
 
     def __init__(self, path: Path, refresh: bool):
         self.path = path
+        self.refresh = refresh
         self.cache = {} if refresh else (read_json(path) or {}).get("cells", {})
+        self._lidarbc = None
 
     def save(self) -> None:
         write_json(self.path, {"queried": now_iso(), "cells": self.cache})
 
+    def lidarbc_index(self) -> gpd.GeoDataFrame:
+        """The LidarBC tile index, loaded (or downloaded) on first use."""
+        if self._lidarbc is None:
+            self._lidarbc = load_lidarbc_index(self.path.parent / "lidarbc_index.gpkg", self.refresh)
+        return self._lidarbc
+
     def items(self, src: Source, area) -> list[Item]:
         """The files of one source that overlap an area.
+
+        An item listed by several query cells (an image service) gets the union of the
+        footprints and the newest of the dates.
 
         Args:
             src: The source.
@@ -543,13 +967,24 @@ class Catalog:
         Returns:
             The files, newest first.
         """
-        fetch = tnm_items if src.catalog == "tnm" else stac_items
+        fetch = {"tnm": tnm_items, "stac": stac_items, "imageserver": imageserver_items,
+                 "lidarbc": lambda s, b: lidarbc_items(s, b, self.lidarbc_index())}.get(src.catalog)
         found: dict[str, Item] = {}
+
+        def add(it: Item) -> None:
+            seen = found.get(it.url)
+            if seen is None:
+                found[it.url] = it
+            elif not seen.footprint.equals(it.footprint):
+                seen.footprint = shapely.union_all([seen.footprint, it.footprint])
+                seen.date = max(seen.date, it.date)
+
         asked = 0
-        for cx, cy, bbox in query_cells(area):
+        query_area = area if src.bbox is None else polygonal(shapely.intersection(area, shapely.box(*src.bbox)))
+        for cx, cy, bbox in query_cells(query_area) if query_area is not None else []:
             if src.catalog == "grid13":
                 for it in grid13_items(src, cx, cy):
-                    found.setdefault(it.url, it)
+                    add(it)
                 continue
             key = f"{src.key}|{cx},{cy}"
             if key not in self.cache:
@@ -558,7 +993,7 @@ class Catalog:
                 if asked % 25 == 0:
                     self.save()
             for d in self.cache[key]:
-                found.setdefault(d["url"], Item.from_json(d))
+                add(Item.from_json(d))
         self.save()
         shapely.prepare(area)
         items = [it for it in found.values() if shapely.intersects(area, it.footprint)]
@@ -694,11 +1129,13 @@ def plan_cells(item: Item, target, dem_dir: Path, ds) -> list[Cell]:
 
 
 def pixel_size_m(ds) -> float:
-    """Pixel size of a raster in metres (converted from degrees for geographic CRSs)."""
+    """Pixel size of a raster in metres (converted from degrees or feet as needed)."""
     size = abs(ds.transform.a)
     if ds.crs.is_geographic:
         lat = ds.transform.f + ds.transform.e * ds.height / 2
         size *= 111_320 * math.cos(math.radians(lat))
+    else:
+        size *= ds.crs.linear_units_factor[1]
     return size
 
 
@@ -771,7 +1208,7 @@ def fetch_cell(cell: Cell, full: bool) -> dict | None:
 
     col_off, row_off, width, height = cell.window
     window = Window(col_off, row_off, width, height)
-    with rasterio.Env(**GDAL_OPTIONS), rasterio.open(cell.item.url) as ds:
+    with open_item(cell.item) as ds:
         res = pixel_size_m(ds)
         win_transform = ds.window_transform(window)
         nodata = ds.nodata
@@ -785,6 +1222,7 @@ def fetch_cell(cell: Cell, full: bool) -> dict | None:
     bad = ~np.isfinite(arr) | (arr < -1e4)
     if nodata is not None and np.isfinite(nodata):
         bad |= arr == nodata
+    arr *= SOURCE_BY_KEY[cell.item.source].z_factor
     if cell.keep is not None and not cell.keep.is_empty:
         import rasterio.features
         bad |= rasterio.features.geometry_mask([cell.keep], arr.shape, win_transform, all_touched=True)
@@ -885,15 +1323,16 @@ def run_sources(sources: list[Source], catalog: "Catalog", need, dem_dir: Path, 
             if target is None:
                 continue
             try:
-                with rasterio.Env(**GDAL_OPTIONS), rasterio.open(item.url) as ds:
+                with open_item(item) as ds:
                     cells = plan_cells(item, target, dem_dir, ds)
-            except rasterio.errors.RasterioIOError as e:
+            except (rasterio.errors.RasterioIOError, urllib.error.URLError) as e:
                 log.warning("  skipping %s: %s", item.url, e)
                 continue
             if not cells:
                 continue
             if full and (refresh or item.url not in etags):
-                tag = head_etag(item.url)
+                # An image service has no ETag; the year of its newest project stands in.
+                tag = f"newest-project:{item.date}" if src.catalog == "imageserver" else head_etag(item.url)
                 if item.url in etags and tag and tag != etags[item.url]:
                     log.info("  %s changed remotely; fetching its cells again", item.slug)
                     for c in cells:

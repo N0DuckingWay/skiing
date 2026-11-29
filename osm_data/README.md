@@ -195,7 +195,7 @@ python osm_data/elevation.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing
 ```
 
 ### Sources
-All are free, bare-earth terrain models (DTMs, not tree-top surface models), and all are Cloud Optimized GeoTIFFs, so only the parts near ski ways are downloaded. Each place uses the best source that has data there:
+All are free, bare-earth terrain models (DTMs, not tree-top surface models), and only the parts near ski ways are downloaded: the USGS, NRCan and LidarBC files are tiled GeoTIFFs read by HTTP range requests, and the Oregon mosaic is read through its image service. Each place uses the best source that has data there:
 
 | Priority | Source (`--sources` key) | Pixel | Where | Licence |
 |---|---|---|---|---|
@@ -203,32 +203,38 @@ All are free, bare-earth terrain models (DTMs, not tree-top surface models), and
 | 2 | USGS 3DEP 1 m DEMs by lidar project (`usgs-1m`) | 1 m | US, where S1M isn't out yet | public domain |
 | 3 | NRCan HRDEM mosaic, 1 m (`hrdem-1m`) | 1 m | Canada, lidar areas | Open Government Licence – Canada |
 | 4 | NRCan HRDEM mosaic, 2 m (`hrdem-2m`) | 2 m | Canada, lidar areas | Open Government Licence – Canada |
-| 5 | USGS 3DEP Alaska IfSAR DTM (`usgs-ak5m`) | 5 m | Alaska | public domain |
-| 6 | USGS 3DEP 1/3 arc-second (`usgs-13`) | ~10 m | all of the US | public domain |
-| 7 | NRCan MRDEM-30 DTM (`mrdem-30`) | 30 m | all of Canada | Open Government Licence – Canada |
+| 5 | LidarBC DEM tiles, GeoBC (`lidarbc-1m`) | 1 m | British Columbia, lidar areas | Open Government Licence – British Columbia |
+| 6 | DOGAMI statewide lidar bare-earth mosaic (`dogami-1m`) | 3 ft (0.91 m) | Oregon, ~99% of the state | free public data, no licence stated |
+| 7 | USGS 3DEP Alaska IfSAR DTM (`usgs-ak5m`) | 5 m | Alaska | public domain |
+| 8 | USGS 3DEP 1/3 arc-second (`usgs-13`) | ~10 m | all of the US | public domain |
+| 9 | NRCan MRDEM-30 DTM (`mrdem-30`) | 30 m | all of Canada | Open Government Licence – Canada |
 
 - About 1 m is the finest useful grid: the lidar behind these models has a few ground points per square metre.
-- Heights are in metres above the source's vertical datum, NAVD88 (US) or CGVD2013 (Canada). They aren't converted; a way measured on both is flagged `mixed_datum`.
-- NRCan data needs the credit line stored in `dem/manifest.json` wherever it's shown.
-- **Coverage (first run, 2026-11-29):** 78% of ski-way length is measured on 1 m data, 2% on 5 m (Alaska), 3% on 10 m and 16% on 30 m; nothing is left without data. The 30 m share is mostly British Columbia and Alberta, where HRDEM has no lidar yet (Whistler Blackcomb, Sun Peaks, Big White, Red Mountain, Banff Sunshine, Lake Louise); the 10 m share includes Mt. Hood Meadows and Mt. Bachelor in Oregon. Free provincial or state lidar (LidarBC, Oregon DOGAMI) would be the next sources to add; neither publishes cloud-optimized tiles with a catalog, so each needs its own access code.
+- Heights are in metres above the source's vertical datum, NAVD88 (US, including Oregon) or CGVD2013 (Canada, including LidarBC). They aren't converted between datums; a way measured on both is flagged `mixed_datum`. The Oregon mosaic is in feet and is converted to metres.
+- NRCan, LidarBC and DOGAMI data need the credit lines stored in `dem/manifest.json` wherever they're shown.
+- **LidarBC** publishes its DEM tiles in a public bucket (`nrs.objectstore.gov.bc.ca/gdwuts`) with an official tile index shapefile (`index/update_<date>/lidar_dem_index_*.shp`). The index is downloaded once (about 310 MB, ten seconds) and kept as `dem/lidarbc_index.gpkg` (46 MB); `--refresh` downloads it again. Only tiles the index marks as openly licensed (`open = 1`, all but about 1%) and no coarser than 2 m are used. Where projects overlap, the newest is used first.
+- **DOGAMI** (Oregon Department of Geology and Mineral Industries) offers its statewide mosaic only as 60,000 ft zip downloads or as an ArcGIS image service. The script uses the service: each cell is one `exportImage` request on the mosaic's own 3 ft grid (Oregon Lambert, feet; nearest neighbour, so pixels are the mosaic's own values), and the cells stay in that CRS. Where projects overlap, the mosaic shows the newest. DOGAMI calls the data free to use but states no licence; credit DOGAMI and the Oregon Lidar Consortium.
+- **Alberta** has no free, openly licensed lidar DEM to add: ABMI's 1 m bare-earth DEM is free only for non-commercial use, Government of Alberta lidar is sold through AltaLIS, and nothing is published for Banff National Park. Alberta resorts stay on MRDEM-30.
+- **Coverage (2026-11-29, with LidarBC and DOGAMI):** 84% of ski-way length is measured on 1 m data (78% before the two provincial/state sources), 2% on 5 m, 0.7% on 10 m and 13% on 30 m; nothing is left without data. Oregon resorts went from 10 m to 1 m (Mt. Hood Meadows 99%, Mt. Bachelor 99%, Timberline 99%, Hoodoo 99%). In BC, Red Mountain (100%), Apex (100%) and Silver Star (100%, from 43%) are now on 1 m, and Big White is partly (37%): the 2024–25 LidarBC acquisition ends inside the resort. Still on 30 m, because no openly licensed lidar covers them: Whistler Blackcomb and Mt Seymour (LidarBC has only valley-floor floodplain tiles there), Sun Peaks (4%; the 2019 Thompson project is not openly licensed), Mount Washington, and all Alberta resorts (Banff Sunshine, Lake Louise, Norquay, Marmot Basin). The LidarBC index lists whole 1:20,000 sheets for some old projects whose data covers only part of the sheet, so the index alone overstates coverage; `dem_coverage.csv` measures what the cells actually hold.
 
 ### `download_dem.py`
 - **Need area:** each ski way plus a buffer: 300 m (`--buffer-m`) around downhill runs, run areas, run routes and lifts, so slope and aspect around them can be computed later, and 30 m (`--narrow-buffer-m`) around other ski ways and resort outlines.
-- **Catalogs:** the USGS TNM Access API and NRCan's STAC API are asked, per 1° cell of the need area, which files overlap it. Answers are cached in `dem/catalog.json`; `--refresh` asks again.
-- **Cells:** each source file is read in cells of 2048 × 2048 pixels (plus 1 pixel of overlap, so sampling works at cell edges), and only cells that overlap the part of the need area no better file has covered are fetched. Cells keep the source's own grid and CRS and are never resampled; missing data is NaN.
+- **Catalogs:** the USGS TNM Access API, NRCan's STAC API, the LidarBC tile index and the DOGAMI image service's project list are asked, per 1° cell of the need area, which files overlap it (LidarBC and DOGAMI only inside BC and Oregon). Answers are cached in `dem/catalog.json`; `--refresh` asks again.
+- **Cells:** each source file is read in cells of 1024 × 1024 pixels (plus 1 pixel of overlap, so sampling works at cell edges), and only cells that overlap the part of the need area no better file has covered are fetched. Cells keep the source's own grid and CRS and are never resampled; missing data is NaN.
 - **Outputs** (under `<data-dir>`):
 
 | File | Contents |
 |---|---|
 | `dem/need_area.gpkg` | The need area. |
-| `dem/<source>/<file>/c###_r###.tif` | The cells. |
+| `dem/<source>/<file>/x<col>_y<row>_<width>x<height>.tif` | The cells, named after their pixel window in the source file. |
+| `dem/lidarbc_index.gpkg` | Slim copy of the LidarBC tile index (address, date, pixel size, open flag, project per tile). |
 | `dem/dem_index.gpkg` | One row per cell: path, source, priority, pixel size, vertical datum, source file, date and ETag; the geometry is the part of the cell with data (traced on 16 m blocks, never claiming data that isn't there). |
 | `dem/manifest.json` | Settings, sources with licences and credit lines, counts, uncovered area. |
 | `out/dem_coverage.csv` | Review file: per resort, the share of ski-way length covered at 1 m, 2 m, 5 m, 10 m, 30 m or not at all, with openstreetmap.org links. |
 
 - **Cells are masked:** pixels more than 40 m outside the area a cell was fetched for are set to NaN, which compresses to almost nothing, so disk use follows the need area (5,700 km²) rather than the cells' full squares. A change to the need area (new ways, other buffers) therefore fetches the cells again.
 - **USGS 1/3 arc-second tiles** are addressed directly by their 1° name (`13/TIFF/current/n44w111/…`): the TNM catalog lists only dated copies of them and is too slow to ask about every cell. Tiles that don't exist (sea, Canada) are skipped.
-- **Safe to rerun:** it does nothing if the index is newer than the merged GeoPackage and the settings and script haven't changed. Cells already on disk are reused, so an interrupted run resumes. Cells no longer needed are deleted. `--refresh` re-checks each file's ETag and fetches changed files again; `--force` re-plans; `--report` reads only low-resolution overviews and writes only an approximate `dem_coverage.csv`; `--sources` limits the sources.
+- **Safe to rerun:** it does nothing if the index is newer than the merged GeoPackage and the settings and script haven't changed. Cells already on disk are reused, so an interrupted run resumes. Cells no longer needed are deleted. `--refresh` re-checks each file's ETag (for DOGAMI: the year of its newest project) and fetches changed files again; `--force` re-plans; `--report` reads only low-resolution overviews and writes only an approximate `dem_coverage.csv`; `--sources` limits the sources.
 
 ### `elevation.py`
 - **Lines** (runs, lifts, routes): each part is densified in its local UTM zone to the pixel size of the finest DEM it crosses (1 m in most places). Each point takes its height from the best source with data there, by bilinear interpolation in that cell's own grid.
@@ -363,7 +369,7 @@ Flags: `--data-dir`, `--input` (another GeoPackage), `--dbname` (default `skiing
 7. **Trim:** converts to GeoPackage with GDAL and keeps only features that intersect the exact 10-mile zone.
 
 ## Cost (full US + Canada)
-**Elevation** (first run, 2026-11-29): `download_dem.py` took about 2 h 15 min: half an hour of catalog queries (the USGS API often answers with 504 timeouts; requests retry) and 1 h 45 min of downloads. It keeps 9.1 GB in 21,914 cells under `dem/`. A rerun that only re-reads the cells takes about 30 minutes. `elevation.py` takes 6 minutes and writes `ski_elevation.gpkg` (900 MB). The database grows by about 1 GB, to 3.1 GB.
+**Elevation** (first run, 2026-11-29): `download_dem.py` took about 2 h 15 min: half an hour of catalog queries (the USGS API often answers with 504 timeouts; requests retry) and 1 h 45 min of downloads. Adding LidarBC and DOGAMI took another 23 minutes (LidarBC: 844 cells, 390 MB; DOGAMI: 371 cells, 230 MB, about 2–3 s per exportImage). It keeps 10.4 GB in 23,114 cells under `dem/`. A rerun that only re-reads the cells takes about 30 minutes. `elevation.py` takes 6 minutes and writes `ski_elevation.gpkg` (900 MB). The database grows by about 1 GB, to 3.1 GB.
 
 Measured on the first full run (snapshot 2026-11-08), on a 12-core Mac with 16 GB RAM.
 - **Kept between runs:** 32 GB.
