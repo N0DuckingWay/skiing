@@ -9,6 +9,7 @@ The local database also needs PostgreSQL and PostGIS (see "Local database"). The
 - **osmium-tool:** command-line tool for filtering raw OSM files (`brew install osmium-tool`).
 - **GDAL:** converts map file formats; its `ogr2ogr` command writes the GeoPackage layers.
 - **Python packages:** geopandas, shapely, pyogrio; `merge_features.py` also uses pyosmium, scipy and rapidfuzz, and its tests use pytest.
+- **Elevation steps:** `download_dem.py` and `elevation.py` also use rasterio, pystac-client and exactextract. Install them from conda-forge only (mixing in the `defaults` channel makes the solver take an hour): `conda install -n coding-projects --override-channels -c conda-forge --freeze-installed rasterio pystac-client exactextract`.
 
 ## Run it
 Keep the data in the main checkout, not in a git worktree, so it survives worktree cleanup:
@@ -182,8 +183,80 @@ New columns on every layer except `points` (empty on untouched rows):
 
 **Tests:** `python -m pytest osm_data/tests` checks the name matching, attribute rules and linking on small examples.
 
+## Elevation
+Two steps give every ski way an elevation profile: `download_dem.py` fetches free elevation models (DEMs) around the ski ways, and `elevation.py` measures each way on them. "Ski ways" are every line, route relation and polygon in `ski_nature_merged.gpkg` with `piste:type`, `aerialway` or `landuse=winter_sports`: runs of every piste type, lifts, run areas, run routes and resort outlines. Neither step changes `ski_nature_merged.gpkg`.
+
+```bash
+python osm_data/download_dem.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
+```
+
+```bash
+python osm_data/elevation.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
+```
+
+### Sources
+All are free, bare-earth terrain models (DTMs, not tree-top surface models), and only the parts near ski ways are downloaded: the USGS, NRCan and LidarBC files are tiled GeoTIFFs read by HTTP range requests, and the Oregon mosaic is read through its image service. Each place uses the best source that has data there:
+
+| Priority | Source (`--sources` key) | Pixel | Where | Licence |
+|---|---|---|---|---|
+| 1 | USGS 3DEP seamless 1 m DEM, S1M (`usgs-s1m`) | 1 m | US, still being produced | public domain |
+| 2 | USGS 3DEP 1 m DEMs by lidar project (`usgs-1m`) | 1 m | US, where S1M isn't out yet | public domain |
+| 3 | NRCan HRDEM mosaic, 1 m (`hrdem-1m`) | 1 m | Canada, lidar areas | Open Government Licence – Canada |
+| 4 | NRCan HRDEM mosaic, 2 m (`hrdem-2m`) | 2 m | Canada, lidar areas | Open Government Licence – Canada |
+| 5 | LidarBC DEM tiles, GeoBC (`lidarbc-1m`) | 1 m | British Columbia, lidar areas | Open Government Licence – British Columbia |
+| 6 | DOGAMI statewide lidar bare-earth mosaic (`dogami-1m`) | 3 ft (0.91 m) | Oregon, ~99% of the state | free public data, no licence stated |
+| 7 | USGS 3DEP Alaska IfSAR DTM (`usgs-ak5m`) | 5 m | Alaska | public domain |
+| 8 | USGS 3DEP 1/3 arc-second (`usgs-13`) | ~10 m | all of the US | public domain |
+| 9 | NRCan MRDEM-30 DTM (`mrdem-30`) | 30 m | all of Canada | Open Government Licence – Canada |
+
+- About 1 m is the finest useful grid: the lidar behind these models has a few ground points per square metre.
+- Heights are in metres above the source's vertical datum, NAVD88 (US, including Oregon) or CGVD2013 (Canada, including LidarBC). They aren't converted between datums; a way measured on both is flagged `mixed_datum`. The Oregon mosaic is in feet and is converted to metres.
+- NRCan, LidarBC and DOGAMI data need the credit lines stored in `dem/manifest.json` wherever they're shown.
+- **LidarBC** publishes its DEM tiles in a public bucket (`nrs.objectstore.gov.bc.ca/gdwuts`) with an official tile index shapefile (`index/update_<date>/lidar_dem_index_*.shp`). The index is downloaded once (about 310 MB, ten seconds) and kept as `dem/lidarbc_index.gpkg` (46 MB); `--refresh` downloads it again. Only tiles the index marks as openly licensed (`open = 1`, all but about 1%) and no coarser than 2 m are used. Where projects overlap, the newest is used first.
+- **DOGAMI** (Oregon Department of Geology and Mineral Industries) offers its statewide mosaic only as 60,000 ft zip downloads or as an ArcGIS image service. The script uses the service: each cell is one `exportImage` request on the mosaic's own 3 ft grid (Oregon Lambert, feet; nearest neighbour, so pixels are the mosaic's own values), and the cells stay in that CRS. Where projects overlap, the mosaic shows the newest. DOGAMI calls the data free to use but states no licence; credit DOGAMI and the Oregon Lidar Consortium.
+- **Alberta** has no free, openly licensed lidar DEM to add: ABMI's 1 m bare-earth DEM is free only for non-commercial use, Government of Alberta lidar is sold through AltaLIS, and nothing is published for Banff National Park. Alberta resorts stay on MRDEM-30.
+- **Coverage (2026-11-29, with LidarBC and DOGAMI):** 84% of ski-way length is measured on 1 m data (78% before the two provincial/state sources; `dem_coverage.csv` also counts the outlines of areas, and for lines alone the figure is 83%), 2% on 5 m, 0.7% on 10 m and 13% on 30 m; nothing is left without data. Oregon resorts went from 10 m to 1 m (Mt. Hood Meadows 99%, Mt. Bachelor 99%, Timberline 99%, Hoodoo 99%). In BC, Red Mountain (100%), Apex (100%) and Silver Star (100%, from 43%) are now on 1 m, and Big White is partly (37%): the 2024–25 LidarBC acquisition ends inside the resort. Still on 30 m, because no openly licensed lidar covers them: Whistler Blackcomb and Mt Seymour (LidarBC has only valley-floor floodplain tiles there), Sun Peaks (4%; the 2019 Thompson project is not openly licensed), Mount Washington, and all Alberta resorts (Banff Sunshine, Lake Louise, Norquay, Marmot Basin). The LidarBC index lists whole 1:20,000 sheets for some old projects whose data covers only part of the sheet, so the index alone overstates coverage; `dem_coverage.csv` measures what the cells actually hold.
+
+### `download_dem.py`
+- **Need area:** each ski way plus a buffer: 300 m (`--buffer-m`) around downhill runs, run areas, run routes and lifts, so slope and aspect around them can be computed later, and 30 m (`--narrow-buffer-m`) around other ski ways and resort outlines.
+- **Catalogs:** the USGS TNM Access API, NRCan's STAC API, the LidarBC tile index and the DOGAMI image service's project list are asked, per 1° cell of the need area, which files overlap it (LidarBC and DOGAMI only inside BC and Oregon). Answers are cached in `dem/catalog.json`; `--refresh` asks again.
+- **Cells:** each source file is read in cells of 1024 × 1024 pixels (plus 1 pixel of overlap, so sampling works at cell edges), and only cells that overlap the part of the need area no better file has covered are fetched. Cells keep the source's own grid and CRS and are never resampled; missing data is NaN.
+- **Outputs** (under `<data-dir>`):
+
+| File | Contents |
+|---|---|
+| `dem/need_area.gpkg` | The need area. |
+| `dem/<source>/<file>/x<col>_y<row>_<width>x<height>.tif` | The cells, named after their pixel window in the source file. |
+| `dem/lidarbc_index.gpkg` | Slim copy of the LidarBC tile index (address, date, pixel size, open flag, project per tile). |
+| `dem/dem_index.gpkg` | One row per cell: path, source, priority, pixel size, vertical datum, source file, date and ETag; the geometry is the part of the cell with data (traced on 16 m blocks, never claiming data that isn't there). |
+| `dem/manifest.json` | Settings, sources with licences and credit lines, counts, uncovered area. |
+| `out/dem_coverage.csv` | Review file: per resort, the share of ski-way length covered at 1 m, 2 m, 5 m, 10 m, 30 m or not at all, with openstreetmap.org links. |
+
+- **Cells are masked:** pixels more than 40 m outside the area a cell was fetched for are set to NaN, which compresses to almost nothing, so disk use follows the need area (5,700 km²) rather than the cells' full squares. A change to the need area (new ways, other buffers) therefore fetches the cells again.
+- **USGS 1/3 arc-second tiles** are addressed directly by their 1° name (`13/TIFF/current/n44w111/…`): the TNM catalog lists only dated copies of them and is too slow to ask about every cell. Tiles that don't exist (sea, Canada) are skipped.
+- **Safe to rerun:** it does nothing if the index is newer than the merged GeoPackage and the settings and script haven't changed. Cells already on disk are reused, so an interrupted run resumes. Cells no longer needed are deleted. `--refresh` re-checks each file's ETag (for DOGAMI: the year of its newest project) and fetches changed files again; `--force` re-plans; `--report` reads only low-resolution overviews and writes only an approximate `dem_coverage.csv`; `--sources` limits the sources.
+
+### `elevation.py`
+- **Lines** (runs, lifts, routes): each part is densified in its local UTM zone to the pixel size of the finest DEM it crosses (1 m in most places). Each point takes its height from the best source with data there, by bilinear interpolation in that cell's own grid.
+- **Polygons** (resorts, run areas): min, max and mean height, from `exactextract` (partial pixels weighted). Each part of a polygon is measured on the best source covering it.
+- **Outputs** (under `out/`):
+
+| File | Contents |
+|---|---|
+| `ski_elevation.gpkg` | `way_elevation`: one row per ski way, no geometry. `way_profiles`: each line ski way as a 3D line (longitude, latitude, height). Both are keyed by `layer` + `osm_key` (`w123`, `r456`: the same form as `merged_ids`). |
+| `ski_elevation.json` | Inputs (with the merged GeoPackage's size and time, which `load_database.py` checks), rules hash, counts, flags, the ele-tag check. |
+| `elevation_review.csv`, `elevation_review.html` | One row per flag of each flagged way, and per mismatched ele tag, with openstreetmap.org and map links; the page also draws each way's profile. |
+
+- **`way_elevation` columns:** `kind` (`run`, `piste`, `lift`, `run_route`, `route`, `resort`, `run_area`, `piste_area`, `lift_area`), `name`, `resort` (the resort outline it overlaps), `ele_start` and `ele_end` (in the direction the way is drawn), `ele_min`, `ele_max`, `ele_mean` (polygons), `drop_m` (start minus end), `ascent_m` and `descent_m` (ignoring wiggles under 1 m), `length_2d_m` (on the WGS84 ellipsoid) and `length_3d_m`, `area_m2` and `covered_share` (polygons), `avg_grade_pct` (start-to-end height difference over length), `max_grade_pct` and `p90_grade_pct` (over 20 m), `dem_source` (most used), `dem_sources`, `dem_res_m` (coarsest used), `share_1m`, `vertical_datum`, `spacing_m`, `n_samples`, `nodata_samples`, `flags`.
+- **Flags:** `uphill` (a downhill run whose end is 5 m or more above its start; OSM draws runs in the direction of travel), `lift_reversed` (a lift whose end is 5 m or more below its start; lifts are drawn bottom to top), `steep` (a ground grade over 100%: a couloir, or a DEM or drawing error; never set on lifts, whose profile is the ground under the cable), `coarse` (some heights from 10 m or 30 m data), `mixed_sources`, `mixed_datum`, `partial_data`, `no_data`. No feature is changed; the flags are for review on openstreetmap.org.
+- **Ele-tag check:** peaks, saddles and lift stations with an OSM `ele` tag are compared with the DEM; the median and 90th-percentile differences go in the manifest, and differences over 25 m are listed for review.
+- **Self-checks** (nothing is written if one fails): one row per ski way, `layer` + `osm_key` unique, every way without heights flagged `no_data`, all heights between −100 and 6,200 m.
+- **Safe to rerun:** it rebuilds only if an input is newer than the output or the script changed. `--force` rebuilds anyway; `--report` prints the summary and writes nothing.
+
+**Tests:** `python -m pytest osm_data/tests` checks sampling, source priority, the profile measures, flags, polygon statistics and the download planning on small synthetic rasters.
+
 ## Local database (PostGIS)
-`load_database.py` loads `ski_nature_merged.gpkg` into a local PostgreSQL database with the PostGIS extension, so the data can be queried with SQL. The GeoPackage isn't changed, and no features are changed, dropped or merged on the way in.
+`load_database.py` loads `ski_nature_merged.gpkg`, and the elevation data when it exists (`ski_elevation.gpkg` and `dem/dem_index.gpkg`), into a local PostgreSQL database with the PostGIS extension, so the data can be queried with SQL. The GeoPackages aren't changed, and no features are changed, dropped or merged on the way in.
 
 **One-time setup** (installs PostgreSQL 18 and PostGIS, then runs the server in the background, also after restarts):
 
@@ -213,6 +286,7 @@ Desktop tools such as QGIS (to see the data on a map) connect to host `localhost
 | Schema | Contents |
 |---|---|
 | `osm` | `points`, `lines`, `multilinestrings`, `multipolygons`, `other_relations`: one table per GeoPackage layer, with the same `fid`s and columns. `load_info` records when it was loaded, the OSM snapshot, row counts and the input file. |
+| `terrain` | `way_elevation` and `way_profiles` from `ski_elevation.gpkg` (see Elevation), and `dem_tiles` (the DEM cells used, from `dem_index.gpkg`). Join them to the `osm` tables on `layer` + `osm_key`; the `ski` views already do. |
 | `ski` | Views over those tables for common questions (below). |
 | `registry` | Permanent ids for runs and lifts (see "Permanent ids" below). Never replaced by a reload. |
 
@@ -230,7 +304,17 @@ Differences from the GeoPackage:
 | `ski.lifts` | `aerialway` lines that carry skiers: cable car, gondola, mixed, chair, drag, T-bar, J-bar, platter, rope tow, magic carpet. Not stations, zip lines, goods lifts, proposed or abandoned lifts, `yes`/`unknown`, or funiculars. | `name`, `lift_type`, `length_m` |
 | `ski.resorts` | `landuse=winter_sports` areas. Some real resorts have no such outline in OSM. | `name`, `area_m2` |
 
-Every view also has `fid`, `osm_id`, `merged_ids`, `tags` (the `other_tags`) and `geom`. `ski.runs` and `ski.lifts` also have `feature_id`, the run's or lift's permanent id.
+Every view also has `fid`, `osm_id`, `merged_ids`, `tags` (the `other_tags`) and `geom`, and elevation columns from `terrain.way_elevation`: `ski.runs`, `ski.run_routes` and `ski.lifts` get `ele_start`, `ele_end`, `ele_min`, `ele_max`, `drop_m`, `ascent_m`, `descent_m`, `avg_grade_pct`, `max_grade_pct`, `dem_res_m` and `elevation_flags`; `ski.run_areas` and `ski.resorts` get `ele_min`, `ele_max`, `ele_mean`, `dem_res_m` and `elevation_flags`. They are NULL when the load had no elevation data. `ski.runs` and `ski.lifts` also have `feature_id`, the run's or lift's permanent id.
+
+**Steepest black runs at a resort:**
+
+```sql
+SELECT run.name, round(run.max_grade_pct) AS max_pct, round(run.drop_m) AS drop_m
+FROM ski.resorts AS resort
+JOIN ski.runs AS run ON ST_Intersects(resort.geom, run.geom)
+WHERE resort.name = 'Jackson Hole Mountain Resort' AND run.difficulty = 'advanced'
+ORDER BY run.max_grade_pct DESC LIMIT 10;
+```
 
 **Runs aren't assigned to resorts yet.** Join them by location:
 
@@ -262,8 +346,9 @@ ORDER BY similarity(name, 'Riva Ridg') DESC;
 
 ### Reloading
 - **Safe to rerun:** it does nothing if the database already holds this input and this version of the script. `--force` reloads anyway.
-- **All or nothing:** the new data is built in a staging schema (`osm_new`), checked against the GeoPackage row counts, then swapped in at once. If anything fails, the old data stays. A failed load can leave `osm_new` taking up disk space; the next load removes it.
-- **Your own tables belong in another schema.** A reload replaces the `osm` schema and the views above. If something of yours depends on them (a view or a foreign key), the reload stops with an error naming it rather than deleting it; drop it, reload, then recreate it. Don't add your own objects inside `osm`.
+- **All or nothing:** the new data is built in staging schemas (`osm_new`, `terrain_new`), checked against the GeoPackage row counts, then swapped in at once. If anything fails, the old data stays. A failed load can leave the staging schemas taking up disk space; the next load removes them.
+- **Elevation must match:** without `ski_elevation.gpkg` the load goes ahead without terrain data (a warning; the elevation columns are NULL). If `ski_elevation.gpkg` was built from a different `ski_nature_merged.gpkg`, the load stops: run `elevation.py` first.
+- **Your own tables belong in another schema.** A reload replaces the `osm` and `terrain` schemas and the views above. If something of yours depends on them (a view or a foreign key), the reload stops with an error naming it rather than deleting it; drop it, reload, then recreate it. Don't add your own objects inside `osm`.
 - `fid`s can change when the pipeline is rerun, so don't use them as permanent ids. Use `feature_id` (below).
 
 Flags: `--data-dir`, `--input` (another GeoPackage), `--dbname` (default `skiing`), `--force`. To use another server, set the usual `PGHOST`, `PGPORT` and `PGUSER` variables.
@@ -331,6 +416,8 @@ python osm_data/feature_ids.py --data-dir "/Users/zdhoffman/Coding Projects/Skii
 7. **Trim:** converts to GeoPackage with GDAL and keeps only features that intersect the exact 10-mile zone.
 
 ## Cost (full US + Canada)
+**Elevation** (first run, 2026-11-29): `download_dem.py` took about 2 h 15 min: half an hour of catalog queries (the USGS API often answers with 504 timeouts; requests retry) and 1 h 45 min of downloads. Adding LidarBC and DOGAMI took another 23 minutes (LidarBC: 844 cells, 390 MB; DOGAMI: 371 cells, 230 MB, about 2–3 s per exportImage). It keeps 10.4 GB in 23,114 cells under `dem/`. A rerun that only re-reads the cells takes about 30 minutes. `elevation.py` takes 6 minutes and writes `ski_elevation.gpkg` (900 MB). The database grows by about 1 GB, to 3.1 GB.
+
 Measured on the first full run (snapshot 2026-11-08), on a 12-core Mac with 16 GB RAM.
 - **Kept between runs:** 32 GB.
   - `raw/`: the two country files, 17.5 GB. They stay so they can be updated.
@@ -345,6 +432,8 @@ Measured on the first full run (snapshot 2026-11-08), on a 12-core Mac with 16 G
   - Daily update: usually seconds, longer if Geofabrik is slow to respond.
 
 ## Checking the results
+**Elevation**, checked on the first run: 200 random points on US ski ways match the USGS point elevation service (`epqs.nationalmap.gov`) to a median of 0.15 m on 1 m data (90% within 0.6 m) and 0.9 m on 10 m data. The Jackson Hole Aerial Tram rises 1,245 m between its OSM end points (about 1,260 m published, base to summit). OSM `ele` tags on 1,108 peaks and lift stations differ from the DEM by a median of 5.4 m. Review the flags in `out/elevation_review.html`.
+
 ```bash
 python osm_data/check_outputs.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 ```
