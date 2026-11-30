@@ -288,6 +288,7 @@ Desktop tools such as QGIS (to see the data on a map) connect to host `localhost
 | `osm` | `points`, `lines`, `multilinestrings`, `multipolygons`, `other_relations`: one table per GeoPackage layer, with the same `fid`s and columns. `load_info` records when it was loaded, the OSM snapshot, row counts and the input file. |
 | `terrain` | `way_elevation` and `way_profiles` from `ski_elevation.gpkg` (see Elevation), and `dem_tiles` (the DEM cells used, from `dem_index.gpkg`). Join them to the `osm` tables on `layer` + `osm_key`; the `ski` views already do. |
 | `ski` | Views over those tables for common questions (below). |
+| `registry` | Permanent ids for runs and lifts (see "Permanent ids" below). Never replaced by a reload. |
 
 Differences from the GeoPackage:
 - `other_tags` and `merge_conflicts` are `jsonb`: `other_tags->>'aerialway:capacity'`.
@@ -303,7 +304,7 @@ Differences from the GeoPackage:
 | `ski.lifts` | `aerialway` lines that carry skiers: cable car, gondola, mixed, chair, drag, T-bar, J-bar, platter, rope tow, magic carpet. Not stations, zip lines, goods lifts, proposed or abandoned lifts, `yes`/`unknown`, or funiculars. | `name`, `lift_type`, `length_m` |
 | `ski.resorts` | `landuse=winter_sports` areas. Some real resorts have no such outline in OSM. | `name`, `area_m2` |
 
-Every view also has `fid`, `osm_id`, `merged_ids`, `tags` (the `other_tags`) and `geom`, and elevation columns from `terrain.way_elevation`: `ski.runs`, `ski.run_routes` and `ski.lifts` get `ele_start`, `ele_end`, `ele_min`, `ele_max`, `drop_m`, `ascent_m`, `descent_m`, `avg_grade_pct`, `max_grade_pct`, `dem_res_m` and `elevation_flags`; `ski.run_areas` and `ski.resorts` get `ele_min`, `ele_max`, `ele_mean`, `dem_res_m` and `elevation_flags`. They are NULL when the load had no elevation data.
+Every view also has `fid`, `osm_id`, `merged_ids`, `tags` (the `other_tags`) and `geom`, and elevation columns from `terrain.way_elevation`: `ski.runs`, `ski.run_routes` and `ski.lifts` get `ele_start`, `ele_end`, `ele_min`, `ele_max`, `drop_m`, `ascent_m`, `descent_m`, `avg_grade_pct`, `max_grade_pct`, `dem_res_m` and `elevation_flags`; `ski.run_areas` and `ski.resorts` get `ele_min`, `ele_max`, `ele_mean`, `dem_res_m` and `elevation_flags`. They are NULL when the load had no elevation data. `ski.runs` and `ski.lifts` also have `feature_id`, the run's or lift's permanent id.
 
 **Steepest black runs at a resort:**
 
@@ -348,9 +349,55 @@ ORDER BY similarity(name, 'Riva Ridg') DESC;
 - **All or nothing:** the new data is built in staging schemas (`osm_new`, `terrain_new`), checked against the GeoPackage row counts, then swapped in at once. If anything fails, the old data stays. A failed load can leave the staging schemas taking up disk space; the next load removes them.
 - **Elevation must match:** without `ski_elevation.gpkg` the load goes ahead without terrain data (a warning; the elevation columns are NULL). If `ski_elevation.gpkg` was built from a different `ski_nature_merged.gpkg`, the load stops: run `elevation.py` first.
 - **Your own tables belong in another schema.** A reload replaces the `osm` and `terrain` schemas and the views above. If something of yours depends on them (a view or a foreign key), the reload stops with an error naming it rather than deleting it; drop it, reload, then recreate it. Don't add your own objects inside `osm`.
-- `fid`s can change when the pipeline is rerun, so don't use them as permanent ids.
+- `fid`s can change when the pipeline is rerun, so don't use them as permanent ids. Use `feature_id` (below).
 
 Flags: `--data-dir`, `--input` (another GeoPackage), `--dbname` (default `skiing`), `--force`. To use another server, set the usual `PGHOST`, `PGPORT` and `PGUSER` variables.
+
+### Permanent ids
+Every run and lift gets a `feature_id` that stays the same across reloads, even when OSM mappers split, join or redraw it. Use it for anything that can't be rebuilt from OSM: skiers' saved runs, condition history, ids stored in the app. Data that is rebuilt on every load can keep using `osm_id`.
+
+- **What an id looks like:** the OSM id the feature first appeared with, such as `w4271938`. If that id was ever used before, a suffix is added: `w4271938-2`. An id is never reused, and it doesn't change when its OSM objects do, so don't read it as an OSM id. Look a feature's OSM objects up in `registry.feature_members`.
+- **Where ids are kept:** the `registry` schema, which reloads update but never replace:
+
+| Table | Contents |
+|---|---|
+| `registry.features` | One row per id: `kind` (`run`/`lift`), `status` (`active`, `retired`, `merged`), last known `name`, `detail` (difficulty or lift type), first and last OSM snapshot it was seen in, `merged_into`, `split_from`, and `last_geom`, its last known shape. |
+| `registry.feature_members` | The OSM objects (`osm_type` `w`/`r`, `osm_id`) each id is made of, with the snapshot they were first and last part of it. `last_seen_snapshot` is empty while they still are. |
+| `registry.match_log` | Every decision of every load, with the members before and after. The `history` rule reads it, so don't delete rows. |
+
+`osm.feature_ids` holds this load's `fid` → `feature_id`, which the views join.
+
+**How each load matches features to ids** (runs only to runs, lifts only to lifts), in this order:
+1. **exact:** the same OSM objects as the id's current members. Almost every feature on a reload.
+2. **overlap:** shares at least 50% of current members (`MIN_OVERLAP`): shared members divided by the larger of the two member counts. A weaker overlap does not keep the id; the feature falls through to the later rules.
+   - When a feature split, its id goes to the piece sharing the most members (ties: the longer one).
+   - When features were joined, the result keeps the id it shares the most with.
+3. **history:** shares at least 50% of the objects the id had at some earlier load (`MIN_OVERLAP`, again divided by the larger of the two counts), such as a way that was deleted and restored. Objects the id still has don't count; `overlap` has already judged them. A retired feature that matches this way comes back.
+4. **name_shape:** none of the above, but the same name (the spelling rules of the merge step), the same lift type for lifts, and every point within 30 m of the old shape. This catches a run or lift drawn again from scratch.
+5. **new:** nothing matches, so a new id is made.
+
+**Splits and joins** are recorded even when too little is shared to keep the id, so saved data can still follow a feature to where it went:
+- A new id gets `split_from` (decision `split`) if at least 50% of the new feature's own objects came from that old id.
+- An old id nothing matched becomes `merged`, with `merged_into` set, if at least 50% of its objects are now in that one feature.
+- For example, a run of 4 ways split 3+1: the larger piece keeps the id and the smaller one gets `split_from`. Three 1-way runs joined into one: each is only a third of the result, so it gets a new id, and all three become `merged` into it. A 3-way run split into three single ways: none keeps the id, which is retired, and each piece gets `split_from`.
+
+Any other active id that nothing matched becomes `retired`. Its row and history stay, so old references still resolve and `last_geom` shows where it was.
+
+**Review files** (`out/feature_ids_review.csv` and `.html`, written by every load): every decision except `exact`, and every retired or merged id, with openstreetmap.org links to the objects before and after and a map link. The first load lists only a sample, because every id is new.
+
+Find a run by an OSM way it contains, now or in the past:
+
+```sql
+SELECT f.feature_id, f.status, f.name, m.last_seen_snapshot
+FROM registry.feature_members AS m JOIN registry.features AS f USING (feature_id)
+WHERE m.osm_type = 'w' AND m.osm_id = 4271938;
+```
+
+To see what the next load would decide without changing anything:
+
+```bash
+python osm_data/feature_ids.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data" --report
+```
 
 ## How it works
 1. **Download** (`download_osm.py`):

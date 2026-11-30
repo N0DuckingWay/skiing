@@ -24,7 +24,7 @@ This file must stay accurate. **Before finishing any task that changes the repo,
 - Facts derivable from code (every function name) don't belong here; record what is non-obvious: purpose, decisions, gotchas, how to run things.
 
 ## Status
-- Done: download Geofabrik US + Canada OSM extracts and keep them current; extract downhill runs; extract all features within 10 mi of any run; first cleaning pass (`clean_features.py`) keeping ski and nature features; second cleaning pass (`merge_features.py`) joining features split across several OSM objects; elevation for every ski way (`download_dem.py` fetches free 1 m–30 m DEMs around ski ways, `elevation.py` measures profiles, drops, grades). `ski_nature_merged.gpkg` plus `ski_elevation.gpkg` are the current hand-off datasets for later stages; both are loaded into a local PostGIS database (`load_database.py`).
+- Done: download Geofabrik US + Canada OSM extracts and keep them current; extract downhill runs; extract all features within 10 mi of any run; first cleaning pass (`clean_features.py`) keeping ski and nature features; second cleaning pass (`merge_features.py`) joining features split across several OSM objects; elevation for every ski way (`download_dem.py` fetches free 1 m–30 m DEMs around ski ways, `elevation.py` measures profiles, drops, grades). `ski_nature_merged.gpkg` plus `ski_elevation.gpkg` are the current hand-off datasets for later stages; both are loaded into a local PostGIS database (`load_database.py`), where every run and lift has a permanent `feature_id` (`feature_ids.py`, schema `registry`).
 - Roadmap: slope and aspect on and around runs (from the cached DEM cells; downhill runs and lifts have 300 m of cells around them), elevation for nature features (streams, forests; would need 10 m/30 m data, too large at 1 m), free lidar for the resorts still on coarse data (Alberta has none openly licensed today; recheck LidarBC coverage as new projects land).
 - Not started: run difficulty/rating model, personalization, conditions data, routing, iOS app.
 
@@ -42,8 +42,9 @@ osm_data/                      OSM data pipeline (all Python so far)
   download_dem.py              fetch free DEM cells around every ski way
   elevation.py                 elevation profile, drop, grades per ski way
   load_database.py             load the merged data + elevation into local PostGIS
+  feature_ids.py               permanent ids for runs and lifts (registry schema)
   check_outputs.py             sanity checks on filter output
-  tests/                       pytest suite (merge_features, download_dem, elevation)
+  tests/                       pytest suite (merge_features, download_dem, elevation, feature_ids)
   osmconf.ini                  GDAL OSM driver config (project copy)
   data/                        GIT-IGNORED; multi-GB inputs and outputs
 scripts/check_claude_md.sh     Stop-hook helper (CLAUDE.md freshness reminder)
@@ -71,10 +72,10 @@ features_near_runs.gpkg  --clean_features.py-->  data/out/{ski_nature.gpkg, ski_
 ski_nature.gpkg + near_runs.osm.pbf  --merge_features.py-->  data/out/{ski_nature_merged.gpkg, ski_nature_merged.json, merge_*.csv, merge_review.html}
 ski_nature_merged.gpkg + USGS/NRCan/LidarBC COGs + DOGAMI image service  --download_dem.py-->  data/dem/{need_area.gpkg, <source>/<file>/x*_y*.tif, dem_index.gpkg, catalog.json, lidarbc_index.gpkg, manifest.json}, data/out/dem_coverage.csv
 ski_nature_merged.gpkg + dem/  --elevation.py-->  data/out/{ski_elevation.gpkg, ski_elevation.json, elevation_review.csv, elevation_review.html}
-ski_nature_merged.gpkg + ski_elevation.gpkg + dem_index.gpkg  --load_database.py-->  PostGIS database "skiing" (schemas osm, terrain, ski)
+ski_nature_merged.gpkg + ski_elevation.gpkg + dem_index.gpkg  --load_database.py (+ feature_ids.py)-->  PostGIS database "skiing" (schemas osm, terrain, ski, registry) + data/out/feature_ids_review.{csv,html}
 data/out  --check_outputs.py-->  PASS/FAIL report (filter outputs only)
 ```
-`osm_id` / `osm_way_id` is the only id that is stable across files; `fid` is a row number within one GeoPackage. The elevation outputs key rows by `layer` + `osm_key` (`w<way id>` for lines and closed-way polygons, `r<relation id>` for relations; same form as `merged_ids`). `input_snapshot` (the OSM snapshot time) is copied into every manifest.
+`osm_id` / `osm_way_id` is the only OSM id that is stable across files; `fid` is a row number within one GeoPackage. For anything that can't be regenerated (user data, history, app references) use the registry's `feature_id`, which survives reloads and OSM splits/merges/redraws. The elevation outputs key rows by `layer` + `osm_key` (`w<way id>` for lines and closed-way polygons, `r<relation id>` for relations; same form as `merged_ids`). `input_snapshot` (the OSM snapshot time) is copied into every manifest.
 
 ### `download_osm.py`
 - Downloads `north-america/us` and `north-america/canada` from Geofabrik, verified against `.md5`, resumable via `.part` files.
@@ -131,13 +132,22 @@ data/out  --check_outputs.py-->  PASS/FAIL report (filter outputs only)
 - Self-checks before writing: one row per ski way, unique `layer` + `osm_key`, heightless ways flagged `no_data`, heights within −100..6,200 m. Rebuilds if an input is newer or the rules hash (includes the script md5) changed. Flags: `--data-dir`, `--force`, `--report`.
 
 ### `load_database.py`
-- Loads `ski_nature_merged.gpkg` into PostGIS: schema `osm` (one table per layer, same fids; `load_info`), schema `terrain` (`way_elevation`, `way_profiles`, `dem_tiles` from the elevation outputs) and views in schema `ski` (`runs`, `run_areas`, `run_routes`, `lifts`, `resorts`), which LEFT JOIN elevation columns from `terrain.way_elevation` on `layer` + `osm_key` (NULL columns when there is no elevation data, so the views keep one shape). Later stages should query these. View definitions (including which `aerialway` values count as lifts) are `VIEW_PARTS`/`views()`/`LIFT_TYPES` in the script.
+- Loads `ski_nature_merged.gpkg` into PostGIS: schema `osm` (one table per layer, same fids; `load_info`; `feature_ids` = this load's fid -> permanent id), schema `terrain` (`way_elevation`, `way_profiles`, `dem_tiles` from the elevation outputs) and views in schema `ski` (`runs`, `run_areas`, `run_routes`, `lifts`, `resorts`), which LEFT JOIN elevation columns from `terrain.way_elevation` on `layer` + `osm_key` (NULL columns when there is no elevation data, so the views keep one shape); `runs` and `lifts` also carry `feature_id`. Later stages should query these. View definitions (including which `aerialway` values count as lifts) are `VIEW_PARTS`/`views()`/`LIFT_TYPES` in the script.
 - Without `ski_elevation.gpkg` it loads without terrain (warning); if `ski_elevation.json` says it was built from a different merged GeoPackage, it stops.
-- Changes no features, so needs no review output.
+- Changes no features. Between staging and the swap it calls `feature_ids.assign()`; the registry updates run inside the swap transaction, and `feature_ids_review.*` is written after, next to the input GeoPackage whatever `--dbname` is (so for a test load pass `--input` in another folder, or it overwrites the live database's review files).
 - Builds in schemas `osm_new` and `terrain_new`, then swaps both in one transaction. No `CASCADE`: outside objects depending on `osm` tables or `ski` views make the swap fail by design. Put app/ratings tables in their own schema; fids are not permanent keys.
 - Gotchas: conda GDAL has no live PostgreSQL driver, so `ogr2ogr -f PGDUMP` is piped into `psql`. `other_tags` is converted from JSON5 to `jsonb` with SQLite `json()` on export. Quote `"natural"` in SQL.
-- Skips if the inputs' size/mtime (merged GeoPackage and elevation files) and the script's hash match `osm.load_info` (so any edit to the script triggers a reload).
+- Skips if the inputs' size/mtime (merged GeoPackage and elevation files) and the hash of `load_database.py` + `feature_ids.py` match `osm.load_info` (so any edit to either script triggers a reload).
 - Flags: `--data-dir`, `--input`, `--dbname`, `--force`.
+
+### `feature_ids.py`
+- Permanent ids for runs and lifts, kept in schema `registry` (created idempotently by the loader, never dropped): `features` (id, kind, status active/retired/merged, name, detail, first/last snapshot, `merged_into`, `split_from`, `last_geom`), `feature_members` (OSM objects per id with first/last snapshot; NULL last = current), `match_log` (every decision of every load).
+- Ids are the representative OSM id the feature first appeared with (`w4271938`), suffixed `-2`, `-3` if ever used before; never reused, never changed, so don't parse them as OSM ids.
+- Matching per kind (runs never match lifts), first rule wins: exact member set -> overlap (shared members >= `MIN_OVERLAP` 50% of the larger member set; split: id to the piece sharing most, ties to the longer; join: the id sharing most) -> history (same 50% against the members the id had at any one earlier load, read from `match_log`; members it still has don't count; revives retired ids) -> name_shape (same name via `merge_features.compare_names`, same lift type, Hausdorff <= `SHAPE_MATCH_M` 30 m) -> new. Unmatched active ids are retired.
+- Split/join lineage is recorded separately from keeping the id, from all shared members: `split_from` if >= 50% of the new feature's own members came from the old id; `merged` + `merged_into` if >= 50% of an unmatched old id's members are in one new feature. Don't filter weak pairs before this step, or saved data loses its trail.
+- `match()` is pure (tested in `tests/test_feature_ids.py`); reading/writing is separate. A line that is both a lift and a run counts as a lift.
+- Review output: `out/feature_ids_review.csv`/`.html`, every non-exact decision with OSM links before/after (first load: a sample only).
+- `--report` (with `--data-dir`, `--input`, `--dbname`) prints what the next load would decide; writes nothing.
 
 ### `check_outputs.py`
 - Checks: counts, known resorts have runs, zone covers runs, zone edge distance, sampled exactness, pass-2 areas present, state polygons, `osmium check-refs`.
@@ -163,7 +173,7 @@ Project copy of GDAL's OSM config: more closed-way polygon keys, ski and land-co
 - Scripts are re-runnable and idempotent: skip when output is newer than input; write via `tmp_` file then rename; clean intermediates.
 - Docs live next to code: update `osm_data/README.md` whenever behavior, flags or outputs change.
 - Never commit data (`*.osm.pbf`, `osm_data/data/`, indexes) or credentials (`proxyinfo.txt`).
-- Tests: `python -m pytest osm_data/tests` (merge_features, download_dem, elevation; the elevation tests use synthetic tilted-plane GeoTIFFs from `tests/dem_fixtures.py`, no network). `check_outputs.py` validates the filter outputs; cleaning steps are checked by hand through their review files. The database loader has no automated tests.
+- Tests: `python -m pytest osm_data/tests` (merge_features, download_dem, elevation, feature_ids matching; the elevation tests use synthetic tilted-plane GeoTIFFs from `tests/dem_fixtures.py`, no network). `check_outputs.py` validates the filter outputs; cleaning steps and id changes are checked by hand through their review files. The database loading itself has no automated tests.
 
 ## CI and GitHub
 - Default branch on GitHub (`N0DuckingWay/skiing`): `main`; open PRs against it. `ci.yml` runs on pushes to `main` and on PRs, with a size gate for PRs (PRs touching one file and 50 or fewer changed lines, clean merges of `main`, and workflow-only PRs skip).

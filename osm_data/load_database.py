@@ -15,6 +15,9 @@ default one named "skiing":
     ski schema      views over those tables: runs, run_areas, run_routes, lifts, resorts,
                     with elevation columns joined from terrain.way_elevation (NULL when
                     there is no elevation data).
+                    runs and lifts carry feature_id, the permanent id from the registry.
+    registry        permanent ids for runs and lifts (see feature_ids.py). Created once
+                    and updated by every load, never replaced.
 
 If ski_elevation.gpkg is missing the load goes ahead without terrain data, with a warning.
 If it was built from a different ski_nature_merged.gpkg the load stops: run elevation.py
@@ -54,6 +57,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import feature_ids
 from common import DEFAULT_DATA_DIR, connect_ro, log, read_json, setup_logging
 
 INPUT_NAME = "ski_nature_merged.gpkg"
@@ -107,11 +111,15 @@ LINE_ELEVATION = {"ele_start": "float8", "ele_end": "float8", "ele_min": "float8
 AREA_ELEVATION = {"ele_min": "float8", "ele_max": "float8", "ele_mean": "float8", "dem_res_m": "float8",
                   "flags": "text"}
 
+# Views whose rows have a permanent id (osm.feature_ids, joined as "ids").
+FEATURE_ID_VIEWS = ("runs", "lifts")
+
 # Views over the loaded tables: name -> (layer, elevation columns, select list, WHERE).
 # Lengths and areas are measured on the WGS84 ellipsoid.
 VIEW_PARTS = {
     # Run centerlines.
-    "runs": ("lines", LINE_ELEVATION, """t.fid, t.osm_id, coalesce(t.name, t.piste_name) AS name,
+    "runs": ("lines", LINE_ELEVATION, """ids.feature_id, t.fid, t.osm_id,
+               coalesce(t.name, t.piste_name) AS name,
                t.piste_difficulty AS difficulty, t.piste_grooming AS grooming,
                t.piste_oneway AS oneway, t.gladed,
                ST_Length(t.geom::geography) AS length_m,
@@ -127,7 +135,8 @@ VIEW_PARTS = {
     "run_routes": ("multilinestrings", LINE_ELEVATION, """t.fid, t.osm_id,
                coalesce(t.name, t.piste_name) AS name, t.piste_difficulty AS difficulty,
                t.merged_ids, t.other_tags AS tags""", IS_DOWNHILL),
-    "lifts": ("lines", LINE_ELEVATION, """t.fid, t.osm_id, t.name, t.aerialway AS lift_type,
+    "lifts": ("lines", LINE_ELEVATION, """ids.feature_id, t.fid, t.osm_id, t.name,
+               t.aerialway AS lift_type,
                ST_Length(t.geom::geography) AS length_m,
                t.merged_ids, t.other_tags AS tags""",
               "t.aerialway IN (" + ", ".join(f"'{x}'" for x in LIFT_TYPES) + ")"),
@@ -157,6 +166,8 @@ def views(terrain: bool) -> dict[str, str]:
         else:
             extra = [f"NULL::{typ} AS {c if c != 'flags' else 'elevation_flags'}" for c, typ in elevation.items()]
             join = ""
+        if name in FEATURE_ID_VIEWS:
+            join = f"LEFT JOIN osm.feature_ids ids ON ids.fid = t.fid {join}"
         out[name] = f"""
         SELECT {columns},
                {", ".join(extra)}, t.geom
@@ -248,8 +259,10 @@ def ensure_database(psql: str, dbname: str) -> None:
         quoted = '"' + dbname.replace('"', '""') + '"'
         sql(psql, "postgres", f"CREATE DATABASE {quoted};")
         log.info("created database %s", dbname)
-    sql(psql, dbname, "CREATE EXTENSION IF NOT EXISTS postgis;"
-                      "CREATE EXTENSION IF NOT EXISTS pg_trgm;")
+    sql(psql, dbname, "SET client_min_messages = warning;"
+                      "CREATE EXTENSION IF NOT EXISTS postgis;"
+                      "CREATE EXTENSION IF NOT EXISTS pg_trgm;"
+                      + feature_ids.REGISTRY_DDL)
 
 
 def input_signature(gpkg: Path, terrain: dict[str, Path] | None) -> dict:
@@ -261,7 +274,7 @@ def input_signature(gpkg: Path, terrain: dict[str, Path] | None) -> dict:
 
     Returns:
         A dict with the inputs' paths, sizes and modification times, and a hash of this
-        script.
+        script and feature_ids.py.
     """
     stat = gpkg.stat()
     return {
@@ -270,7 +283,8 @@ def input_signature(gpkg: Path, terrain: dict[str, Path] | None) -> dict:
         "source_mtime_ns": stat.st_mtime_ns,
         "terrain": {k: [str(f.resolve()), f.stat().st_size, f.stat().st_mtime_ns]
                     for k, f in (terrain or {}).items()},
-        "loader_hash": hashlib.md5(Path(__file__).read_bytes()).hexdigest(),
+        "loader_hash": hashlib.md5(Path(__file__).read_bytes()
+                                   + Path(feature_ids.__file__).read_bytes()).hexdigest(),
     }
 
 
@@ -482,7 +496,8 @@ def swap_in(psql: str, dbname: str, signature: dict, counts: dict, merge_info: d
             terrain: bool) -> None:
     """Replace the live osm schema and ski views with the staged load.
 
-    Runs as one transaction, so readers see either the old data or the new.
+    Runs as one transaction, so readers see either the old data or the new. The permanent
+    ids staged by feature_ids.py are written to the registry in the same transaction.
 
     Args:
         psql: Path to psql.
@@ -494,7 +509,7 @@ def swap_in(psql: str, dbname: str, signature: dict, counts: dict, merge_info: d
             so it can never be left over from a different load.
     """
     snapshot = merge_info.get("input_snapshot")
-    old_tables = ", ".join(f"osm.{t}" for t in [*LAYERS, "load_info"])
+    old_tables = ", ".join(f"osm.{t}" for t in [*LAYERS, "load_info", "feature_ids"])
     old_terrain = ", ".join(f"terrain.{t}" for t in TERRAIN_TABLES)
     statements = [
         # Hides the "already exists, skipping" notices from the IF EXISTS statements.
@@ -505,6 +520,7 @@ def swap_in(psql: str, dbname: str, signature: dict, counts: dict, merge_info: d
         f"INSERT INTO {STAGING}.load_info VALUES (now(), "
         f"{literal(snapshot) if snapshot else 'NULL'}, "
         f"{literal(json.dumps(counts))}, {literal(json.dumps(signature))});",
+        *feature_ids.apply_statements(STAGING, literal(snapshot) if snapshot else "now()"),
         "CREATE SCHEMA IF NOT EXISTS ski;",
         # No CASCADE: anything else that depends on these stops the swap (see module docs).
         *[f"DROP VIEW IF EXISTS ski.{name};" for name in VIEWS],
@@ -563,7 +579,11 @@ def main() -> None:
     if terrain:
         counts |= {f"terrain.{k}": v for k, v in load_terrain(psql, args.dbname, terrain).items()}
     merge_info = read_json(gpkg.with_suffix(".json")) or {}
+    ids = feature_ids.assign(gpkg, psql_cmd(psql, args.dbname), LIFT_TYPES)
+    sql(psql, args.dbname, feature_ids.staging_copy_script(ids, STAGING))
     swap_in(psql, args.dbname, signature, counts, merge_info, terrain=bool(terrain))
+    review = feature_ids.write_review(gpkg.parent, ids, merge_info.get("input_snapshot"))
+    log.info("wrote %s rows to %s", f"{review:,}", gpkg.parent / "feature_ids_review.csv")
 
     size = sql(psql, args.dbname,
                "SELECT pg_size_pretty(pg_database_size(current_database()));")
