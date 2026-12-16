@@ -1,0 +1,860 @@
+#!/usr/bin/env python3
+"""Measure the elevation of every ski way from the DEM cells that download_dem.py fetched.
+
+Reads <data-dir>/out/ski_nature_merged.gpkg and <data-dir>/dem/dem_index.gpkg (neither is
+changed) and writes, under <data-dir>/out/:
+
+    ski_elevation.gpkg     layer way_elevation: one row per ski way (no geometry), keyed
+                           by layer + osm_key ("w123" / "r456", like merged_ids), with
+                           start/end/min/max elevation, drop, ascent, descent, 2D and 3D
+                           length, grades, which DEM was used, and flags.
+                           layer way_profiles: every line ski way as a 3D line (EPSG:4326
+                           + height in metres), sampled at the DEM's pixel size.
+    ski_elevation.json     inputs, rules hash, counts, the OSM ele-tag check
+    elevation_review.csv   flagged ways and points, with openstreetmap.org links
+    elevation_review.html  the same, filterable, with a small profile for each way
+
+How it measures (details in osm_data/README.md):
+    lines     each part is densified in its local UTM zone to the pixel size of the best
+              DEM it crosses (1 m in most places). Each point takes its height from the
+              best source with data there (download_dem.SOURCES order), by bilinear
+              interpolation in that cell's own grid. Ascent and descent ignore wiggles
+              under 1 m; grades are measured over 20 m.
+    polygons  min, max and mean height of the area (exactextract, partial pixels
+              weighted), each part of the area measured on the best source covering it.
+    flags     uphill (a downhill run whose end is 5 m or more above its start; runs are
+              drawn in the direction of travel), lift_reversed (a lift whose end is 5 m or
+              more below its start; lifts are drawn bottom to top), steep (ground grade
+              over 100%; not for lifts, whose profile is the ground under the cable), coarse (some height from 10 m or 30 m data), mixed_sources,
+              mixed_datum, partial_data, no_data.
+    points    peaks, saddles and lift stations with an OSM ele tag are compared with the
+              DEM; differences over 25 m are listed for review.
+Heights are in metres above the source's vertical datum (NAVD88 in the US, CGVD2013 in
+Canada); they are not converted.
+
+Typical usage example:
+
+    python osm_data/elevation.py --data-dir "/path/to/osm_data/data"
+
+--report prints the summary and writes nothing. --force rebuilds even if up to date.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import re
+import sys
+from collections import Counter, OrderedDict
+from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
+
+import geopandas as gpd
+import numpy as np
+import pandas as pd
+import pyogrio
+import pyproj
+import shapely
+from scipy.ndimage import map_coordinates
+
+from clean_features import EQUAL_AREA_CRS
+from common import (
+    DEFAULT_DATA_DIR,
+    finish,
+    human_size,
+    log,
+    now_iso,
+    polygonal,
+    read_json,
+    setup_logging,
+    tmp_path,
+    write_json,
+)
+from download_dem import SOURCE_BY_KEY, quiet_libraries, read_ski_ways, resort_of, text
+from merge_features import map_link, osm_link, write_csv
+
+# ---------------------------------------------------------------- rules
+
+UPHILL_M = 5.0            # a downhill run ending this much above its start is flagged
+LIFT_REVERSED_M = 5.0     # a lift ending this much below its start is flagged
+STEEP_PCT = 100.0         # grades above this (45 degrees) are flagged
+GRADE_WINDOW_M = 20.0     # grades are measured over this distance
+HYSTERESIS_M = 1.0        # ascent/descent ignore up-and-down wiggles smaller than this
+ASCENT_STEP_M = 5.0       # profiles are resampled at this spacing for ascent/descent
+COARSE_RES_M = 7.0        # samples from DEMs coarser than this (10 m, 30 m) flag a way
+FINE_RES_M = 1.5          # samples from DEMs finer than this count as 1 m
+MIN_SPACING_M, MAX_SPACING_M = 1.0, 30.0
+ELE_RANGE_M = (-100.0, 6200.0)
+ELE_TAG_TOLERANCE_M = 25.0
+ELE_TAG_POINTS = "ele IS NOT NULL AND (\"natural\" IN ('peak', 'saddle', 'volcano') OR aerialway = 'station')"
+AREA_KINDS = {"resort", "run_area", "piste_area", "lift_area"}
+BATCH_WAYS = 500          # ways sampled together
+CACHE_CELLS = 64          # DEM cells kept in memory (about 17 MB each)
+PROFILE_POINTS = 120      # points per profile in the review page
+
+
+def rules() -> dict:
+    """Every setting that changes the output, plus this script's md5 (any edit rebuilds)."""
+    return {
+        "uphill_m": UPHILL_M, "lift_reversed_m": LIFT_REVERSED_M, "steep_pct": STEEP_PCT,
+        "grade_window_m": GRADE_WINDOW_M, "hysteresis_m": HYSTERESIS_M, "ascent_step_m": ASCENT_STEP_M,
+        "coarse_res_m": COARSE_RES_M, "fine_res_m": FINE_RES_M, "spacing_m": [MIN_SPACING_M, MAX_SPACING_M],
+        "ele_range_m": list(ELE_RANGE_M), "ele_tag_tolerance_m": ELE_TAG_TOLERANCE_M,
+        "ele_tag_points": ELE_TAG_POINTS, "area_kinds": sorted(AREA_KINDS),
+        "script_md5": hashlib.md5(Path(__file__).read_bytes()).hexdigest(),
+    }
+
+
+def rules_hash() -> str:
+    return hashlib.md5(json.dumps(rules(), sort_keys=True).encode()).hexdigest()
+
+
+# ---------------------------------------------------------------- DEM access
+
+@lru_cache(maxsize=None)
+def transformer(src, dst) -> pyproj.Transformer:
+    """A cached pyproj Transformer in x, y (lon, lat) order."""
+    return pyproj.Transformer.from_crs(src, dst, always_xy=True)
+
+
+def utm_epsg(lon: float, lat: float) -> int:
+    """EPSG code of the UTM zone a point is in (north or south)."""
+    zone = min(60, max(1, int(math.floor((lon + 180) / 6)) + 1))
+    return (32600 if lat >= 0 else 32700) + zone
+
+
+class Dem:
+    """The downloaded DEM cells, sampled best source first.
+
+    Args:
+        dem_dir: The dem/ folder.
+        index: dem_index.gpkg "tiles" layer as a GeoDataFrame.
+    """
+
+    def __init__(self, dem_dir: Path, index: gpd.GeoDataFrame):
+        # Best first: lowest priority number, then the newest source file.
+        index = index.sort_values(["priority", "item_date"], ascending=[True, False], kind="stable")
+        self.index = index.reset_index(drop=True)
+        self.dem_dir = dem_dir
+        self.bounds = self.index[["minx", "miny", "maxx", "maxy"]].to_numpy()
+        self.tree = shapely.STRtree(shapely.box(*self.bounds.T))
+        self.res = self.index["res_m"].to_numpy(dtype=float)
+        self.source = self.index["source"].to_numpy()
+        self.datum = self.index["datum"].to_numpy()
+        self._cache: OrderedDict = OrderedDict()
+
+    def cell(self, i: int):
+        """Load cell i (array, inverse transform, CRS), keeping recent cells in memory."""
+        if i in self._cache:
+            self._cache.move_to_end(i)
+            return self._cache[i]
+        import rasterio
+
+        with rasterio.open(self.dem_dir / self.index.at[i, "path"]) as ds:
+            entry = (ds.read(1).astype(np.float32), ~ds.transform, ds.crs.to_string())
+        self._cache[i] = entry
+        if len(self._cache) > CACHE_CELLS:
+            self._cache.popitem(last=False)
+        return entry
+
+    def candidates(self, geom) -> np.ndarray:
+        """Cells whose box meets a geometry (EPSG:4326), best first."""
+        return np.sort(self.tree.query(geom))
+
+    def sample(self, lon: np.ndarray, lat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Height at each point from the best cell with data there.
+
+        Args:
+            lon, lat: Point coordinates (EPSG:4326).
+
+        Returns:
+            (z, cell): heights in metres (NaN where no cell has data) and the index of the
+            cell each height came from (-1 where none).
+        """
+        z = np.full(len(lon), np.nan, dtype=np.float64)
+        which = np.full(len(lon), -1, dtype=np.int64)
+        if not len(lon):
+            return z, which
+        box = shapely.box(lon.min(), lat.min(), lon.max(), lat.max())
+        for i in self.candidates(box):
+            x0, y0, x1, y1 = self.bounds[i]
+            todo = np.flatnonzero(np.isnan(z) & (lon >= x0) & (lon <= x1) & (lat >= y0) & (lat <= y1))
+            if not len(todo):
+                continue
+            arr, inv, crs = self.cell(i)
+            x, y = transformer("EPSG:4326", crs).transform(lon[todo], lat[todo])
+            col, row = inv @ (np.asarray(x), np.asarray(y))
+            # Pixel centres sit at .5; map_coordinates indexes them at whole numbers.
+            col, row = col - 0.5, row - 0.5
+            h, w = arr.shape
+            inside = (col >= -0.5) & (col <= w - 0.5) & (row >= -0.5) & (row <= h - 0.5)
+            if not inside.any():
+                continue
+            vals = map_coordinates(arr, [row[inside], col[inside]], order=1, mode="nearest", prefilter=False)
+            ok = np.isfinite(vals)
+            hit = todo[inside][ok]
+            z[hit] = vals[ok]
+            which[hit] = i
+            if not np.isnan(z).any():
+                break
+        return z, which
+
+
+# ---------------------------------------------------------------- profile measures
+
+def hysteresis_climb(z: np.ndarray, threshold: float) -> tuple[float, float]:
+    """Total ascent and descent of a profile, ignoring wiggles smaller than threshold.
+
+    A climb or descent only counts once the height has moved threshold away from the last
+    turning point, so DEM noise on a flat stretch adds nothing.
+
+    Args:
+        z: Heights along the profile, no NaN.
+        threshold: Smallest change that counts, in metres.
+
+    Returns:
+        (ascent, descent) in metres, both positive.
+    """
+    if len(z) < 2:
+        return 0.0, 0.0
+    ascent = descent = 0.0
+    ref = z[0]
+    for v in z[1:]:
+        if v - ref >= threshold:
+            ascent += v - ref
+            ref = v
+        elif ref - v >= threshold:
+            descent += ref - v
+            ref = v
+    return ascent, descent
+
+
+def window_grades(d: np.ndarray, z: np.ndarray, window: float) -> np.ndarray:
+    """Grades (rise over run, as fractions) measured over a fixed distance.
+
+    Args:
+        d: Distance of each sample along the part, increasing, in metres.
+        z: Heights, no NaN.
+        window: Distance to measure each grade over.
+
+    Returns:
+        One grade per sample whose whole window fits on the part; a single end-to-end
+        grade for parts shorter than the window; empty for parts with under two samples.
+    """
+    if len(d) < 2 or d[-1] <= 0:
+        return np.empty(0)
+    if d[-1] < window:
+        return np.array([(z[-1] - z[0]) / d[-1]])
+    half = window / 2
+    centre = d[(d >= half) & (d <= d[-1] - half)]
+    if not len(centre):
+        centre = np.array([d[-1] / 2])
+    return (np.interp(centre + half, d, z) - np.interp(centre - half, d, z)) / window
+
+
+def measure_line(parts: list[tuple[np.ndarray, np.ndarray]], ground_length: float) -> dict:
+    """Elevation measures of one line way from its sampled parts.
+
+    Args:
+        parts: For each part, (d, z): distance along the part in metres (UTM) and the
+            height there (NaN where no DEM has data).
+        ground_length: The way's geodesic length in metres; UTM distances are scaled to it.
+
+    Returns:
+        ele_start, ele_end, ele_min, ele_max, drop_m, ascent_m, descent_m, length_2d_m,
+        length_3d_m, avg_grade_pct, max_grade_pct and p90_grade_pct (None when no sample
+        has data).
+    """
+    utm_length = sum(float(d[-1]) for d, _ in parts if len(d))
+    scale = ground_length / utm_length if utm_length > 0 else 1.0
+    valid = [(d[np.isfinite(z)] * scale, z[np.isfinite(z)]) for d, z in parts]
+    valid = [(d, z) for d, z in valid if len(z)]
+    out = {"length_2d_m": ground_length}
+    if not valid:
+        return out | {k: None for k in ("ele_start", "ele_end", "ele_min", "ele_max", "drop_m", "ascent_m",
+                                         "descent_m", "length_3d_m", "avg_grade_pct", "max_grade_pct",
+                                         "p90_grade_pct")}
+    allz = np.concatenate([z for _, z in valid])
+    ascent = descent = length_3d = 0.0
+    grades = []
+    for d, z in valid:
+        length_3d += float(np.hypot(np.diff(d), np.diff(z)).sum())
+        if d[-1] > 0:
+            step = np.arange(0, d[-1] + ASCENT_STEP_M / 2, ASCENT_STEP_M)
+            up, down = hysteresis_climb(np.interp(step, d, z), HYSTERESIS_M)
+            ascent, descent = ascent + up, descent + down
+        grades.append(np.abs(window_grades(d, z, GRADE_WINDOW_M)))
+    grades = np.concatenate(grades) if grades else np.empty(0)
+    start, end = float(valid[0][1][0]), float(valid[-1][1][-1])
+    return out | {
+        "ele_start": start, "ele_end": end, "ele_min": float(allz.min()), "ele_max": float(allz.max()),
+        "drop_m": start - end, "ascent_m": ascent, "descent_m": descent,
+        "length_3d_m": length_3d if length_3d > 0 else ground_length,
+        "avg_grade_pct": 100 * abs(start - end) / ground_length if ground_length > 0 else None,
+        "max_grade_pct": 100 * float(grades.max()) if len(grades) else None,
+        "p90_grade_pct": 100 * float(np.percentile(grades, 90)) if len(grades) else None,
+    }
+
+
+def line_flags(kind: str, m: dict, n_valid: int, n_samples: int, sources: set, datums: set,
+               coarsest: float | None) -> list[str]:
+    """The review flags of one way.
+
+    Args:
+        kind: The way's kind (run, lift, ...).
+        m: Its measures (measure_line, or polygon stats).
+        n_valid: Samples (or area share, for polygons, as a count > 0) with data.
+        n_samples: All samples.
+        sources: Source keys used.
+        datums: Vertical datums used.
+        coarsest: Largest pixel size used, in metres.
+
+    Returns:
+        The flags, in a fixed order.
+    """
+    flags = []
+    if n_valid == 0:
+        return ["no_data"]
+    start, end = m.get("ele_start"), m.get("ele_end")
+    if kind in ("run", "run_route") and start is not None and end - start >= UPHILL_M:
+        flags.append("uphill")
+    if kind == "lift" and start is not None and start - end >= LIFT_REVERSED_M:
+        flags.append("lift_reversed")
+    # A lift's profile is the ground under its cable, so its grade says nothing about it.
+    if kind != "lift" and (m.get("max_grade_pct") or 0) > STEEP_PCT:
+        flags.append("steep")
+    if coarsest is not None and coarsest > COARSE_RES_M:
+        flags.append("coarse")
+    if len(sources) > 1:
+        flags.append("mixed_sources")
+    if len(datums) > 1:
+        flags.append("mixed_datum")
+    if n_valid < n_samples:
+        flags.append("partial_data")
+    return flags
+
+
+# ---------------------------------------------------------------- lines
+
+def ground_lengths(geoms) -> np.ndarray:
+    """Geodesic (WGS84) length of each geometry in metres."""
+    geod = pyproj.Geod(ellps="WGS84")
+    return np.array([geod.geometry_length(g) for g in geoms])
+
+
+def measure_lines(ways: gpd.GeoDataFrame, dem: Dem) -> tuple[list[dict], list]:
+    """Sample and measure every line ski way.
+
+    Ways are handled in batches of nearby ways (sorted along a Hilbert curve), so the DEM
+    cells they need stay in memory.
+
+    Args:
+        ways: Line ski ways (layers lines and multilinestrings).
+        dem: The DEM cells.
+
+    Returns:
+        (rows, profiles): one measures row per way (same order as `ways`), and one 3D
+        MultiLineString (or None if no sample had data) per way.
+    """
+    order = np.argsort(ways.geometry.hilbert_distance().to_numpy(), kind="stable")
+    rows: list = [None] * len(ways)
+    profiles: list = [None] * len(ways)
+    geoms = ways.geometry.to_numpy()
+    lengths = ground_lengths(geoms)
+    kinds = ways["kind"].to_numpy()
+    done = 0
+    for start in range(0, len(order), BATCH_WAYS):
+        batch = order[start:start + BATCH_WAYS]
+        # Spacing: the finest DEM whose box meets the way; 1 m in most places.
+        spacing = np.full(len(batch), MAX_SPACING_M)
+        hits_w, hits_c = dem.tree.query(geoms[batch], predicate="intersects")
+        if len(hits_w):
+            finest = pd.Series(dem.res[hits_c]).groupby(hits_w).min()
+            spacing[finest.index.to_numpy()] = finest.to_numpy()
+        spacing = np.clip(spacing, MIN_SPACING_M, MAX_SPACING_M)
+        cents = shapely.centroid(geoms[batch])
+        zones = np.array([utm_epsg(c.x, c.y) for c in cents])
+        # Densify every part in its way's UTM zone.
+        part_coords = []   # per batch way: list of (x, y) arrays in UTM, one per part
+        for k, w in enumerate(batch):
+            t = transformer("EPSG:4326", f"EPSG:{zones[k]}")
+            local = shapely.transform(geoms[w], lambda xy, t=t: np.column_stack(t.transform(xy[:, 0], xy[:, 1])))
+            dense = shapely.segmentize(local, spacing[k])
+            part_coords.append([shapely.get_coordinates(p) for p in shapely.get_parts(dense)])
+        # Back to lon/lat, all points of the batch together, then sample.
+        lon, lat, owner = [], [], []
+        for k, parts in enumerate(part_coords):
+            t = transformer(f"EPSG:{zones[k]}", "EPSG:4326")
+            for p, xy in enumerate(parts):
+                x, y = t.transform(xy[:, 0], xy[:, 1])
+                lon.append(np.asarray(x))
+                lat.append(np.asarray(y))
+                owner.append(np.full(len(xy), k))
+        lon, lat, owner = np.concatenate(lon), np.concatenate(lat), np.concatenate(owner)
+        z, cell = dem.sample(lon, lat)
+        pos = 0
+        for k, w in enumerate(batch):
+            parts, prof, cells = [], [], []
+            for xy in part_coords[k]:
+                n = len(xy)
+                zz, cc = z[pos:pos + n], cell[pos:pos + n]
+                d = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
+                parts.append((d, zz))
+                ok = np.isfinite(zz)
+                if ok.sum() >= 2:
+                    prof.append(np.column_stack([lon[pos:pos + n][ok], lat[pos:pos + n][ok], zz[ok]]))
+                cells.append(cc[cc >= 0])
+                pos += n
+            used = np.concatenate(cells) if cells else np.empty(0, dtype=int)
+            m = measure_line(parts, float(lengths[w]))
+            n_samples = sum(len(d) for d, _ in parts)
+            rows[w] = describe(kinds[w], m, used, n_samples, dem, spacing[k])
+            profiles[w] = shapely.MultiLineString([shapely.LineString(p) for p in prof]) if prof else None
+        done += len(batch)
+        if (start // BATCH_WAYS) % 20 == 0:
+            log.info("  lines: %d / %d ways", done, len(order))
+    return rows, profiles
+
+
+def describe(kind: str, m: dict, used: np.ndarray, n_samples: int, dem: Dem, spacing: float) -> dict:
+    """Add the DEM bookkeeping (source, resolution, counts) and flags to a way's measures.
+
+    Args:
+        kind: The way's kind.
+        m: Its measures.
+        used: Index of the DEM cell behind each sample that has data.
+        n_samples: Number of samples, with or without data.
+        dem: The DEM cells.
+        spacing: Sample spacing in metres.
+
+    Returns:
+        The full way_elevation row (without layer, osm_key, kind, name, resort).
+    """
+    sources = Counter(dem.source[used]) if len(used) else Counter()
+    res = dem.res[used] if len(used) else np.empty(0)
+    coarsest = float(res.max()) if len(res) else None
+    datums = set(dem.datum[used]) if len(used) else set()
+    flags = line_flags(kind, m, len(used), n_samples, set(sources), datums, coarsest)
+    return m | {
+        "dem_source": sources.most_common(1)[0][0] if sources else None,
+        "dem_sources": ";".join(sorted(sources)) or None,
+        "dem_res_m": coarsest, "share_1m": float((res < FINE_RES_M).mean()) if len(res) else None,
+        "vertical_datum": ";".join(sorted(datums)) or None,
+        "spacing_m": float(spacing), "n_samples": int(n_samples), "nodata_samples": int(n_samples - len(used)),
+        "flags": ";".join(flags) or None,
+    }
+
+
+# ---------------------------------------------------------------- polygons
+
+def measure_areas(ways: gpd.GeoDataFrame, dem: Dem) -> list[dict]:
+    """Min, max and mean height of every polygon ski way.
+
+    Each polygon is split between the cells that cover it, best cell first: a cell
+    measures the part of the polygon inside its valid-data outline that no better cell
+    has measured. exactextract weights partial pixels by how much of them is inside.
+
+    Args:
+        ways: Polygon ski ways.
+        dem: The DEM cells.
+
+    Returns:
+        One row per polygon (same order as `ways`).
+    """
+    import rasterio
+    from exactextract import exact_extract
+
+    geoms = ways.geometry.to_numpy()
+    # OSM outlines can be invalid (self-touching rings); GEOS set operations need valid input.
+    left = [polygonal(shapely.make_valid(g)) for g in geoms]
+    acc = [{"count": 0.0, "sum": 0.0, "min": math.inf, "max": -math.inf, "cells": []} for _ in geoms]
+    valid = np.array([None if g is None else shapely.make_valid(g) for g in dem.index.geometry.to_numpy()],
+                     dtype=object)
+    hit_poly, hit_cell = dem.tree.query(geoms, predicate="intersects")
+    by_cell = pd.Series(hit_poly).groupby(hit_cell).apply(list)
+    for n, (i, polys) in enumerate(sorted(by_cell.items())):
+        if valid[i] is None:
+            continue
+        pieces, owners = [], []
+        for p in polys:
+            if left[p] is None or left[p].is_empty:
+                continue
+            # Intersections can return lines or points along shared edges; exactextract
+            # wants one geometry type, so only the polygon parts are kept.
+            piece = polygonal(shapely.intersection(left[p], valid[i]))
+            if piece is None:
+                continue
+            left[p] = polygonal(shapely.difference(left[p], valid[i]))
+            pieces.append(piece)
+            owners.append(p)
+        if not pieces:
+            continue
+        with rasterio.open(dem.dem_dir / dem.index.at[i, "path"]) as ds:
+            frame = gpd.GeoDataFrame(geometry=pieces, crs=4326).to_crs(ds.crs)
+            stats = exact_extract(ds, frame, ["count", "sum", "min", "max"], output="pandas")
+        for p, (_, s) in zip(owners, stats.iterrows()):
+            if not s["count"] or not np.isfinite(s["count"]):
+                continue
+            a = acc[p]
+            a["count"] += float(s["count"])
+            a["sum"] += float(s["sum"])
+            a["min"], a["max"] = min(a["min"], float(s["min"])), max(a["max"], float(s["max"]))
+            a["cells"].append(i)
+        if n % 500 == 0:
+            log.info("  areas: %d / %d cells", n, len(by_cell))
+    rows = []
+    area = gpd.GeoSeries(geoms, crs=4326).to_crs(EQUAL_AREA_CRS).area.to_numpy()
+    left_area = gpd.GeoSeries([g if g is not None else shapely.Polygon() for g in left],
+                              crs=4326).to_crs(EQUAL_AREA_CRS).area.to_numpy()
+    kinds = ways["kind"].to_numpy()
+    for p, a in enumerate(acc):
+        has = a["count"] > 0
+        m = {"ele_min": a["min"] if has else None, "ele_max": a["max"] if has else None,
+             "ele_mean": a["sum"] / a["count"] if has else None,
+             "area_m2": float(area[p]), "covered_share": float(1 - left_area[p] / area[p]) if area[p] else None}
+        used = np.array(a["cells"], dtype=int)
+        row = describe(kinds[p], m, used, max(len(used), 1), dem, float("nan"))
+        # Polygons have no samples; partial_data means part of the area had no data.
+        flags = [f for f in (row["flags"] or "").split(";") if f and f != "partial_data"]
+        if has and m["covered_share"] is not None and m["covered_share"] < 0.99:
+            flags.append("partial_data")
+        row.update(flags=";".join(flags) or None, n_samples=None, nodata_samples=None, spacing_m=None)
+        rows.append(row)
+    return rows
+
+
+# ---------------------------------------------------------------- OSM ele tags
+
+def parse_ele(text) -> float | None:
+    """Read an OSM ele value in metres.
+
+    Args:
+        text: The tag value, such as "1234", "1234 m", "1,234", "1234,5", "4050 ft" or
+            "4050'".
+
+    Returns:
+        The height in metres, or None if there is no number.
+    """
+    if not isinstance(text, str):
+        return None
+    t = text.strip()
+    if re.fullmatch(r"-?\d{1,3}(,\d{3})+(\.\d+)?\D*", t):   # thousands separators
+        t = t.replace(",", "")
+    m = re.search(r"-?\d+(?:[.,]\d+)?", t)
+    if not m:
+        return None
+    value = float(m.group().replace(",", "."))
+    return value * 0.3048 if re.search(r"ft|feet|'", t, re.I) else value
+
+
+def check_ele_tags(gpkg: Path, dem: Dem) -> tuple[list[dict], dict]:
+    """Compare OSM ele tags on peaks and lift stations with the DEM.
+
+    Args:
+        gpkg: ski_nature_merged.gpkg.
+        dem: The DEM cells.
+
+    Returns:
+        (rows, stats): review rows for points that differ by more than
+        ELE_TAG_TOLERANCE_M, and the count, median and 90th percentile of the absolute
+        differences over all compared points.
+    """
+    pts = pyogrio.read_dataframe(gpkg, layer="points", where=ELE_TAG_POINTS,
+                                 columns=["osm_id", "name", "natural", "aerialway", "ele"])
+    tagged = np.array([parse_ele(v) for v in pts["ele"]], dtype=float)
+    z, cell = dem.sample(pts.geometry.x.to_numpy(), pts.geometry.y.to_numpy())
+    ok = np.isfinite(tagged) & np.isfinite(z)
+    diff = z - tagged
+    stats = {"points_compared": int(ok.sum())}
+    if ok.any():
+        a = np.abs(diff[ok])
+        stats |= {"median_abs_diff_m": round(float(np.median(a)), 2), "p90_abs_diff_m": round(float(np.percentile(a, 90)), 2),
+                  f"over_{ELE_TAG_TOLERANCE_M:g}m": int((a > ELE_TAG_TOLERANCE_M).sum())}
+    rows = []
+    for i in np.flatnonzero(ok & (np.abs(diff) > ELE_TAG_TOLERANCE_M)):
+        r = pts.iloc[i]
+        what = r["natural"] if isinstance(r["natural"], str) else f"aerialway={r['aerialway']}"
+        rows.append({"flag": "ele_tag_mismatch", "layer": "points", "osm_key": f"n{r['osm_id']}",
+                     "osm_link": osm_link("node", int(r["osm_id"])), "map_link": map_link(r.geometry),
+                     "kind": what, "name": text(r["name"]) or "", "resort": "", "ele_start": round(float(tagged[i]), 1),
+                     "ele_end": "", "drop_m": "", "max_grade_pct": "",
+                     "dem_source": dem.source[cell[i]], "dem_res_m": round(float(dem.res[cell[i]]), 2),
+                     "detail": f"OSM ele {r['ele']!r} = {tagged[i]:.1f} m, DEM {z[i]:.1f} m "
+                               f"(difference {diff[i]:+.1f} m)", "profile": ""})
+    return rows, stats
+
+
+# ---------------------------------------------------------------- review
+
+def profile_text(geom) -> str:
+    """A profile reduced to PROFILE_POINTS (distance km, height m) pairs, for the review page."""
+    if geom is None:
+        return ""
+    pts = np.concatenate([shapely.get_coordinates(g, include_z=True) for g in shapely.get_parts(geom)])
+    if len(pts) < 2:
+        return ""
+    geod = pyproj.Geod(ellps="WGS84")
+    _, _, step = geod.inv(pts[:-1, 0], pts[:-1, 1], pts[1:, 0], pts[1:, 1])
+    d = np.concatenate([[0], np.cumsum(step)])
+    keep = np.unique(np.linspace(0, len(pts) - 1, min(PROFILE_POINTS, len(pts))).round().astype(int))
+    return " ".join(f"{d[k] / 1000:.3f},{pts[k, 2]:.1f}" for k in keep)
+
+
+def review_rows(table: pd.DataFrame, profiles: dict) -> list[dict]:
+    """One review row per flag of each flagged way.
+
+    Args:
+        table: The way_elevation table, with name and resort columns.
+        profiles: (layer, osm_key) -> 3D profile geometry.
+
+    Returns:
+        The rows for elevation_review.csv.
+    """
+    rows = []
+    for r in table[table["flags"].notna()].itertuples():
+        # itertuples turns missing text into NaN, so text() is used on text fields.
+        kind = "relation" if r.osm_key[0] == "r" else "way"
+        geom = profiles.get((r.layer, r.osm_key))
+        prof = profile_text(geom)
+
+        def num(v, nd=1):
+            return "" if v is None or (isinstance(v, float) and not np.isfinite(v)) else round(float(v), nd)
+
+        for flag in r.flags.split(";"):
+            detail = {
+                "uphill": f"drawn uphill: end {num(r.ele_end)} m is above start {num(r.ele_start)} m",
+                "lift_reversed": f"drawn top to bottom: end {num(r.ele_end)} m is below start {num(r.ele_start)} m",
+                "steep": f"max grade {num(r.max_grade_pct)}% over {GRADE_WINDOW_M:g} m",
+                "coarse": f"some heights from {num(r.dem_res_m)} m data",
+                "mixed_sources": f"sources {r.dem_sources}",
+                "mixed_datum": f"vertical datums {r.vertical_datum}",
+                "partial_data": "no DEM data for part of the way",
+                "no_data": "no DEM data at all",
+            }.get(flag, "")
+            rows.append({"flag": flag, "layer": r.layer, "osm_key": r.osm_key,
+                         "osm_link": osm_link(kind, int(r.osm_key[1:])), "map_link": r.map_link, "kind": r.kind,
+                         "name": text(r.name) or "", "resort": text(r.resort) or "", "ele_start": num(r.ele_start),
+                         "ele_end": num(r.ele_end), "drop_m": num(r.drop_m), "max_grade_pct": num(r.max_grade_pct),
+                         "dem_source": text(r.dem_source) or "", "dem_res_m": num(r.dem_res_m, 2), "detail": detail,
+                         "profile": prof})
+    return rows
+
+
+# Template for elevation_review.html. __DATA__ becomes {"meta": text, "rows": rows}.
+REVIEW_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Elevation review</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#6e6e73;--line:#e5e5ea;--accent:#0a66c2;--chip:#f2f2f7}
+@media (prefers-color-scheme:dark){:root{--bg:#1c1c1e;--fg:#f2f2f7;--muted:#a1a1a6;--line:#3a3a3c;--accent:#64a8ff;--chip:#2c2c2e}}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,system-ui,sans-serif}
+header{padding:16px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg)}
+h1{font-size:18px;margin:0 0 8px} .meta{color:var(--muted);font-size:12px}
+.controls{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+input,select{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
+input{flex:1;min-width:200px}
+main{padding:0 16px 32px;overflow-x:auto}
+table{border-collapse:collapse;width:100%;margin-top:8px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;color:var(--muted)} td.n{text-align:right;font-variant-numeric:tabular-nums}
+a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+.chip{display:inline-block;padding:1px 6px;border-radius:10px;background:var(--chip);font-size:12px}
+svg{display:block} svg polyline{fill:none;stroke:var(--accent);stroke-width:1.5}
+</style></head><body>
+<header><h1>Elevation review</h1><div class="meta" id="meta"></div>
+<div class="controls"><select id="flag"><option value="">All flags</option></select>
+<select id="kind"><option value="">All kinds</option></select>
+<input id="q" type="search" placeholder="Filter by name, resort, OSM id..."></div>
+<div class="meta" id="count"></div></header>
+<main><table><thead><tr><th>Flag</th><th>Kind</th><th>Name</th><th>Resort</th><th>OSM</th><th>Map</th>
+<th>Start m</th><th>End m</th><th>Drop m</th><th>Max grade %</th><th>DEM</th><th>Detail</th><th>Profile</th></tr></thead>
+<tbody id="body"></tbody></table></main>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const D=JSON.parse(document.getElementById('data').textContent);const LIMIT=400;const $=id=>document.getElementById(id);
+$('meta').textContent=D.meta;
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const link=(u,t)=>u?`<a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a>`:'';
+function spark(p){if(!p)return'';const pts=p.split(' ').map(s=>s.split(',').map(Number));
+ const xs=pts.map(q=>q[0]),zs=pts.map(q=>q[1]);const x0=Math.min(...xs),x1=Math.max(...xs),z0=Math.min(...zs),z1=Math.max(...zs);
+ const W=160,H=40,sx=x1>x0?W/(x1-x0):0,sz=z1>z0?H/(z1-z0):0;
+ return `<svg width="${W}" height="${H+2}" aria-label="profile"><title>${zs[0].toFixed(0)} m to ${zs[zs.length-1].toFixed(0)} m over ${x1.toFixed(2)} km</title><polyline points="${pts.map(q=>((q[0]-x0)*sx).toFixed(1)+','+(H+1-(q[1]-z0)*sz).toFixed(1)).join(' ')}"/></svg>`;}
+for(const [id,key] of [['flag','flag'],['kind','kind']]){[...new Set(D.rows.map(r=>r[key]))].sort().forEach(v=>$(id).insertAdjacentHTML('beforeend',`<option>${esc(v)}</option>`));}
+function render(){const f=$('flag').value,k=$('kind').value,q=$('q').value.toLowerCase();
+ const rows=D.rows.filter(r=>(!f||r.flag===f)&&(!k||r.kind===k)&&(!q||JSON.stringify(r).toLowerCase().includes(q)));
+ $('body').innerHTML=rows.slice(0,LIMIT).map(r=>`<tr><td><span class="chip">${esc(r.flag)}</span></td><td>${esc(r.kind)}</td><td>${esc(r.name)}</td>
+ <td>${esc(r.resort)}</td><td>${link(r.osm_link,r.osm_key)}</td><td>${link(r.map_link,'map')}</td><td class="n">${esc(r.ele_start)}</td>
+ <td class="n">${esc(r.ele_end)}</td><td class="n">${esc(r.drop_m)}</td><td class="n">${esc(r.max_grade_pct)}</td>
+ <td>${esc(r.dem_source)} ${esc(r.dem_res_m)}${r.dem_res_m!==''?' m':''}</td><td>${esc(r.detail)}</td><td>${spark(r.profile)}</td></tr>`).join('');
+ $('count').textContent=`${rows.length.toLocaleString()} rows`+(rows.length>LIMIT?` (showing the first ${LIMIT}; filter to narrow down)`:'');}
+for(const id of ['flag','kind','q'])$(id).oninput=render;render();
+</script></body></html>
+"""
+
+
+def write_review(out: Path, rows: list[dict], meta: str) -> None:
+    """Write elevation_review.csv and elevation_review.html.
+
+    Args:
+        out: The out/ folder.
+        rows: Review rows (review_rows plus check_ele_tags).
+        meta: Summary line for the top of the page.
+    """
+    write_csv(out / "elevation_review.csv", [{k: v for k, v in r.items() if k != "profile"} for r in rows])
+    tmp = tmp_path(out / "elevation_review.html")
+    data = json.dumps({"meta": meta, "rows": rows}, ensure_ascii=False).replace("</", "<\\/")
+    tmp.write_text(REVIEW_HTML.replace("__DATA__", data), encoding="utf-8")
+    finish(tmp, out / "elevation_review.html")
+
+
+# ---------------------------------------------------------------- checks and output
+
+def self_checks(table: pd.DataFrame, n_ways: int) -> list[str]:
+    """Check the table before anything is written.
+
+    Args:
+        table: The way_elevation table.
+        n_ways: Number of ski ways read.
+
+    Returns:
+        Failure messages (empty if all is well).
+    """
+    fails = []
+    if len(table) != n_ways:
+        fails.append(f"{len(table):,} rows for {n_ways:,} ski ways")
+    dup = table.duplicated(["layer", "osm_key"])
+    if dup.any():
+        fails.append(f"{dup.sum():,} repeated layer + osm_key, e.g. {table[dup].iloc[0]['osm_key']}")
+    empty = table["ele_min"].isna() & ~table["flags"].fillna("").str.contains("no_data")
+    if empty.any():
+        fails.append(f"{empty.sum():,} ways without heights are not flagged no_data")
+    lo, hi = ELE_RANGE_M
+    bad = (table["ele_min"] < lo) | (table["ele_max"] > hi)
+    if bad.any():
+        fails.append(f"{bad.sum():,} ways with heights outside {lo:g}..{hi:g} m, e.g. {table[bad].iloc[0]['osm_key']}")
+    return fails
+
+
+def file_signature(path: Path) -> dict:
+    """Path, size and modification time of a file (to tell later whether it changed)."""
+    st = path.stat()
+    return {"path": str(path.resolve()), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def write_output(dst: Path, table: pd.DataFrame, profiles: gpd.GeoDataFrame) -> None:
+    """Write ski_elevation.gpkg (way_elevation and way_profiles) through a temporary file."""
+    tmp = tmp_path(dst)
+    tmp.unlink(missing_ok=True)
+    pyogrio.write_dataframe(table, tmp, layer="way_elevation")
+    pyogrio.write_dataframe(profiles, tmp, layer="way_profiles", geometry_type="MultiLineString Z")
+    finish(tmp, dst)
+
+
+def main() -> None:
+    """Run the elevation step from the command line (options in the module docstring)."""
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR,
+                    help=f"where data is stored (default: {DEFAULT_DATA_DIR})")
+    ap.add_argument("--force", action="store_true", help="rebuild even if the output is up to date")
+    ap.add_argument("--report", action="store_true", help="print the summary; write nothing")
+    args = ap.parse_args()
+    setup_logging()
+    quiet_libraries()
+
+    data = args.data_dir.resolve()
+    out = data / "out"
+    src, index_path = out / "ski_nature_merged.gpkg", data / "dem" / "dem_index.gpkg"
+    dst, manifest_path = out / "ski_elevation.gpkg", out / "ski_elevation.json"
+    review = [out / "elevation_review.csv", out / "elevation_review.html"]
+    for f, step in ((src, "merge_features.py"), (index_path, "download_dem.py")):
+        if not f.exists():
+            sys.exit(f"Missing {f}. Run osm_data/{step} first.")
+    rh = rules_hash()
+    previous = read_json(manifest_path) or {}
+    if (not (args.force or args.report) and dst.exists() and all(f.exists() for f in review)
+            and dst.stat().st_mtime > max(src.stat().st_mtime, index_path.stat().st_mtime)
+            and previous.get("rules_hash") == rh):
+        log.info("%s is up to date (use --force to rebuild)", dst.name)
+        return
+
+    started = now_iso()
+    ways = read_ski_ways(src)
+    resort_idx, resorts = resort_of(ways)
+    ways["resort"] = [text(resorts.at[r, "name"]) if r >= 0 else None for r in resort_idx]
+    dem = Dem(data / "dem", pyogrio.read_dataframe(index_path, layer="tiles"))
+    log.info("DEM: %d cells from %s", len(dem.index), ", ".join(sorted(set(dem.source))))
+
+    is_area = ways["kind"].isin(AREA_KINDS).to_numpy()
+    line_ways, area_ways = ways[~is_area].reset_index(drop=True), ways[is_area].reset_index(drop=True)
+    log.info("== sampling %d line ways", len(line_ways))
+    line_rows, line_profiles = measure_lines(line_ways, dem)
+    log.info("== measuring %d areas", len(area_ways))
+    area_rows = measure_areas(area_ways, dem)
+    log.info("== checking OSM ele tags")
+    ele_rows, ele_stats = check_ele_tags(src, dem)
+
+    head = ["layer", "osm_key", "kind", "name", "resort"]
+    table = pd.concat([pd.concat([line_ways[head], pd.DataFrame(line_rows)], axis=1),
+                       pd.concat([area_ways[head], pd.DataFrame(area_rows)], axis=1)], ignore_index=True)
+    columns = head + ["ele_start", "ele_end", "ele_min", "ele_max", "ele_mean", "drop_m", "ascent_m", "descent_m",
+                      "length_2d_m", "length_3d_m", "area_m2", "avg_grade_pct", "max_grade_pct", "p90_grade_pct",
+                      "covered_share", "dem_source", "dem_sources", "dem_res_m", "share_1m", "vertical_datum",
+                      "spacing_m", "n_samples", "nodata_samples", "flags"]
+    for c in columns:
+        if c not in table:
+            table[c] = None
+    table = table[columns]
+    for c in table.columns:
+        if c not in ("layer", "osm_key", "kind", "name", "resort", "dem_source", "dem_sources", "vertical_datum",
+                     "flags", "n_samples", "nodata_samples"):
+            table[c] = pd.to_numeric(table[c], errors="coerce").round(3)
+    for c in ("n_samples", "nodata_samples"):
+        table[c] = pd.to_numeric(table[c], errors="coerce").astype("Int64")
+
+    failures = self_checks(table, len(ways))
+    flag_counts = Counter(f for v in table["flags"].dropna() for f in v.split(";"))
+    flag_counts["ele_tag_mismatch"] = len(ele_rows)
+    summary = {"ways": len(table), "by_kind": table["kind"].value_counts().to_dict(),
+               "with_heights": int(table["ele_min"].notna().sum()),
+               "line_km_by_source": (table.groupby("dem_source")["length_2d_m"].sum() / 1000).round(1).to_dict(),
+               "flags": dict(flag_counts.most_common()), "ele_tags": ele_stats}
+    print(json.dumps(summary, indent=2))
+    for f in failures:
+        print("SELF-CHECK FAILED:", f)
+    if args.report:
+        return
+    if failures:
+        sys.exit("Self-checks failed; nothing written.")
+
+    prof_keys = [(r.layer, r.osm_key) for r in line_ways[["layer", "osm_key"]].itertuples()]
+    profiles = gpd.GeoDataFrame({"layer": line_ways["layer"], "osm_key": line_ways["osm_key"],
+                                 "kind": line_ways["kind"]}, geometry=line_profiles, crs=4326)
+    profiles = profiles[profiles.geometry.notna()].reset_index(drop=True)
+    write_output(dst, table, profiles)
+
+    geoms = dict(zip(zip(ways["layer"], ways["osm_key"]), ways.geometry))
+    table["map_link"] = [map_link(geoms[(a, b)]) for a, b in zip(table["layer"], table["osm_key"])]
+    rows = review_rows(table, dict(zip(prof_keys, line_profiles))) + ele_rows
+    snapshot = (read_json(out / "ski_nature_merged.json") or {}).get("input_snapshot")
+    dem_manifest = read_json(data / "dem" / "manifest.json") or {}
+    meta = (f"OSM snapshot {snapshot or 'unknown'}. {len(table):,} ski ways, {summary['with_heights']:,} with heights. "
+            f"{len(rows):,} review rows. OSM ele tags: {ele_stats}. Links open the objects on openstreetmap.org.")
+    write_review(out, rows, meta)
+
+    write_json(manifest_path, {
+        "input": file_signature(src), "dem_index": file_signature(index_path), "input_snapshot": snapshot,
+        "input_modified": datetime.fromtimestamp(src.stat().st_mtime, timezone.utc).isoformat(timespec="seconds"),
+        "rules_hash": rh, "rules": {k: v for k, v in rules().items() if k != "script_md5"},
+        "sources": [s for s in dem_manifest.get("sources", []) if s["key"] in set(dem.source)]
+                   or [{"key": k, "attribution": SOURCE_BY_KEY[k].attribution} for k in sorted(set(dem.source))],
+        "summary": summary, "review_rows": len(rows), "started": started, "finished": now_iso(),
+    })
+    log.info("done: %s (%s); review files: %s", dst.name, human_size(dst.stat().st_size),
+             ", ".join(f.name for f in review))
+
+
+if __name__ == "__main__":
+    main()
