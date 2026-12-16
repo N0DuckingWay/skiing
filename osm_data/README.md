@@ -262,8 +262,59 @@ All are free, bare-earth terrain models (DTMs, not tree-top surface models), and
 
 **Tests:** `python -m pytest osm_data/tests` checks sampling, source priority, the profile measures, flags, polygon statistics, slope/aspect/heading (including the true-north correction far from a UTM zone's central meridian) and the download planning on small synthetic rasters.
 
+## Run features: what each run is inside of and near
+`run_features.py` measures, for every downhill run, how much of it is **inside** each kind of feature (forest, rock, a terrain park, …) and how much is **near** one, and puts those shares in one table together with the run's elevation figures from `ski_elevation.gpkg`. Run it after `elevation.py` (about 4 minutes, 0.7 GB of memory):
+
+```bash
+python osm_data/run_features.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
+```
+
+**Runs measured:** every downhill run, with the same `layer` + `osm_key` as `way_elevation`: run lines (`kind = run`) and run route relations (`run_route`), measured along their length, and run areas (`run_area`), measured by area. Run areas and centerlines are still not linked to each other.
+
+**Inside and near.** Two distances, set from the data (the counts are recalculated on every run and stored in `run_features.json`):
+- **Inside** = more than **5 m** (`EDGE_M`) inside the type's polygons. Neighbouring polygons of the type are merged first, so the shared edge between two touching forests doesn't count. Most run centerlines that fall inside a forest are only 0–5 m inside: a run drawn along a treeline lands a few metres on either side of the mapped forest edge. That is mapping noise, so those first 5 m count as near, not inside.
+- **Near** = within **30 m** (`NEAR_M`) of a feature of the type, and not inside it. Polygons count from their edge, lines and points from themselves. Mapped run areas are 34 m wide at the median (p25 22 m, p75 68 m), so a centerline is about 17 m from the run's edge. On run lines outside a forest, most samples are 5–25 m from the forest edge: the treeline beside the run. Across all 1.4 million samples measured outside forest on the first full run, the share in each 5 m band from the edge falls from 16% (5–10 m) and 14% (10–15 m) to 4% (25–30 m). Past 30 m it is about 2% per 5 m, and past 40 m about 1%: open terrain, no longer the run's edge. So 30 m means the feature is at the run's edge or just beyond it. Inside forests, the first 5 m from the edge hold 7.6% of the samples, against 4–5% in each 5 m band after that: the edge noise that `EDGE_M` removes.
+- For each type, inside and near never overlap, so inside + near ≤ 100%. Across types they can: a stretch can be inside forest and near a stream at the same time.
+- **How shares are weighted:** run lines are sampled every 2 m in their local UTM zone. Each sample stands for its own 2 m (the last piece of a line counts for less if it is shorter), so shares are shares of length. Run areas are measured exactly, as shares of their area: inside = the run's area within the type's polygons shrunk by 5 m; near = the run's area within 30 m of a feature of the type, minus inside.
+
+**Feature types:**
+
+| Type | OSM features | Measured |
+|---|---|---|
+| `forest` | `natural=wood`, `landuse=forest`, `landcover=trees` areas. Tree rows and single `natural=tree` nodes count for near only. Clearcuts were already cut out by `clean_features.py`. | inside + near |
+| `scrub` | `natural=scrub/heath/shrubbery`, `landcover=scrub/shrubs` | inside + near |
+| `grassland` | `landuse=grass/meadow`, `natural=grassland/grass/fell/tundra`, `landcover=grass` | inside + near |
+| `rock` | `natural=bare_rock/scree/rock/stone/shingle/blockfield` areas | inside + near |
+| `glacier` | `natural=glacier` | inside + near |
+| `wetland` | `natural=wetland` | inside + near |
+| `ski_area` | `landuse=winter_sports` (resort outlines) | inside + near |
+| `terrain_park` | `piste:type=snow_park` areas (inside + near) and lines (near) | inside + near |
+| `cliff` | `natural=cliff` lines, areas and nodes | near |
+| `water` | `waterway=stream/river/ditch/canal/flowline/rapids` | near |
+| `lift` | `aerialway` lines that carry skiers (`load_database.LIFT_TYPES`) | near |
+| `other_run` | other downhill runs: run lines are compared with other run lines, run areas with other run areas. The run itself never counts, and neither does a line lying within 5 m of it all along (a short duplicate piece, or a run route's own member ways). | near |
+| `road_path` | `highway=track/path/footway/service` | near |
+
+`unmapped_pct` is the share of the run that lies inside none of the land-cover types (forest, scrub, grassland, rock, glacier, wetland): usually the open run itself, where OSM maps no land cover.
+
+**Outputs** (under `out/`):
+
+| File | Contents |
+|---|---|
+| `run_features.gpkg` | `run_features`: one row per run, no geometry (columns below). `run_feature_links`: one row per run, type and OSM feature: `run_layer`, `run_osm_key`, `type`, `feature_osm_key` (`n…`, `w…`, `r…`), `inside_m` and `near_m` for run lines, `inside_m2` and `near_m2` for run areas. A stretch near two features counts for both, so the links can add up to more than the run's share for that type. |
+| `run_features.json` | Inputs (the merged GeoPackage's and `ski_elevation.gpkg`'s size and time, which `load_database.py` checks), rules hash, counts, length- and area-weighted mean shares, review flag counts, and the calibration counts: the share of line samples outside a forest within 5, 10, … 150 m of it, the share inside within those distances of its edge, and run-area width percentiles. |
+| `run_features_review.csv`, `run_features_review.html` | One row per run: its largest shares, its main linked features and the run itself, with openstreetmap.org and map links, and flags: `forest_not_gladed` (more than 80% inside forest but not tagged `gladed=yes`: a glade run missing its tag, or a forest drawn over the run), `gladed_little_forest` (tagged gladed but less than 20% forest inside + near), `not_measured` (a run line with no length). |
+
+**`run_features` columns:** `layer`, `osm_key`, `kind`, `measure` (`length` or `area`), `name`, `resort`, `gladed`, `length_m` (run lines and routes, on the WGS84 ellipsoid) or `area_m2` (run areas), `n_samples` (run lines); `<type>_inside_pct` for the types with areas and `<type>_near_pct` for every type, in percent; `unmapped_pct`; then the run's elevation from `way_elevation`: `ele_start`, `ele_end`, `ele_min`, `ele_max`, `ele_mean`, `drop_m`, `ascent_m`, `descent_m`, `length_3d_m`, `avg_grade_pct`, `max_grade_pct`, `p90_grade_pct`, `slope_mean_deg`, `slope_p90_deg`, `slope_max_deg`, `cross_p90_deg`, `aspect_main_deg`, `aspect_main`, `aspect_spread`, `dem_source`, `dem_res_m`, `share_1m`, `vertical_datum`, `elevation_flags` (see Elevation). Run areas have only the columns `elevation.py` measures for polygons (`ele_min`, `ele_max`, `ele_mean`, `dem_res_m`, …); the rest are empty.
+
+- **How it runs:** runs are handled in batches by the 0.1° cell their centre is in. Each batch reads the features around its runs (plus 200 m) through the GeoPackage's spatial index, in the batch's UTM zone, and clips them 200 m out, far from every sample. Line samples are tested with shapely's prepared predicates (`dwithin`, `contains`), so even large forests stay fast.
+- **Self-checks** (nothing is written if one fails): one row per run, `layer` + `osm_key` unique, every share between 0 and 100%, inside + near ≤ 100% per type, every run's measured length or area within 1% of `way_elevation`, and elevation rows present.
+- **Safe to rerun:** it rebuilds only if an input is newer than the output or the script changed. `--force` rebuilds anyway. `--report` prints the summary and calibration and writes nothing; with `--bbox min_lon,min_lat,max_lon,max_lat` it measures only the runs whose centre is in that box (for a quick look). It stops if `ski_elevation.gpkg` was built from a different merged GeoPackage.
+
+**Tests:** `python -m pytest osm_data/tests` checks, on synthetic shapes: a run beside a forest edge is near, a run through a forest is inside, a run 3 m inside an edge is near, two touching forests leave no edge strip, a stream is near only, `other_run` leaves out the run itself and its own pieces, a short last piece counts for less, a run area half inside a forest gets the right area shares, and a run area is not inside its own polygon.
+
 ## Local database (PostGIS)
-`load_database.py` loads `ski_nature_merged.gpkg`, and the elevation data when it exists (`ski_elevation.gpkg` and `dem/dem_index.gpkg`), into a local PostgreSQL database with the PostGIS extension, so the data can be queried with SQL. The GeoPackages aren't changed, and no features are changed, dropped or merged on the way in.
+`load_database.py` loads `ski_nature_merged.gpkg`, and the elevation data and run features when they exist (`ski_elevation.gpkg`, `dem/dem_index.gpkg` and `run_features.gpkg`), into a local PostgreSQL database with the PostGIS extension, so the data can be queried with SQL. The GeoPackages aren't changed, and no features are changed, dropped or merged on the way in.
 
 **One-time setup** (installs PostgreSQL 18 and PostGIS, then runs the server in the background, also after restarts):
 
@@ -275,7 +326,7 @@ brew install postgresql@18 postgis
 brew services start postgresql@18
 ```
 
-**Load or reload** after the pipeline has produced new data (about 2½ minutes, 2.1 GB):
+**Load or reload** after the pipeline has produced new data (about 9 minutes, 9.4 GB):
 
 ```bash
 python osm_data/load_database.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
@@ -293,7 +344,7 @@ Desktop tools such as QGIS (to see the data on a map) connect to host `localhost
 | Schema | Contents |
 |---|---|
 | `osm` | `points`, `lines`, `multilinestrings`, `multipolygons`, `other_relations`: one table per GeoPackage layer, with the same `fid`s and columns. `load_info` records when it was loaded, the OSM snapshot, row counts and the input file. |
-| `terrain` | `way_elevation`, `way_profiles` and `way_samples` (indexed on `layer`, `osm_key`, `part`, `seq` and on the point, also as geography, so "samples within 20 m of here" with `ST_DWithin(geom::geography, …)` is fast) from `ski_elevation.gpkg` (see Elevation), and `dem_tiles` (the DEM cells used, from `dem_index.gpkg`). Join them to the `osm` tables on `layer` + `osm_key`; the `ski` views already do. |
+| `terrain` | `way_elevation`, `way_profiles` and `way_samples` (indexed on `layer`, `osm_key`, `part`, `seq` and on the point, also as geography, so "samples within 20 m of here" with `ST_DWithin(geom::geography, …)` is fast) from `ski_elevation.gpkg` (see Elevation), `dem_tiles` (the DEM cells used, from `dem_index.gpkg`), and `run_features` and `run_feature_links` from `run_features.gpkg` (see "Run features"; indexed on `layer` + `osm_key`, `run_layer` + `run_osm_key` and `feature_osm_key`). Join them to the `osm` tables on `layer` + `osm_key`; the `ski` views already do. |
 | `ski` | Views over those tables for common questions (below). |
 | `registry` | Permanent ids for runs and lifts (see "Permanent ids" below). Never replaced by a reload. |
 
@@ -310,8 +361,9 @@ Differences from the GeoPackage:
 | `ski.run_routes` | downhill route relations not merged into their ways; they can overlap `ski.runs` | `name`, `difficulty` |
 | `ski.lifts` | `aerialway` lines that carry skiers: cable car, gondola, mixed, chair, drag, T-bar, J-bar, platter, rope tow, magic carpet. Not stations, zip lines, goods lifts, proposed or abandoned lifts, `yes`/`unknown`, or funiculars. | `name`, `lift_type`, `length_m` |
 | `ski.resorts` | `landuse=winter_sports` areas. Some real resorts have no such outline in OSM. | `name`, `area_m2` |
+| `ski.run_features` | one per downhill run line, run route and run area (`terrain.run_features`); only when run features were loaded | every `run_features` column (shares inside and near each feature type, `unmapped_pct`, the run's elevation) plus `feature_id` (NULL for run areas and run routes, which have no permanent id yet); no geometry: join to `ski.runs` on `feature_id`, or to the `osm` tables on `layer` + `osm_key` |
 
-Every view also has `fid`, `osm_id`, `merged_ids`, `tags` (the `other_tags`) and `geom`, and elevation columns from `terrain.way_elevation`: `ski.runs`, `ski.run_routes` and `ski.lifts` get `ele_start`, `ele_end`, `ele_min`, `ele_max`, `drop_m`, `ascent_m`, `descent_m`, `avg_grade_pct`, `max_grade_pct`, `dem_res_m`, `elevation_flags`, `slope_max_deg`, `slope_p90_deg`, `slope_mean_deg`, `cross_p90_deg`, `aspect_main_deg`, `aspect_main`, `aspect_spread` and `heading_reversed`; `ski.run_areas` and `ski.resorts` get `ele_min`, `ele_max`, `ele_mean`, `dem_res_m` and `elevation_flags`. They are NULL when the load had no elevation data. `ski.runs` and `ski.lifts` also have `feature_id`, the run's or lift's permanent id.
+The first five views also have `fid`, `osm_id`, `merged_ids`, `tags` (the `other_tags`) and `geom`, and elevation columns from `terrain.way_elevation`: `ski.runs`, `ski.run_routes` and `ski.lifts` get `ele_start`, `ele_end`, `ele_min`, `ele_max`, `drop_m`, `ascent_m`, `descent_m`, `avg_grade_pct`, `max_grade_pct`, `dem_res_m`, `elevation_flags`, `slope_max_deg`, `slope_p90_deg`, `slope_mean_deg`, `cross_p90_deg`, `aspect_main_deg`, `aspect_main`, `aspect_spread` and `heading_reversed`; `ski.run_areas` and `ski.resorts` get `ele_min`, `ele_max`, `ele_mean`, `dem_res_m` and `elevation_flags`. They are NULL when the load had no elevation data. `ski.runs` and `ski.lifts` also have `feature_id`, the run's or lift's permanent id.
 
 **Steepest black runs at a resort:**
 
@@ -343,6 +395,25 @@ WHERE ST_DWithin(geom::geography, ST_Point(-106.3742, 39.6061, 4326)::geography,
 ORDER BY metres;
 ```
 
+**Tree-lined and gladed runs at a resort** (shares in percent):
+
+```sql
+SELECT name, kind, forest_inside_pct, forest_near_pct, rock_near_pct, slope_p90_deg
+FROM ski.run_features
+WHERE resort = 'Stowe Mountain Resort' AND forest_inside_pct + forest_near_pct > 80
+ORDER BY forest_inside_pct DESC;
+```
+
+**Which lifts and streams a run passes** (Stowe's Liftline: 805 m of it beside one lift):
+
+```sql
+SELECT l.type, l.feature_osm_key, l.near_m
+FROM terrain.run_feature_links AS l
+JOIN ski.run_features AS r ON r.layer = l.run_layer AND r.osm_key = l.run_osm_key
+WHERE r.feature_id = 'w84506957' AND l.type IN ('lift', 'water')
+ORDER BY l.near_m DESC;
+```
+
 **Search by name, allowing misspellings:**
 
 ```sql
@@ -355,6 +426,7 @@ ORDER BY similarity(name, 'Riva Ridg') DESC;
 - **Safe to rerun:** it does nothing if the database already holds this input and this version of the script. `--force` reloads anyway.
 - **All or nothing:** the new data is built in staging schemas (`osm_new`, `terrain_new`), checked against the GeoPackage row counts, then swapped in at once. If anything fails, the old data stays. A failed load can leave the staging schemas taking up disk space; the next load removes them.
 - **Elevation must match:** without `ski_elevation.gpkg` the load goes ahead without terrain data (a warning; the elevation columns are NULL). If `ski_elevation.gpkg` was built from a different `ski_nature_merged.gpkg`, the load stops: run `elevation.py` first.
+- **Run features must match too:** `run_features.gpkg` is loaded only if `run_features.json` says it was built from this `ski_nature_merged.gpkg` and this `ski_elevation.gpkg`. Otherwise (or if it is missing) the load goes ahead without `terrain.run_features`, `terrain.run_feature_links` and `ski.run_features`, with a warning: run `run_features.py` and reload.
 - **Your own tables belong in another schema.** A reload replaces the `osm` and `terrain` schemas and the views above. If something of yours depends on them (a view or a foreign key), the reload stops with an error naming it rather than deleting it; drop it, reload, then recreate it. Don't add your own objects inside `osm`.
 - `fid`s can change when the pipeline is rerun, so don't use them as permanent ids. Use `feature_id` (below).
 
@@ -423,6 +495,8 @@ python osm_data/feature_ids.py --data-dir "/Users/zdhoffman/Coding Projects/Skii
 7. **Trim:** converts to GeoPackage with GDAL and keeps only features that intersect the exact 10-mile zone.
 
 ## Cost (full US + Canada)
+**Run features** (2026-12-16): `run_features.py` takes about 4 minutes and 0.7 GB of memory for 32,909 runs in 1,113 batches, and writes `run_features.gpkg` (27 MB, 340,000 links) and review files of about 40 MB.
+
 **Elevation** (first run, 2026-11-29): `download_dem.py` took about 2 h 15 min: half an hour of catalog queries (the USGS API often answers with 504 timeouts; requests retry) and 1 h 45 min of downloads. Adding LidarBC and DOGAMI took another 23 minutes (LidarBC: 844 cells, 390 MB; DOGAMI: 371 cells, 230 MB, about 2–3 s per exportImage). It keeps 10.4 GB in 23,114 cells under `dem/`. A rerun that only re-reads the cells takes about 30 minutes. `elevation.py` takes 6 minutes and writes `ski_elevation.gpkg` (900 MB). The database grows by about 1 GB, to 3.1 GB.
 
 Measured on the first full run (snapshot 2026-11-08), on a 12-core Mac with 16 GB RAM.

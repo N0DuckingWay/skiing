@@ -1,0 +1,188 @@
+"""Tests for run_features.py: inside/near classification, weighting and run areas.
+
+Every geometry is drawn in metres (UTM zone 18N), so the expected shares are exact.
+
+Run with:  python -m pytest osm_data/tests
+"""
+
+import sys
+from pathlib import Path
+
+import geopandas as gpd
+import numpy as np
+import pandas as pd
+import pytest
+import shapely
+from shapely.geometry import LineString, Point, box
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import run_features as rf  # noqa: E402
+
+CRS = 32618
+
+
+def runs(*items) -> gpd.GeoDataFrame:
+    """Build a batch of runs.
+
+    Args:
+        *items: (osm_key, geometry) pairs; polygons are run areas, lines run lines.
+
+    Returns:
+        A GeoDataFrame with osm_key, measure and geometry, as measure_batch expects.
+    """
+    keys, geoms = zip(*items)
+    measure = ["area" if g.geom_type.endswith("Polygon") else "length" for g in geoms]
+    return gpd.GeoDataFrame({"osm_key": keys, "measure": measure}, geometry=list(geoms), crs=CRS)
+
+
+def features(*items) -> gpd.GeoDataFrame:
+    """Build a feature table.
+
+    Args:
+        *items: (key, layer, geometry, flags) tuples, flags being the flag columns
+            (such as "forest__area") that are 1 for this feature.
+
+    Returns:
+        A GeoDataFrame with the columns read_features gives.
+    """
+    rows = []
+    for key, layer, _, flags in items:
+        row = {"key": key, "layer": layer} | {c: 0 for c in rf.all_flag_columns()}
+        row |= {f: 1 for f in flags}
+        rows.append(row)
+    return gpd.GeoDataFrame(pd.DataFrame(rows), geometry=[g for _, _, g, _ in items], crs=CRS)
+
+
+def forest(key, geom):
+    return (key, "multipolygons", geom, ["forest__area"])
+
+
+def share(res, kind, ftype, run=0) -> float:
+    """Share (0..1) of a run inside or near a type."""
+    return getattr(res, kind)[ftype][run] / res.total[run]
+
+
+def test_sample_line_weights_add_up_and_last_piece_is_shorter():
+    x, y, w = rf.sample_line(LineString([(0, 0), (5, 0)]), step=2)
+    assert w.tolist() == [2, 2, 1]
+    assert x.tolist() == [1, 3, 4.5]
+    assert np.allclose(y, 0)
+
+
+def test_short_last_piece_counts_for_less():
+    # 101 m line: the first 100 m are beside a forest, the last metre is 100 m away.
+    run = LineString([(0, 0), (100, 0), (100, 100), (101, 100)])
+    res = rf.measure_batch(runs(("w1", run)), features(forest("w9", box(-50, -60, 150, -10))))
+    near_m = res.near["forest"][0]
+    assert near_m == pytest.approx(100 + 20, abs=2)   # 100 m plus the first ~20 m going north
+    assert res.total[0] == pytest.approx(201)
+
+
+def test_run_beside_forest_edge_is_near_not_inside():
+    res = rf.measure_batch(runs(("w1", LineString([(100, 0), (900, 0)]))),
+                           features(forest("w9", box(0, 20, 1000, 500))))
+    assert share(res, "inside", "forest") == 0
+    assert share(res, "near", "forest") == pytest.approx(1)
+
+
+def test_run_through_forest_is_inside():
+    res = rf.measure_batch(runs(("w1", LineString([(100, 200), (900, 200)]))),
+                           features(forest("w9", box(0, 0, 1000, 500))))
+    assert share(res, "inside", "forest") == pytest.approx(1)
+    assert share(res, "near", "forest") == 0
+    assert res.covered[0] == pytest.approx(res.total[0])
+
+
+def test_run_just_inside_an_edge_counts_as_near():
+    # 3 m inside the forest edge: within the 5 m boundary noise.
+    res = rf.measure_batch(runs(("w1", LineString([(100, 0), (900, 0)]))),
+                           features(forest("w9", box(0, -3, 1000, 500))))
+    assert share(res, "inside", "forest") == 0
+    assert share(res, "near", "forest") == pytest.approx(1)
+
+
+def test_touching_forests_leave_no_edge_strip_and_both_get_links():
+    res = rf.measure_batch(runs(("w1", LineString([(100, 0), (900, 0)]))),
+                           features(forest("w8", box(0, -500, 500, 500)), forest("w9", box(500, -500, 1000, 500))))
+    assert share(res, "inside", "forest") == pytest.approx(1)
+    links = {f: inside for _, t, f, inside, _ in res.links if t == "forest"}
+    assert links == pytest.approx({"w8": 400, "w9": 400})
+
+
+def test_stream_counts_as_near_only():
+    stream = ("w5", "lines", LineString([(0, 20), (1000, 20)]), ["water__near"])
+    far = ("w6", "lines", LineString([(0, 80), (1000, 80)]), ["water__near"])
+    res = rf.measure_batch(runs(("w1", LineString([(100, 0), (900, 0)]))), features(stream, far))
+    assert share(res, "near", "water") == pytest.approx(1)
+    assert share(res, "inside", "water") == 0
+    assert {f for _, t, f, _, _ in res.links if t == "water"} == {"w5"}
+
+
+def test_other_run_leaves_out_the_run_itself_and_its_own_pieces():
+    a, b, c = LineString([(0, 0), (500, 0)]), LineString([(0, 200), (500, 200)]), LineString([(0, 220), (500, 220)])
+    piece = LineString([(100, 2), (200, 2)])     # a short duplicate lying along run a
+    feats = features(("w1", "lines", a, ["other_run__near"]), ("w2", "lines", b, ["other_run__near"]),
+                     ("w3", "lines", c, ["other_run__near"]), ("w4", "lines", piece, ["other_run__near"]))
+    res = rf.measure_batch(runs(("w1", a), ("w2", b)), feats)
+    assert share(res, "near", "other_run", run=0) == 0      # only itself and its own piece nearby
+    assert share(res, "near", "other_run", run=1) == pytest.approx(1)   # w3 runs 20 m beside it
+
+
+def test_run_area_half_inside_forest():
+    # 100 x 100 m run area; forest from x = 50 on. Inside: x > 55 (45%); near: x 20..55 (35%).
+    res = rf.measure_batch(runs(("w1", box(0, 0, 100, 100))), features(forest("w9", box(50, -300, 400, 400))))
+    assert res.total[0] == pytest.approx(10_000)
+    assert share(res, "inside", "forest") == pytest.approx(0.45)
+    assert share(res, "near", "forest") == pytest.approx(0.35, abs=0.001)
+    assert res.covered[0] == pytest.approx(5_000)
+    (_, ftype, key, inside, near), = [link for link in res.links if link[1] == "forest"]
+    assert (key, inside, near) == ("w9", pytest.approx(4_500), pytest.approx(3_500, abs=10))
+
+
+def test_run_area_ignores_its_own_polygon():
+    # A run area that is also tagged landuse=grass is not inside grassland because of itself.
+    area = box(0, 0, 100, 100)
+    res = rf.measure_batch(runs(("w1", area)), features(("w1", "multipolygons", area, ["grassland__area"])))
+    assert share(res, "inside", "grassland") == 0
+    assert share(res, "near", "grassland") == 0
+
+
+def test_self_intersecting_run_area_is_repaired_before_measuring():
+    # A bowtie: two 100 x 100 m triangles whose raw area cancels out. Inside a forest,
+    # it must still be 100% inside, never over 100%.
+    bowtie = shapely.Polygon([(0, 0), (200, 200), (200, 0), (0, 200)])
+    res = rf.measure_batch(runs(("w1", bowtie)), features(forest("w9", box(-500, -500, 700, 700))))
+    assert res.total[0] == pytest.approx(20_000)
+    assert share(res, "inside", "forest") == pytest.approx(1)
+
+
+def test_tree_points_count_for_forest_near_only():
+    trees = [("n%d" % x, "points", Point(x, 10), ["forest__near"]) for x in range(0, 1001, 50)]
+    res = rf.measure_batch(runs(("w1", LineString([(100, 0), (900, 0)]))), features(*trees))
+    assert share(res, "near", "forest") == pytest.approx(1)
+    assert share(res, "inside", "forest") == 0
+
+
+def test_build_table_shares_and_checks():
+    run_rows = gpd.GeoDataFrame({
+        "layer": ["lines"], "osm_key": ["w1"], "kind": ["run"], "measure": ["length"], "name": ["A"],
+        "resort": [None], "gladed": [None], "length_2d_m": [800.0], "area_m2": [np.nan],
+        **{c: [None] for c in rf.ELEVATION_COLUMNS}}, geometry=[LineString([(0, 0), (1, 0)])], crs=4326)
+    res = rf.measure_batch(runs(("w1", LineString([(100, 200), (900, 200)]))),
+                           features(forest("w9", box(0, 0, 1000, 500))))
+    amounts = pd.DataFrame({"total": res.total, "n_samples": res.n_samples, "covered": res.covered}
+                           | {f"{t.name}_inside": res.inside[t.name] for t in rf.TYPES}
+                           | {f"{t.name}_near": res.near[t.name] for t in rf.TYPES})
+    table = rf.build_table(run_rows, amounts)
+    assert table.loc[0, "forest_inside_pct"] == 100
+    assert table.loc[0, "unmapped_pct"] == 0
+    assert "water_inside_pct" not in table          # near-only types have no inside column
+    fails = rf.self_checks(table, amounts, 1)
+    assert fails == ["no run has an elevation row (is ski_elevation.gpkg from this merged GeoPackage?)"]
+
+
+def test_feature_sql_reads_each_layer_once_with_flags():
+    sql = rf.feature_sql("lines", (-1, -1, 1, 1))
+    assert "rtree_lines_geom" in sql and '"water__near"' in sql and '"other_run__near"' in sql
+    assert "forest__area" not in sql           # forest has no area source in the lines layer
