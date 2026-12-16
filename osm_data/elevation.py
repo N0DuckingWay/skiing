@@ -10,6 +10,9 @@ changed) and writes, under <data-dir>/out/:
                            length, grades, which DEM was used, and flags.
                            layer way_profiles: every line ski way as a 3D line (EPSG:4326
                            + height in metres), sampled at the DEM's pixel size.
+                           layer way_samples: one point per profile sample of every
+                           downhill run, run route and lift, with the terrain's slope and
+                           aspect there and the way's downhill heading.
     ski_elevation.json     inputs, rules hash, counts, the OSM ele-tag check
     elevation_review.csv   flagged ways and points, with openstreetmap.org links
     elevation_review.html  the same, filterable, with a small profile for each way
@@ -20,6 +23,11 @@ How it measures (details in osm_data/README.md):
               best source with data there (download_dem.SOURCES order), by bilinear
               interpolation in that cell's own grid. Ascent and descent ignore wiggles
               under 1 m; grades are measured over 20 m.
+    terrain   at every sample of a run, run route or lift, the ground's gradient is
+              taken from heights 5 m east, west, north and south of it (or one pixel
+              away on coarser DEMs): slope (steepest angle), aspect (compass direction
+              the ground faces, from true north), the way's heading going downhill, and
+              the slope along and across that heading.
     polygons  min, max and mean height of the area (exactextract, partial pixels
               weighted), each part of the area measured on the best source covering it.
     flags     uphill (a downhill run whose end is 5 m or more above its start; runs are
@@ -94,11 +102,19 @@ AREA_KINDS = {"resort", "run_area", "piste_area", "lift_area"}
 BATCH_WAYS = 500          # ways sampled together
 CACHE_CELLS = 64          # DEM cells kept in memory (about 17 MB each)
 PROFILE_POINTS = 120      # points per profile in the review page
+# Terrain slope and aspect (way_samples).
+SAMPLE_KINDS = {"run", "run_route", "lift"}   # kinds that get way_samples rows
+SLOPE_HALF_M = 5.0        # gradient from heights this far each side (10 m baseline), at least one pixel
+FLAT_DEG = 2.0            # aspect is left empty where the ground is flatter than this
+ALONG_CHECK_DEG = 2.0     # self-check: median gap between the two along-way slopes on 1 m data
+CHECK_EVERY = 10          # self-check uses every 10th sample
+COMPASS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
 
 
 def rules() -> dict:
     """Every setting that changes the output, plus this script's md5 (any edit rebuilds)."""
     return {
+        "sample_kinds": sorted(SAMPLE_KINDS), "slope_half_m": SLOPE_HALF_M, "flat_deg": FLAT_DEG,
         "uphill_m": UPHILL_M, "lift_reversed_m": LIFT_REVERSED_M, "steep_pct": STEEP_PCT,
         "grade_window_m": GRADE_WINDOW_M, "hysteresis_m": HYSTERESIS_M, "ascent_step_m": ASCENT_STEP_M,
         "coarse_res_m": COARSE_RES_M, "fine_res_m": FINE_RES_M, "spacing_m": [MIN_SPACING_M, MAX_SPACING_M],
@@ -337,6 +353,143 @@ def line_flags(kind: str, m: dict, n_valid: int, n_samples: int, sources: set, d
     return flags
 
 
+# ---------------------------------------------------------------- terrain slope and aspect
+
+def terrain_gradient(dem: Dem, x: np.ndarray, y: np.ndarray, lon: np.ndarray, lat: np.ndarray,
+                     zone: np.ndarray, cell: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Ground gradient at sample points, from heights on either side of each point.
+
+    Heights are sampled SLOPE_HALF_M east, west, north and south of each point in its UTM
+    grid (or one pixel away where the point's DEM is coarser), through Dem.sample, so cell
+    edges, source priority and gaps work as for the profile itself.
+
+    Args:
+        dem: The DEM cells.
+        x, y: Point coordinates in their UTM zone (metres).
+        lon, lat: The same points in EPSG:4326.
+        zone: EPSG code of each point's UTM zone.
+        cell: Index of the DEM cell each point's own height came from (all >= 0).
+
+    Returns:
+        (gx, gy, north): dz/dx and dz/dy in the UTM grid (rise over run; NaN where an
+        offset height is missing), and the grid bearing of true north at each point in
+        degrees (the meridian convergence, measured rather than looked up, so its sign
+        can't be wrong).
+    """
+    n = len(x)
+    if not n:
+        return np.empty(0), np.empty(0), np.empty(0)
+    h = np.maximum(SLOPE_HALF_M, dem.res[cell])
+    ox = np.concatenate([x + h, x - h, x, x])
+    oy = np.concatenate([y, y, y + h, y - h])
+    ozone = np.tile(zone, 4)
+    olon, olat = np.empty(4 * n), np.empty(4 * n)
+    north = np.empty(n)
+    for z in np.unique(zone):
+        sel = np.flatnonzero(ozone == z)
+        olon[sel], olat[sel] = transformer(f"EPSG:{z}", "EPSG:4326").transform(ox[sel], oy[sel])
+        own = np.flatnonzero(zone == z)
+        # A step due north (true), seen in the grid.
+        nx, ny = transformer("EPSG:4326", f"EPSG:{z}").transform(lon[own], lat[own] + 1e-4)
+        north[own] = np.degrees(np.arctan2(np.asarray(nx) - x[own], np.asarray(ny) - y[own]))
+    oz, _ = dem.sample(olon, olat)
+    ze, zw, zn, zs = oz.reshape(4, n)
+    return (ze - zw) / (2 * h), (zn - zs) / (2 * h), north
+
+
+def grid_headings(xy: np.ndarray) -> np.ndarray:
+    """Grid bearing (degrees, 0 = grid north, clockwise) of a line at each of its points.
+
+    Args:
+        xy: The part's densified points in UTM, in drawn order.
+
+    Returns:
+        One bearing per point, in the drawn direction (NaN for a part of one point).
+    """
+    if len(xy) < 2:
+        return np.full(len(xy), np.nan)
+    dx, dy = np.gradient(xy[:, 0]), np.gradient(xy[:, 1])
+    return np.degrees(np.arctan2(dx, dy))
+
+
+def terrain_angles(gx: np.ndarray, gy: np.ndarray, north: np.ndarray,
+                   heading_grid: np.ndarray) -> dict[str, np.ndarray]:
+    """Slope, aspect, heading and along/across slopes from a ground gradient.
+
+    Args:
+        gx, gy: dz/dx and dz/dy in the UTM grid.
+        north: Grid bearing of true north at each point (degrees).
+        heading_grid: Grid bearing of the way at each point, going downhill (degrees).
+
+    Returns:
+        slope_deg (steepest ground angle), aspect_deg (compass direction the ground faces,
+        downhill, from true north; NaN where flatter than FLAT_DEG), heading_deg (the
+        way's downhill direction, from true north), along_deg (ground angle along the
+        heading, positive dropping) and cross_deg (ground angle across it, positive when
+        the ground falls away to the right of someone facing the heading).
+    """
+    slope = np.degrees(np.arctan(np.hypot(gx, gy)))
+    aspect = (np.degrees(np.arctan2(-gx, -gy)) - north) % 360
+    aspect = np.where(slope >= FLAT_DEG, aspect, np.nan)
+    b = np.radians(heading_grid)
+    ux, uy = np.sin(b), np.cos(b)               # unit vector along the heading
+    along = np.degrees(np.arctan(-(gx * ux + gy * uy)))
+    cross = np.degrees(np.arctan(-(gx * uy - gy * ux)))   # right of heading = (uy, -ux)
+    return {"slope_deg": slope, "aspect_deg": aspect, "heading_deg": (heading_grid - north) % 360,
+            "along_deg": along, "cross_deg": cross}
+
+
+def terrain_summary(slope: np.ndarray, aspect: np.ndarray, cross: np.ndarray, reversed_: bool) -> dict:
+    """Per-way summary of its samples' terrain angles (way_elevation columns).
+
+    Args:
+        slope, aspect, cross: The way's samples' slope_deg, aspect_deg and cross_deg.
+        reversed_: The downhill heading runs against the drawn direction.
+
+    Returns:
+        slope_max_deg, slope_p90_deg, slope_mean_deg, cross_p90_deg (absolute),
+        aspect_main_deg (circular mean), aspect_main (8-point compass), aspect_spread
+        (0 = all one direction, 1 = no main direction) and heading_reversed (0/1).
+    """
+    out = {"heading_reversed": int(reversed_)}
+    s = slope[np.isfinite(slope)]
+    if len(s):
+        out |= {"slope_max_deg": float(s.max()), "slope_p90_deg": float(np.percentile(s, 90)),
+                "slope_mean_deg": float(s.mean())}
+    c = np.abs(cross[np.isfinite(cross)])
+    if len(c):
+        out["cross_p90_deg"] = float(np.percentile(c, 90))
+    a = np.radians(aspect[np.isfinite(aspect)])
+    if len(a):
+        e, n = np.sin(a).mean(), np.cos(a).mean()
+        main = math.degrees(math.atan2(e, n)) % 360
+        out |= {"aspect_main_deg": main, "aspect_main": COMPASS[int((main + 22.5) // 45) % 8],
+                "aspect_spread": 1 - math.hypot(e, n)}
+    return out
+
+
+def profile_along(d: np.ndarray, z: np.ndarray, h: np.ndarray) -> np.ndarray:
+    """Along-line ground angle from the profile itself, for the self-check.
+
+    Args:
+        d: Distance of each sample along the part (metres), z: heights (NaN allowed),
+        h: half-window per sample (metres).
+
+    Returns:
+        Degrees, positive dropping in the drawn direction; NaN where the window leaves
+        the part or there are fewer than two heights.
+    """
+    ok = np.isfinite(z)
+    out = np.full(len(d), np.nan)
+    if ok.sum() < 2:
+        return out
+    dv, zv = d[ok], z[ok]
+    inside = (d - h >= dv[0]) & (d + h <= dv[-1])
+    lo, hi = np.interp(d - h, dv, zv), np.interp(d + h, dv, zv)
+    out[inside] = np.degrees(np.arctan((lo - hi) / (2 * h)))[inside]
+    return out
+
+
 # ---------------------------------------------------------------- lines
 
 def ground_lengths(geoms) -> np.ndarray:
@@ -345,7 +498,7 @@ def ground_lengths(geoms) -> np.ndarray:
     return np.array([geod.geometry_length(g) for g in geoms])
 
 
-def measure_lines(ways: gpd.GeoDataFrame, dem: Dem) -> tuple[list[dict], list]:
+def measure_lines(ways: gpd.GeoDataFrame, dem: Dem, sink=None) -> tuple[list[dict], list, dict]:
     """Sample and measure every line ski way.
 
     Ways are handled in batches of nearby ways (sorted along a Hilbert curve), so the DEM
@@ -354,10 +507,16 @@ def measure_lines(ways: gpd.GeoDataFrame, dem: Dem) -> tuple[list[dict], list]:
     Args:
         ways: Line ski ways (layers lines and multilinestrings).
         dem: The DEM cells.
+        sink: Called once per batch with that batch's terrain samples (ways of
+            SAMPLE_KINDS, samples with a height) as a dict of equal-length arrays:
+            way (row in `ways`), part, seq, dist_m, lon, lat, z, slope_deg, aspect_deg,
+            heading_deg, along_deg, cross_deg, dem_source. None skips them.
 
     Returns:
-        (rows, profiles): one measures row per way (same order as `ways`), and one 3D
-        MultiLineString (or None if no sample had data) per way.
+        (rows, profiles, check): one measures row per way (same order as `ways`), one 3D
+        MultiLineString (or None if no sample had data) per way, and the along-slope
+        self-check: n, median and p90 of the gap in degrees between the along-way slope
+        from the gradient and from the profile, on 1 m data.
     """
     order = np.argsort(ways.geometry.hilbert_distance().to_numpy(), kind="stable")
     rows: list = [None] * len(ways)
@@ -365,6 +524,7 @@ def measure_lines(ways: gpd.GeoDataFrame, dem: Dem) -> tuple[list[dict], list]:
     geoms = ways.geometry.to_numpy()
     lengths = ground_lengths(geoms)
     kinds = ways["kind"].to_numpy()
+    gaps = []
     done = 0
     for start in range(0, len(order), BATCH_WAYS):
         batch = order[start:start + BATCH_WAYS]
@@ -395,14 +555,23 @@ def measure_lines(ways: gpd.GeoDataFrame, dem: Dem) -> tuple[list[dict], list]:
                 owner.append(np.full(len(xy), k))
         lon, lat, owner = np.concatenate(lon), np.concatenate(lat), np.concatenate(owner)
         z, cell = dem.sample(lon, lat)
+        # Terrain gradient at the samples of runs, run routes and lifts.
+        x = np.concatenate([xy[:, 0] for parts in part_coords for xy in parts])
+        y = np.concatenate([xy[:, 1] for parts in part_coords for xy in parts])
+        terrain = np.isin(kinds[batch][owner], list(SAMPLE_KINDS)) & np.isfinite(z) & (cell >= 0)
+        gx, gy, north = np.full(len(z), np.nan), np.full(len(z), np.nan), np.full(len(z), np.nan)
+        t = np.flatnonzero(terrain)
+        gx[t], gy[t], north[t] = terrain_gradient(dem, x[t], y[t], lon[t], lat[t], zones[owner[t]], cell[t])
+        out = []
         pos = 0
         for k, w in enumerate(batch):
-            parts, prof, cells = [], [], []
+            parts, prof, cells, spans = [], [], [], []
             for xy in part_coords[k]:
                 n = len(xy)
                 zz, cc = z[pos:pos + n], cell[pos:pos + n]
                 d = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
                 parts.append((d, zz))
+                spans.append((pos, n, d))
                 ok = np.isfinite(zz)
                 if ok.sum() >= 2:
                     prof.append(np.column_stack([lon[pos:pos + n][ok], lat[pos:pos + n][ok], zz[ok]]))
@@ -413,10 +582,42 @@ def measure_lines(ways: gpd.GeoDataFrame, dem: Dem) -> tuple[list[dict], list]:
             n_samples = sum(len(d) for d, _ in parts)
             rows[w] = describe(kinds[w], m, used, n_samples, dem, spacing[k])
             profiles[w] = shapely.MultiLineString([shapely.LineString(p) for p in prof]) if prof else None
+            if kinds[w] not in SAMPLE_KINDS:
+                continue
+            # Downhill: the drawn direction unless the way ends higher than it starts.
+            reversed_ = m.get("drop_m") is not None and m["drop_m"] < 0
+            utm_length = sum(float(d[-1]) for _, _, d in spans)
+            scale = lengths[w] / utm_length if utm_length > 0 else 1.0
+            way_cols = []
+            for p, (start, n, d) in enumerate(spans):
+                sl = slice(start, start + n)
+                heading = grid_headings(np.column_stack([x[sl], y[sl]])) + (180.0 if reversed_ else 0.0)
+                ang = terrain_angles(gx[sl], gy[sl], north[sl], heading)
+                keep = terrain[sl]
+                h = np.maximum(SLOPE_HALF_M, dem.res[np.maximum(cell[sl], 0)])
+                fine = keep & (dem.res[np.maximum(cell[sl], 0)] < FINE_RES_M)
+                drawn_along = -ang["along_deg"] if reversed_ else ang["along_deg"]
+                gap = np.abs(profile_along(d, z[sl], h) - drawn_along)[fine][::CHECK_EVERY]
+                gaps.append(gap[np.isfinite(gap)])
+                way_cols.append({"way": np.full(keep.sum(), w), "part": np.full(keep.sum(), p),
+                                 "seq": np.flatnonzero(keep), "dist_m": d[keep] * scale,
+                                 "lon": lon[sl][keep], "lat": lat[sl][keep], "z": z[sl][keep],
+                                 **{c: v[keep] for c, v in ang.items()},
+                                 "dem_source": dem.source[cell[sl][keep]]})
+            if way_cols:
+                cols = {c: np.concatenate([wc[c] for wc in way_cols]) for c in way_cols[0]}
+                rows[w] |= terrain_summary(cols["slope_deg"], cols["aspect_deg"], cols["cross_deg"], reversed_)
+                out.append(cols)
+        if sink is not None and out:
+            sink({c: np.concatenate([o[c] for o in out]) for c in out[0]})
         done += len(batch)
         if (start // BATCH_WAYS) % 20 == 0:
             log.info("  lines: %d / %d ways", done, len(order))
-    return rows, profiles
+    gaps = np.concatenate(gaps) if gaps else np.empty(0)
+    check = {"n": int(len(gaps)),
+             "median_gap_deg": round(float(np.median(gaps)), 3) if len(gaps) else None,
+             "p90_gap_deg": round(float(np.percentile(gaps, 90)), 3) if len(gaps) else None}
+    return rows, profiles, check
 
 
 def describe(kind: str, m: dict, used: np.ndarray, n_samples: int, dem: Dem, spacing: float) -> dict:
@@ -712,17 +913,23 @@ def write_review(out: Path, rows: list[dict], meta: str) -> None:
 
 # ---------------------------------------------------------------- checks and output
 
-def self_checks(table: pd.DataFrame, n_ways: int) -> list[str]:
+def self_checks(table: pd.DataFrame, n_ways: int, along: dict | None = None) -> list[str]:
     """Check the table before anything is written.
 
     Args:
         table: The way_elevation table.
         n_ways: Number of ski ways read.
+        along: The along-slope check from measure_lines (None skips it). The along-way
+            slope from the terrain gradient must agree with the profile's own grade, or
+            the gradient's axes, signs or headings are wrong.
 
     Returns:
         Failure messages (empty if all is well).
     """
     fails = []
+    if along and along["n"] and along["median_gap_deg"] > ALONG_CHECK_DEG:
+        fails.append(f"along-way slope from the gradient differs from the profile by a median "
+                     f"{along['median_gap_deg']:.2f} deg (limit {ALONG_CHECK_DEG:g})")
     if len(table) != n_ways:
         fails.append(f"{len(table):,} rows for {n_ways:,} ski ways")
     dup = table.duplicated(["layer", "osm_key"])
@@ -744,10 +951,40 @@ def file_signature(path: Path) -> dict:
     return {"path": str(path.resolve()), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
 
 
-def write_output(dst: Path, table: pd.DataFrame, profiles: gpd.GeoDataFrame) -> None:
-    """Write ski_elevation.gpkg (way_elevation and way_profiles) through a temporary file."""
-    tmp = tmp_path(dst)
-    tmp.unlink(missing_ok=True)
+class SampleWriter:
+    """Appends way_samples batches to the temporary output GeoPackage as they come.
+
+    Args:
+        path: The temporary GeoPackage (tmp_ski_elevation.gpkg).
+        ways: The line ways measure_lines is given (for layer, osm_key and kind).
+    """
+
+    def __init__(self, path: Path, ways: gpd.GeoDataFrame):
+        self.path = path
+        self.layer, self.key, self.kind = (ways[c].to_numpy() for c in ("layer", "osm_key", "kind"))
+        self.rows = 0
+
+    def __call__(self, cols: dict) -> None:
+        w = cols.pop("way")
+        lon, lat = cols.pop("lon"), cols.pop("lat")
+        frame = pd.DataFrame({"layer": self.layer[w], "osm_key": self.key[w], "kind": self.kind[w]})
+        for c, v in cols.items():
+            frame[c] = v if c in ("part", "seq", "dem_source") else np.round(v.astype(float), 2)
+        gdf = gpd.GeoDataFrame(frame, geometry=shapely.points(lon, lat), crs=4326)
+        pyogrio.write_dataframe(gdf, self.path, layer="way_samples", geometry_type="Point",
+                                append=self.rows > 0)
+        self.rows += len(gdf)
+
+
+def write_output(tmp: Path, dst: Path, table: pd.DataFrame, profiles: gpd.GeoDataFrame) -> None:
+    """Add way_elevation and way_profiles to the temporary GeoPackage, then move it into place.
+
+    Args:
+        tmp: The temporary GeoPackage (already holding way_samples, if any).
+        dst: ski_elevation.gpkg.
+        table: The way_elevation table.
+        profiles: The way_profiles layer.
+    """
     pyogrio.write_dataframe(table, tmp, layer="way_elevation")
     pyogrio.write_dataframe(profiles, tmp, layer="way_profiles", geometry_type="MultiLineString Z")
     finish(tmp, dst)
@@ -789,8 +1026,11 @@ def main() -> None:
 
     is_area = ways["kind"].isin(AREA_KINDS).to_numpy()
     line_ways, area_ways = ways[~is_area].reset_index(drop=True), ways[is_area].reset_index(drop=True)
+    tmp = tmp_path(dst)
+    tmp.unlink(missing_ok=True)
+    writer = None if args.report else SampleWriter(tmp, line_ways)
     log.info("== sampling %d line ways", len(line_ways))
-    line_rows, line_profiles = measure_lines(line_ways, dem)
+    line_rows, line_profiles, along = measure_lines(line_ways, dem, sink=writer)
     log.info("== measuring %d areas", len(area_ways))
     area_rows = measure_areas(area_ways, dem)
     log.info("== checking OSM ele tags")
@@ -802,38 +1042,43 @@ def main() -> None:
     columns = head + ["ele_start", "ele_end", "ele_min", "ele_max", "ele_mean", "drop_m", "ascent_m", "descent_m",
                       "length_2d_m", "length_3d_m", "area_m2", "avg_grade_pct", "max_grade_pct", "p90_grade_pct",
                       "covered_share", "dem_source", "dem_sources", "dem_res_m", "share_1m", "vertical_datum",
-                      "spacing_m", "n_samples", "nodata_samples", "flags"]
+                      "spacing_m", "n_samples", "nodata_samples", "flags",
+                      "slope_max_deg", "slope_p90_deg", "slope_mean_deg", "cross_p90_deg", "aspect_main_deg",
+                      "aspect_main", "aspect_spread", "heading_reversed"]
     for c in columns:
         if c not in table:
             table[c] = None
     table = table[columns]
     for c in table.columns:
         if c not in ("layer", "osm_key", "kind", "name", "resort", "dem_source", "dem_sources", "vertical_datum",
-                     "flags", "n_samples", "nodata_samples"):
+                     "flags", "n_samples", "nodata_samples", "aspect_main", "heading_reversed"):
             table[c] = pd.to_numeric(table[c], errors="coerce").round(3)
-    for c in ("n_samples", "nodata_samples"):
+    for c in ("n_samples", "nodata_samples", "heading_reversed"):
         table[c] = pd.to_numeric(table[c], errors="coerce").astype("Int64")
 
-    failures = self_checks(table, len(ways))
+    failures = self_checks(table, len(ways), along)
     flag_counts = Counter(f for v in table["flags"].dropna() for f in v.split(";"))
     flag_counts["ele_tag_mismatch"] = len(ele_rows)
     summary = {"ways": len(table), "by_kind": table["kind"].value_counts().to_dict(),
                "with_heights": int(table["ele_min"].notna().sum()),
                "line_km_by_source": (table.groupby("dem_source")["length_2d_m"].sum() / 1000).round(1).to_dict(),
-               "flags": dict(flag_counts.most_common()), "ele_tags": ele_stats}
+               "flags": dict(flag_counts.most_common()), "ele_tags": ele_stats,
+               "terrain_samples": writer.rows if writer else None, "along_slope_check": along,
+               "aspect_main_runs": table.loc[table["kind"] == "run", "aspect_main"].value_counts().to_dict()}
     print(json.dumps(summary, indent=2))
     for f in failures:
         print("SELF-CHECK FAILED:", f)
     if args.report:
         return
     if failures:
+        tmp.unlink(missing_ok=True)
         sys.exit("Self-checks failed; nothing written.")
 
     prof_keys = [(r.layer, r.osm_key) for r in line_ways[["layer", "osm_key"]].itertuples()]
     profiles = gpd.GeoDataFrame({"layer": line_ways["layer"], "osm_key": line_ways["osm_key"],
                                  "kind": line_ways["kind"]}, geometry=line_profiles, crs=4326)
     profiles = profiles[profiles.geometry.notna()].reset_index(drop=True)
-    write_output(dst, table, profiles)
+    write_output(tmp, dst, table, profiles)
 
     geoms = dict(zip(zip(ways["layer"], ways["osm_key"]), ways.geometry))
     table["map_link"] = [map_link(geoms[(a, b)]) for a, b in zip(table["layer"], table["osm_key"])]

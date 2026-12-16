@@ -11,7 +11,9 @@ default one named "skiing":
                     load_info, one row describing what was loaded. other_tags and
                     merge_conflicts are jsonb and merged_ids is a text array.
     terrain schema  way_elevation (one row per ski way, keyed by layer + osm_key),
-                    way_profiles (3D lines) and dem_tiles (the DEM cells used).
+                    way_profiles (3D lines), way_samples (one point per profile sample
+                    of runs, run routes and lifts, with slope, aspect and downhill
+                    heading) and dem_tiles (the DEM cells used).
     ski schema      views over those tables: runs, run_areas, run_routes, lifts, resorts,
                     with elevation columns joined from terrain.way_elevation (NULL when
                     there is no elevation data).
@@ -70,6 +72,7 @@ TERRAIN_STAGING = "terrain_new"
 TERRAIN_TABLES = {
     "way_elevation": ("elevation", "way_elevation", None),
     "way_profiles": ("elevation", "way_profiles", "MULTILINESTRINGZ"),
+    "way_samples": ("elevation", "way_samples", "POINT"),
     "dem_tiles": ("dem_index", "tiles", "MULTIPOLYGON"),
 }
 
@@ -107,7 +110,10 @@ OSM_KEY = {
 # Elevation columns each view gets from terrain.way_elevation, and their SQL types.
 LINE_ELEVATION = {"ele_start": "float8", "ele_end": "float8", "ele_min": "float8", "ele_max": "float8",
                   "drop_m": "float8", "ascent_m": "float8", "descent_m": "float8", "avg_grade_pct": "float8",
-                  "max_grade_pct": "float8", "dem_res_m": "float8", "flags": "text"}
+                  "max_grade_pct": "float8", "dem_res_m": "float8", "flags": "text",
+                  "slope_max_deg": "float8", "slope_p90_deg": "float8", "slope_mean_deg": "float8",
+                  "cross_p90_deg": "float8", "aspect_main_deg": "float8", "aspect_main": "text",
+                  "aspect_spread": "float8", "heading_reversed": "int4"}
 AREA_ELEVATION = {"ele_min": "float8", "ele_max": "float8", "ele_mean": "float8", "dem_res_m": "float8",
                   "flags": "text"}
 
@@ -486,6 +492,9 @@ def load_terrain(psql: str, dbname: str, terrain: dict[str, Path]) -> dict[str, 
         f"CREATE UNIQUE INDEX way_elevation_key ON {t}.way_elevation (layer, osm_key);",
         f"CREATE INDEX way_profiles_key ON {t}.way_profiles (layer, osm_key);",
         f"CREATE INDEX way_profiles_geom ON {t}.way_profiles USING gist (geom);",
+        f"CREATE INDEX way_samples_key ON {t}.way_samples (layer, osm_key, part, seq);",
+        f"CREATE INDEX way_samples_geom ON {t}.way_samples USING gist (geom);",
+        f"CREATE INDEX way_samples_geog ON {t}.way_samples USING gist ((geom::geography));",
         f"CREATE INDEX dem_tiles_geom ON {t}.dem_tiles USING gist (geom);",
         *[f"ANALYZE {t}.{table};" for table in TERRAIN_TABLES],
     ]))
