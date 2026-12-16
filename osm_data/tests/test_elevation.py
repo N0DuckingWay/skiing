@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 pytest.importorskip("rasterio")
 
+import dem_fixtures  # noqa: E402
 import download_dem as dd  # noqa: E402
 import elevation as el  # noqa: E402
 from dem_fixtures import X0, Y0, index_rows, plane, to_lonlat, write_plane  # noqa: E402
@@ -149,7 +150,7 @@ def test_measure_lines_end_to_end(tmp_path):
     run = shapely.LineString(np.column_stack([lon, lat]))
     lift = shapely.LineString(np.column_stack([lon[::-1], lat[::-1]]))
     ways = gpd.GeoDataFrame({"kind": ["run", "lift"]}, geometry=[run, lift], crs=4326)
-    rows, profiles = el.measure_lines(ways, dem)
+    rows, profiles, _ = el.measure_lines(ways, dem)
     r, lft = rows
     assert r["ele_start"] == pytest.approx(plane(X0 + 500, Y0 + 300), abs=0.05)
     assert r["drop_m"] == pytest.approx(120, abs=0.5)
@@ -159,8 +160,120 @@ def test_measure_lines_end_to_end(tmp_path):
     pts = shapely.get_coordinates(profiles[0], include_z=True)
     assert len(pts) >= 400 and shapely.has_z(profiles[0])
     ways.loc[0, "geometry"] = lift          # a run drawn uphill
-    rows, _ = el.measure_lines(ways, dem)
+    rows, _, _ = el.measure_lines(ways, dem)
     assert rows[0]["flags"] == "uphill"
+
+
+# ---------------------------------------------------------------- terrain slope and aspect
+
+# The test plane z = c + 0.3 x - 0.2 y rises to the east and falls to the north, so the
+# ground faces down the vector (-0.3, +0.2): west-northwest.
+PLANE_SLOPE = np.degrees(np.arctan(np.hypot(0.3, -0.2)))
+PLANE_ASPECT_GRID = np.degrees(np.arctan2(-0.3, 0.2)) % 360
+
+
+def true_bearing(x, y, dx, dy, crs=dem_fixtures.UTM):
+    """True-north bearing of a short step (dx, dy) in a projected CRS, by geodesic azimuth."""
+    import pyproj
+    lon, lat = to_lonlat(np.array([x, x + dx]), np.array([y, y + dy]), crs)
+    az, _, _ = pyproj.Geod(ellps="WGS84").inv(lon[0], lat[0], lon[1], lat[1])
+    return az % 360
+
+
+def collect(ways, dem):
+    """Run measure_lines and return (rows, samples as one dict of arrays, check)."""
+    got = []
+    rows, _, check = el.measure_lines(ways, dem, sink=got.append)
+    samples = {c: np.concatenate([g[c] for g in got]) for c in got[0]}
+    return rows, samples, check
+
+
+def line(xs, ys, crs=dem_fixtures.UTM):
+    lon, lat = to_lonlat(np.asarray(xs, float), np.asarray(ys, float), crs)
+    return shapely.LineString(np.column_stack([lon, lat]))
+
+
+def test_terrain_angles_on_a_known_gradient():
+    # Ground rising 0.3 east, falling 0.2 north; grid north is true north.
+    gx, gy, north = np.array([0.3]), np.array([-0.2]), np.array([0.0])
+    a = el.terrain_angles(gx, gy, north, heading_grid=np.array([PLANE_ASPECT_GRID]))
+    assert a["slope_deg"][0] == pytest.approx(PLANE_SLOPE)
+    assert a["aspect_deg"][0] == pytest.approx(PLANE_ASPECT_GRID)
+    assert a["along_deg"][0] == pytest.approx(PLANE_SLOPE)       # straight down the fall line
+    assert a["cross_deg"][0] == pytest.approx(0, abs=1e-9)
+    # Heading north on ground that drops to the east: falls away to the right.
+    a = el.terrain_angles(np.array([-0.1]), np.array([0.0]), np.array([0.0]), np.array([0.0]))
+    assert a["along_deg"][0] == pytest.approx(0, abs=1e-9)
+    assert a["cross_deg"][0] == pytest.approx(np.degrees(np.arctan(0.1)))
+    # Convergence: grid north 2 degrees east of true north turns every bearing by +2.
+    a = el.terrain_angles(gx, gy, np.array([-2.0]), np.array([10.0]))
+    assert a["aspect_deg"][0] == pytest.approx(PLANE_ASPECT_GRID + 2)
+    assert a["heading_deg"][0] == pytest.approx(12.0)
+
+
+def test_flat_ground_has_no_aspect():
+    a = el.terrain_angles(np.array([0.01]), np.array([0.0]), np.array([0.0]), np.array([0.0]))
+    assert a["slope_deg"][0] < el.FLAT_DEG and np.isnan(a["aspect_deg"][0])
+
+
+def test_samples_on_the_plane(tmp_path):
+    dem = make_dem(tmp_path, [(write_plane(tmp_path / "a.tif"), "usgs-1m", 2, "NAVD88")])
+    # Run drawn east to west: downhill. Lift drawn west to east: uphill, so its downhill
+    # heading is reversed. A traverse drawn north: across the slope.
+    ways = gpd.GeoDataFrame({"kind": ["run", "lift", "run", "piste"]}, geometry=[
+        line([X0 + 500, X0 + 100], [Y0 + 300, Y0 + 300]),
+        line([X0 + 100, X0 + 500], [Y0 + 200, Y0 + 200]),
+        line([X0 + 300, X0 + 300], [Y0 + 100, Y0 + 500]),
+        line([X0 + 100, X0 + 500], [Y0 + 400, Y0 + 400]),
+    ], crs=4326)
+    rows, s, check = collect(ways, dem)
+    assert set(s["way"]) == {0, 1, 2}                     # pistes get no samples
+    inner = (s["dist_m"] > 10) & (s["dist_m"] < 390)
+    true_aspect = true_bearing(X0 + 300, Y0 + 300, -0.3, 0.2)
+    assert np.allclose(s["slope_deg"][inner], PLANE_SLOPE, atol=0.01)
+    assert np.allclose(s["aspect_deg"][inner], true_aspect, atol=0.05)
+    run, lift, trav = (inner & (s["way"] == i) for i in range(3))
+    west = true_bearing(X0 + 300, Y0 + 300, -1, 0)
+    assert np.allclose(s["heading_deg"][run], west, atol=0.05)
+    assert np.allclose(s["heading_deg"][lift], west, atol=0.05)          # reversed: downhill is west
+    assert rows[0]["heading_reversed"] == 0 and rows[1]["heading_reversed"] == 1
+    assert np.allclose(s["along_deg"][run], np.degrees(np.arctan(0.3)), atol=0.01)
+    assert np.allclose(s["along_deg"][lift], np.degrees(np.arctan(0.3)), atol=0.01)
+    # The traverse descends 0.2 per metre northwards, and the ground falls to its left
+    # (west) when facing north, so cross is negative.
+    assert np.allclose(s["along_deg"][trav], np.degrees(np.arctan(0.2)), atol=0.01)
+    assert np.allclose(s["cross_deg"][trav], -np.degrees(np.arctan(0.3)), atol=0.01)
+    assert rows[0]["aspect_main"] == "NW" and rows[0]["aspect_spread"] < 1e-4
+    assert rows[0]["slope_max_deg"] == pytest.approx(PLANE_SLOPE, abs=0.01)
+    assert check["n"] > 0 and check["median_gap_deg"] < 0.05
+
+
+def test_slope_uses_at_least_one_pixel_on_coarse_data(tmp_path):
+    dem = make_dem(tmp_path, [(write_plane(tmp_path / "c.tif", res=30, size=40), "mrdem-30", 9, "CGVD2013")])
+    _, s, _ = collect(gpd.GeoDataFrame({"kind": ["run"]}, geometry=[
+        line([X0 + 900, X0 + 300], [Y0, Y0])], crs=4326), dem)
+    assert np.allclose(s["slope_deg"], PLANE_SLOPE, atol=0.01)
+
+
+def test_missing_neighbour_heights_leave_slope_empty(tmp_path):
+    # Data only east of X0 + 300: a run along that edge has no western neighbours.
+    dem = make_dem(tmp_path, [(write_plane(tmp_path / "a.tif", nan_box=(0, 0, 300, 600)), "usgs-1m", 2, "NAVD88")])
+    _, s, _ = collect(gpd.GeoDataFrame({"kind": ["run"]}, geometry=[
+        line([X0 + 301, X0 + 301], [Y0 + 500, Y0 + 100])], crs=4326), dem)
+    assert np.isfinite(s["z"]).all() and np.isnan(s["slope_deg"]).all()
+
+
+def test_aspect_is_from_true_north_far_from_the_central_meridian(tmp_path):
+    # 230 km east of zone 12's central meridian, where grid north is ~2 degrees off.
+    far = X0 + 230_000
+    dem = make_dem(tmp_path, [(write_plane(tmp_path / "f.tif", x0=far, c=2500 - 0.3 * 230_000), "usgs-1m", 2, "NAVD88")])
+    _, s, _ = collect(gpd.GeoDataFrame({"kind": ["run"]}, geometry=[
+        line([far + 500, far + 100], [Y0 + 300, Y0 + 300])], crs=4326), dem)
+    grid = PLANE_ASPECT_GRID
+    true = true_bearing(far + 300, Y0 + 300, -0.3, 0.2)
+    assert abs(((true - grid + 180) % 360) - 180) > 1.0      # the correction matters here
+    mid = (s["dist_m"] > 10) & (s["dist_m"] < 390)
+    assert np.allclose(s["aspect_deg"][mid], true, atol=0.05)
 
 
 def test_measure_areas_mean_is_the_plane_at_the_centroid(tmp_path):
