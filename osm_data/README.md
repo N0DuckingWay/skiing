@@ -295,6 +295,8 @@ python osm_data/run_features.py --data-dir "/Users/zdhoffman/Coding Projects/Ski
 | `other_run` | other downhill runs: run lines are compared with other run lines, run areas with other run areas. The run itself never counts, and neither does a line lying within 5 m of it all along (a short duplicate piece, or a run route's own member ways). | near |
 | `road_path` | `highway=track/path/footway/service` | near |
 
+A feature matches a type if any entry of a listed tag value does: `natural=wood;scrub` (OSM lists, and `merge_features.py` joins differing values of merged pieces, with `;`; a few mappers use commas) counts as both forest and scrub. Entries must match whole, so `wood` never matches `woodland` or `driftwood`; spaces are ignored and case is kept. On today's data this adds 21 polygons (such as `wetland;water`, `wood;grassland`, `landcover=trees, grass`) and loses none.
+
 `unmapped_pct` is the share of the run that lies inside none of the land-cover types (forest, scrub, grassland, rock, glacier, wetland, cliff, water): usually the open run itself, where OSM maps no land cover.
 
 **Outputs** (under `out/`):
@@ -311,7 +313,7 @@ python osm_data/run_features.py --data-dir "/Users/zdhoffman/Coding Projects/Ski
 - **Self-checks** (nothing is written if one fails): one row per run, `layer` + `osm_key` unique, every share between 0 and 100%, inside + near ≤ 100% per type, every run's measured length or area within 1% of `way_elevation`, and elevation rows present.
 - **Safe to rerun:** it rebuilds only if an input is newer than the output or the script changed. `--force` rebuilds anyway. `--report` prints the summary and calibration and writes nothing; with `--bbox min_lon,min_lat,max_lon,max_lat` it measures only the runs whose centre is in that box (for a quick look). It stops if `ski_elevation.gpkg` was built from a different merged GeoPackage.
 
-**Tests:** `python -m pytest osm_data/tests` checks, on synthetic shapes: a run beside a forest edge is near, a run through a forest is inside, a run 3 m inside an edge is near, two touching forests leave no edge strip, a stream is near only, a run across a pond and a cliff face is inside them, merged tag lists such as `wetland;water` match, `other_run` leaves out the run itself and its own pieces, a short last piece counts for less, a run area half inside a forest gets the right area shares, and a run area is not inside its own polygon.
+**Tests:** `python -m pytest osm_data/tests` checks, on synthetic shapes: a run beside a forest edge is near, a run through a forest is inside, a run 3 m inside an edge is near, two touching forests leave no edge strip, a stream is near only, a run across a pond and a cliff face is inside them, tag lists such as `wood;scrub` or `trees, wood` match while `woodland`, `wood_chips` and `bare-rock` (for `bare_rock`) don't, `other_run` leaves out the run itself and its own pieces, a short last piece counts for less, a run area half inside a forest gets the right area shares, and a run area is not inside its own polygon.
 
 ## Local database (PostGIS)
 `load_database.py` loads `ski_nature_merged.gpkg`, and the elevation data and run features when they exist (`ski_elevation.gpkg`, `dem/dem_index.gpkg` and `run_features.gpkg`), into a local PostgreSQL database with the PostGIS extension, so the data can be queried with SQL. The GeoPackages aren't changed, and no features are changed, dropped or merged on the way in.

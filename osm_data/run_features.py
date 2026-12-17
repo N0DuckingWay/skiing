@@ -85,23 +85,38 @@ CALIB_EVERY = 5           # calibration uses every 5th line sample
 FOREST_FLAG_INSIDE = 80.0  # review flag: this much inside forest but not tagged gladed
 GLADED_FLAG_FOREST = 20.0  # review flag: tagged gladed but less forest (inside + near) than this
 
-DOWNHILL = "piste_type LIKE '%downhill%'"
 WATERWAYS = ("stream", "river", "ditch", "canal", "flowline", "rapids")
 ROADS = ("track", "path", "footway", "service")
 
 
-def tag_has(column: str, value: str) -> str:
-    """SQL condition: a tag column holds `value`, alone or in a merged ``a;b`` list.
+def tag_in(column: str, values) -> str:
+    """SQL condition: a tag column holds one of `values`, alone or in a ``a;b`` list.
 
-    merge_features.py combines differing values of joined pieces with ";" (for example
-    ``wetland;water``), so a plain ``=`` would miss them.
+    OSM lists several values with ";" and merge_features.py joins differing values of
+    merged pieces the same way (``wood;scrub``), so a plain ``=`` misses them; a few
+    mappers use commas (``trees, grass``), so "," separates too. Each value must match
+    one whole list entry (spaces ignored, case kept, as in download_dem.is_downhill):
+    ``wood`` matches ``wood;scrub`` but not ``woodland``, and ``_`` is literal (instr,
+    not LIKE, whose ``_`` is a wildcard). NULL stays NULL (no match).
+
+    Args:
+        column: Column name (GDAL spelling, such as piste_type).
+        values: The accepted values.
+
+    Returns:
+        The condition, for SQLite.
     """
-    return f"(';' || \"{column}\" || ';') LIKE '%;{value};%'"
+    entries = f"';' || replace(replace(\"{column}\", ' ', ''), ',', ';') || ';'"
+    return "(" + " OR ".join(f"instr({entries}, ';{v};') > 0" for v in values) + ")"
 
 
-def sql_in(values) -> str:
-    """A SQL list of string literals, such as ('a', 'b')."""
-    return "(" + ", ".join(f"'{v}'" for v in values) + ")"
+def tag_has(column: str, value: str) -> str:
+    """SQL condition: a tag column holds `value` (see tag_in)."""
+    return tag_in(column, (value,))
+
+
+# Same runs as download_dem.is_downhill ("downhill;sled" counts).
+DOWNHILL = tag_has("piste_type", "downhill")
 
 
 @dataclass(frozen=True)
@@ -125,34 +140,35 @@ class FeatureType:
 
 TYPES = [
     FeatureType("forest",
-                area={"multipolygons": "\"natural\" = 'wood' OR landuse = 'forest' OR landcover LIKE '%trees%'"},
-                near={"lines": "\"natural\" = 'tree_row'", "points": "\"natural\" = 'tree'"}, cover=True),
+                area={"multipolygons": f"{tag_has('natural', 'wood')} OR {tag_has('landuse', 'forest')} "
+                                       f"OR {tag_has('landcover', 'trees')}"},
+                near={"lines": tag_has("natural", "tree_row"), "points": tag_has("natural", "tree")}, cover=True),
     FeatureType("scrub",
-                area={"multipolygons": "\"natural\" IN ('scrub', 'heath', 'shrubbery') "
-                                       "OR landcover IN ('scrub', 'shrubs', 'shrubbery')"}, cover=True),
+                area={"multipolygons": f"{tag_in('natural', ('scrub', 'heath', 'shrubbery'))} "
+                                       f"OR {tag_in('landcover', ('scrub', 'shrubs', 'shrubbery'))}"}, cover=True),
     FeatureType("grassland",
-                area={"multipolygons": "landuse IN ('grass', 'meadow') "
-                                       "OR \"natural\" IN ('grassland', 'grass', 'fell', 'tundra') "
-                                       "OR landcover = 'grass'"}, cover=True),
+                area={"multipolygons": f"{tag_in('landuse', ('grass', 'meadow'))} "
+                                       f"OR {tag_in('natural', ('grassland', 'grass', 'fell', 'tundra'))} "
+                                       f"OR {tag_has('landcover', 'grass')}"}, cover=True),
     FeatureType("rock",
-                area={"multipolygons": "\"natural\" IN ('bare_rock', 'scree', 'rock', 'stone', 'shingle', "
-                                       "'blockfield')"}, cover=True),
-    FeatureType("glacier", area={"multipolygons": "\"natural\" = 'glacier'"}, cover=True),
-    FeatureType("wetland", area={"multipolygons": "\"natural\" = 'wetland'"}, cover=True),
-    FeatureType("ski_area", area={"multipolygons": "landuse = 'winter_sports'"}),
-    FeatureType("terrain_park", area={"multipolygons": "piste_type LIKE '%snow_park%'"},
-                near={"lines": "piste_type LIKE '%snow_park%'"}),
+                area={"multipolygons": tag_in("natural", ("bare_rock", "scree", "rock", "stone", "shingle",
+                                                          "blockfield"))}, cover=True),
+    FeatureType("glacier", area={"multipolygons": tag_has("natural", "glacier")}, cover=True),
+    FeatureType("wetland", area={"multipolygons": tag_has("natural", "wetland")}, cover=True),
+    FeatureType("ski_area", area={"multipolygons": tag_has("landuse", "winter_sports")}),
+    FeatureType("terrain_park", area={"multipolygons": tag_has("piste_type", "snow_park")},
+                near={"lines": tag_has("piste_type", "snow_park")}),
     # Cliff faces and water bodies mapped as polygons can be skied across, so they count
     # for inside like land cover; cliff lines/points and waterway lines count for near only.
     FeatureType("cliff", area={"multipolygons": tag_has("natural", "cliff")},
-                near={"lines": "\"natural\" = 'cliff'", "points": "\"natural\" = 'cliff'"}, cover=True),
+                near={"lines": tag_has("natural", "cliff"), "points": tag_has("natural", "cliff")}, cover=True),
     FeatureType("water", area={"multipolygons": tag_has("natural", "water")},
-                near={"lines": f"waterway IN {sql_in(WATERWAYS)}"}, cover=True),
-    FeatureType("lift", near={"lines": f"aerialway IN {sql_in(LIFT_TYPES)}"}),
+                near={"lines": tag_in("waterway", WATERWAYS)}, cover=True),
+    FeatureType("lift", near={"lines": tag_in("aerialway", LIFT_TYPES)}),
     # Run lines are measured against other run lines, run areas against other run areas
     # (run areas and centerlines are kept apart).
     FeatureType("other_run", near={"lines": DOWNHILL, "multipolygons": DOWNHILL}),
-    FeatureType("road_path", near={"lines": f"highway IN {sql_in(ROADS)}"}),
+    FeatureType("road_path", near={"lines": tag_in("highway", ROADS)}),
 ]
 TYPE_BY_NAME = {t.name: t for t in TYPES}
 FEATURE_LAYERS = ["multipolygons", "lines", "points"]

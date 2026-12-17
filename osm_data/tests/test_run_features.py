@@ -5,6 +5,7 @@ Every geometry is drawn in metres (UTM zone 18N), so the expected shares are exa
 Run with:  python -m pytest osm_data/tests
 """
 
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -134,9 +135,25 @@ def test_run_across_a_pond_and_cliff_face_is_inside_them():
     assert inside == {"w5": pytest.approx(190, abs=2), "w6": pytest.approx(190, abs=2)}
 
 
-def test_tag_has_matches_merged_value_lists():
-    sql = rf.tag_has("natural", "water")
-    assert sql == "(';' || \"natural\" || ';') LIKE '%;water;%'"
+@pytest.mark.parametrize("value, expected", [
+    ("wood", True), ("wood;scrub", True), ("scrub;wood", True), ("grassland;water;scrub;wood", True),
+    ("scrub; wood", True), ("trees, wood", True),          # spaces ignored, commas separate too
+    ("woodland", False), ("driftwood", False), ("wood_chips", False), ("Wood", False),
+    ("", False), (None, False),
+])
+def test_tag_has_matches_whole_list_entries_only(value, expected):
+    con = sqlite3.connect(":memory:")
+    hit = con.execute(f'SELECT CASE WHEN {rf.tag_has("natural", "wood")} THEN 1 ELSE 0 END '
+                      'FROM (SELECT ? AS "natural")', (value,)).fetchone()[0]
+    assert bool(hit) is expected
+
+
+def test_tag_in_treats_underscore_literally():
+    con = sqlite3.connect(":memory:")
+    cond = rf.tag_in("natural", ("bare_rock", "scree"))
+    hits = [con.execute(f'SELECT CASE WHEN {cond} THEN 1 ELSE 0 END FROM (SELECT ? AS "natural")', (v,)).fetchone()[0]
+            for v in ("bare_rock", "barexrock", "bare-rock", "scree;wood", "screes")]
+    assert hits == [1, 0, 0, 1, 0]
 
 
 def test_other_run_leaves_out_the_run_itself_and_its_own_pieces():
