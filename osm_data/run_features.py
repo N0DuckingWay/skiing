@@ -90,6 +90,15 @@ WATERWAYS = ("stream", "river", "ditch", "canal", "flowline", "rapids")
 ROADS = ("track", "path", "footway", "service")
 
 
+def tag_has(column: str, value: str) -> str:
+    """SQL condition: a tag column holds `value`, alone or in a merged ``a;b`` list.
+
+    merge_features.py combines differing values of joined pieces with ";" (for example
+    ``wetland;water``), so a plain ``=`` would miss them.
+    """
+    return f"(';' || \"{column}\" || ';') LIKE '%;{value};%'"
+
+
 def sql_in(values) -> str:
     """A SQL list of string literals, such as ('a', 'b')."""
     return "(" + ", ".join(f"'{v}'" for v in values) + ")"
@@ -103,8 +112,8 @@ class FeatureType:
         name: Column prefix, such as "forest".
         area: Layer -> SQL condition for polygons a run can be inside of (they also count
             for near).
-        near: Layer -> SQL condition for features that only count for near (lines,
-            points, or areas you can't be inside of, such as cliffs).
+        near: Layer -> SQL condition for features that only count for near (lines and
+            points, which a run can't be inside of).
         cover: Whether it is land cover (counts against unmapped_pct).
     """
 
@@ -133,9 +142,12 @@ TYPES = [
     FeatureType("ski_area", area={"multipolygons": "landuse = 'winter_sports'"}),
     FeatureType("terrain_park", area={"multipolygons": "piste_type LIKE '%snow_park%'"},
                 near={"lines": "piste_type LIKE '%snow_park%'"}),
-    FeatureType("cliff", near={"lines": "\"natural\" = 'cliff'", "multipolygons": "\"natural\" = 'cliff'",
-                               "points": "\"natural\" = 'cliff'"}),
-    FeatureType("water", near={"lines": f"waterway IN {sql_in(WATERWAYS)}"}),
+    # Cliff faces and water bodies mapped as polygons can be skied across, so they count
+    # for inside like land cover; cliff lines/points and waterway lines count for near only.
+    FeatureType("cliff", area={"multipolygons": tag_has("natural", "cliff")},
+                near={"lines": "\"natural\" = 'cliff'", "points": "\"natural\" = 'cliff'"}, cover=True),
+    FeatureType("water", area={"multipolygons": tag_has("natural", "water")},
+                near={"lines": f"waterway IN {sql_in(WATERWAYS)}"}, cover=True),
     FeatureType("lift", near={"lines": f"aerialway IN {sql_in(LIFT_TYPES)}"}),
     # Run lines are measured against other run lines, run areas against other run areas
     # (run areas and centerlines are kept apart).

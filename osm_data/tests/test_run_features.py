@@ -119,6 +119,26 @@ def test_stream_counts_as_near_only():
     assert {f for _, t, f, _, _ in res.links if t == "water"} == {"w5"}
 
 
+def test_run_across_a_pond_and_cliff_face_is_inside_them():
+    # Water and cliff polygons count for inside and as mapped surface; a cliff line only for near.
+    pond = ("w5", "multipolygons", box(100, -50, 300, 50), ["water__area"])
+    face = ("w6", "multipolygons", box(500, -50, 700, 50), ["cliff__area"])
+    edge = ("w7", "lines", LineString([(0, 20), (1000, 20)]), ["cliff__near"])
+    res = rf.measure_batch(runs(("w1", LineString([(0, 0), (1000, 0)]))), features(pond, face, edge))
+    # Inside = more than 5 m in: x 105..295 and 505..695.
+    assert share(res, "inside", "water") == pytest.approx(0.19, abs=0.005)
+    assert share(res, "inside", "cliff") == pytest.approx(0.19, abs=0.005)
+    assert share(res, "near", "cliff") == pytest.approx(0.81, abs=0.005)   # the cliff line is 20 m away
+    assert res.covered[0] == pytest.approx(400, abs=2)
+    inside = {f: i for _, t, f, i, _ in res.links if i > 0}
+    assert inside == {"w5": pytest.approx(190, abs=2), "w6": pytest.approx(190, abs=2)}
+
+
+def test_tag_has_matches_merged_value_lists():
+    sql = rf.tag_has("natural", "water")
+    assert sql == "(';' || \"natural\" || ';') LIKE '%;water;%'"
+
+
 def test_other_run_leaves_out_the_run_itself_and_its_own_pieces():
     a, b, c = LineString([(0, 0), (500, 0)]), LineString([(0, 200), (500, 200)]), LineString([(0, 220), (500, 220)])
     piece = LineString([(100, 2), (200, 2)])     # a short duplicate lying along run a
@@ -177,7 +197,8 @@ def test_build_table_shares_and_checks():
     table = rf.build_table(run_rows, amounts)
     assert table.loc[0, "forest_inside_pct"] == 100
     assert table.loc[0, "unmapped_pct"] == 0
-    assert "water_inside_pct" not in table          # near-only types have no inside column
+    assert "water_inside_pct" in table and "cliff_inside_pct" in table
+    assert "lift_inside_pct" not in table           # near-only types have no inside column
     fails = rf.self_checks(table, amounts, 1)
     assert fails == ["no run has an elevation row (is ski_elevation.gpkg from this merged GeoPackage?)"]
 
