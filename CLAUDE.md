@@ -177,7 +177,7 @@ Project copy of GDAL's OSM config: more closed-way polygon keys, ski and land-co
 - Tests: `python -m pytest osm_data/tests` (merge_features, download_dem, elevation, feature_ids matching; the elevation tests use synthetic tilted-plane GeoTIFFs from `tests/dem_fixtures.py`, no network). `check_outputs.py` validates the filter outputs; cleaning steps and id changes are checked by hand through their review files. The database loading itself has no automated tests.
 
 ## CI and GitHub
-- Default branch on GitHub (`N0DuckingWay/skiing`): `main`; open PRs against it. `ci.yml` runs on pushes to `main` and on PRs, with a size gate for PRs (PRs touching one file and 50 or fewer changed lines, clean merges of `main`, and workflow-only PRs skip).
+- Default branch on GitHub (`N0DuckingWay/skiing`): `main`; open PRs against it. The repo setting "Automatically delete head branches" is on, so a PR's source branch is deleted on GitHub when it merges (local branches and worktrees are not touched). `ci.yml` runs on pushes to `main` and on PRs, with a size gate for PRs (PRs touching one file and 50 or fewer changed lines, clean merges of `main`, and workflow-only PRs skip).
   - Lint: `ruff check --isolated --select E4,E9,F osm_data/` (syntax errors, import placement, pyflakes). Run the same locally before pushing.
   - Test: only `python -m compileall -q osm_data`. The pytest suite in `osm_data/tests` is not run in CI yet; run it locally.
 - `claude.yml`: responds to `@claude` mentions on issues and PRs. `claude-code-review.yml`: automated PR review.
