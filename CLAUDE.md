@@ -43,6 +43,8 @@ osm_data/                      OSM data pipeline (all Python so far)
   tests/                       pytest suite (merge_features only so far)
   osmconf.ini                  GDAL OSM driver config (project copy)
   data/                        GIT-IGNORED; multi-GB inputs and outputs
+docs/data_layout.svg           hand-written diagram: pipeline files, PostGIS tables/views, review CSVs
+                               and the keys joining them (update when outputs or tables change)
 scripts/check_claude_md.sh     Stop-hook helper (CLAUDE.md freshness reminder)
 .github/workflows/             ci.yml, claude.yml, claude-code-review.yml
 .claude/settings.json          project hooks (Stop hook for CLAUDE.md freshness)

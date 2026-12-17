@@ -1,0 +1,255 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1590" viewBox="0 0 1200 1590" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#0969da"/>
+    </marker>
+    <style>
+      .title { font-size: 26px; font-weight: 700; fill: #1f2328; }
+      .section { font-size: 19px; font-weight: 700; fill: #1f2328; }
+      .sub { font-size: 14px; fill: #57606a; }
+      .boxtitle { font-size: 15px; font-weight: 700; fill: #1f2328; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .head { font-size: 15px; font-weight: 700; fill: #1f2328; }
+      .mono { font-size: 14px; fill: #1f2328; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .body { font-size: 14px; fill: #1f2328; }
+      .muted { font-size: 13.5px; fill: #57606a; }
+      .geom { font-size: 12.5px; fill: #57606a; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .pilltext { font-size: 13px; fill: #ffffff; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .link { font-size: 13px; fill: #0969da; font-weight: 600; }
+      .file { fill: #f6f8fa; stroke: #d0d7de; stroke-width: 1.5; }
+      .source { fill: #ffffff; stroke: #8c959f; stroke-width: 1.5; stroke-dasharray: 6 4; }
+      .schema { fill: #ffffff; stroke: #8c959f; stroke-width: 1.5; }
+      .table { fill: #ddf4ff; stroke: #54aeff; stroke-width: 1.5; }
+      .view { fill: #dafbe1; stroke: #4ac26b; stroke-width: 1.5; }
+      .review { fill: #fff8c5; stroke: #d4a72c; stroke-width: 1.5; }
+      .note { fill: #f6f8fa; stroke: #d0d7de; stroke-width: 1; }
+      .pill { fill: #24292f; }
+      .flow { stroke: #57606a; stroke-width: 2; fill: none; }
+      .ref { stroke: #57606a; stroke-width: 1.8; fill: none; stroke-dasharray: 7 5; }
+      .key { stroke: #0969da; stroke-width: 1.8; fill: none; stroke-dasharray: 2 4; stroke-linecap: round; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1200" height="1590" fill="#ffffff"/>
+
+  <!-- Title and legend -->
+  <text x="30" y="44" class="title">Skiing app data: pipeline, files and database tables</text>
+  <line x1="30" y1="72" x2="70" y2="72" class="flow" marker-end="url(#arrow)"/>
+  <text x="78" y="77" class="muted">a script writes</text>
+  <line x1="200" y1="72" x2="240" y2="72" class="ref" marker-end="url(#arrow)"/>
+  <text x="248" y="77" class="muted">read for reference</text>
+  <line x1="395" y1="72" x2="435" y2="72" class="key"/>
+  <text x="443" y="77" class="muted">join on a key column</text>
+  <rect x="610" y="63" width="18" height="14" rx="3" class="table"/>
+  <text x="634" y="77" class="muted">table</text>
+  <rect x="690" y="63" width="18" height="14" rx="3" class="view"/>
+  <text x="714" y="77" class="muted">view</text>
+  <rect x="765" y="63" width="18" height="14" rx="3" class="review"/>
+  <text x="789" y="77" class="muted">review file</text>
+
+  <!-- ============ Section 1: pipeline ============ -->
+  <text x="30" y="124" class="section">1 · Pipeline (scripts in osm_data/, files in osm_data/data/)</text>
+
+  <!-- Geofabrik -->
+  <rect x="30" y="150" width="270" height="96" rx="8" class="source"/>
+  <text x="46" y="178" class="head">Geofabrik extracts</text>
+  <text x="46" y="204" class="mono">north-america/us</text>
+  <text x="46" y="228" class="mono">north-america/canada</text>
+
+  <!-- raw/ -->
+  <rect x="465" y="150" width="270" height="118" rx="8" class="file"/>
+  <text x="481" y="178" class="boxtitle">data/raw/</text>
+  <text x="481" y="204" class="mono">us.osm.pbf</text>
+  <text x="481" y="228" class="mono">canada.osm.pbf</text>
+  <text x="481" y="252" class="mono">manifest.json</text>
+
+  <!-- out/ filter outputs -->
+  <rect x="900" y="150" width="270" height="232" rx="8" class="file"/>
+  <text x="916" y="178" class="boxtitle">data/out/</text>
+  <text x="916" y="204" class="mono">runs.osm.pbf</text>
+  <text x="916" y="228" class="mono">runs.gpkg</text>
+  <text x="916" y="252" class="mono">zone_10mi.gpkg</text>
+  <text x="916" y="276" class="mono">near_runs.osm.pbf</text>
+  <text x="916" y="300" class="mono">features_near_runs.gpkg</text>
+  <text x="916" y="324" class="mono">manifest.json</text>
+  <text x="916" y="360" class="muted">checked by check_outputs.py</text>
+
+  <!-- Geofabrik -> raw -->
+  <line x1="300" y1="198" x2="463" y2="198" class="flow" marker-end="url(#arrow)"/>
+  <rect x="317" y="168" width="130" height="24" rx="12" class="pill"/>
+  <text x="382" y="185" class="pilltext" text-anchor="middle">download_osm.py</text>
+
+  <!-- raw -> out -->
+  <line x1="735" y1="198" x2="898" y2="198" class="flow" marker-end="url(#arrow)"/>
+  <rect x="738" y="168" width="159" height="24" rx="12" class="pill"/>
+  <text x="817" y="185" class="pilltext" text-anchor="middle">filter_near_runs.py</text>
+
+  <!-- Row B -->
+  <!-- ski_nature.gpkg -->
+  <rect x="900" y="470" width="270" height="96" rx="8" class="file"/>
+  <text x="916" y="498" class="boxtitle">ski_nature.gpkg</text>
+  <text x="916" y="522" class="mono">+ ski_nature.json</text>
+  <text x="916" y="548" class="muted">only ski and nature features</text>
+
+  <!-- out -> ski_nature -->
+  <line x1="1035" y1="382" x2="1035" y2="468" class="flow" marker-end="url(#arrow)"/>
+  <rect x="960" y="413" width="150" height="24" rx="12" class="pill"/>
+  <text x="1035" y="430" class="pilltext" text-anchor="middle">clean_features.py</text>
+
+  <!-- ski_nature_merged.gpkg -->
+  <rect x="465" y="470" width="270" height="120" rx="8" class="file"/>
+  <text x="481" y="498" class="boxtitle">ski_nature_merged.gpkg</text>
+  <text x="481" y="522" class="mono">+ ski_nature_merged.json</text>
+  <text x="481" y="548" class="muted">split features joined</text>
+  <text x="481" y="572" class="muted">+ review files (section 2)</text>
+
+  <!-- ski_nature -> merged -->
+  <line x1="900" y1="518" x2="737" y2="518" class="flow" marker-end="url(#arrow)"/>
+  <rect x="743" y="488" width="150" height="24" rx="12" class="pill"/>
+  <text x="818" y="505" class="pilltext" text-anchor="middle">merge_features.py</text>
+
+  <!-- near_runs.osm.pbf -> merge (relation members) -->
+  <path d="M898,271 C760,271 700,320 700,468" class="ref" marker-end="url(#arrow)"/>
+  <text x="688" y="400" class="muted" text-anchor="end">relation member lists</text>
+
+  <!-- PostGIS cylinder -->
+  <path d="M30,486 a135,16 0 0,0 270,0 V574 a135,16 0 0,1 -270,0 z" class="table"/>
+  <ellipse cx="165" cy="486" rx="135" ry="16" class="table"/>
+  <text x="165" y="527" class="head" text-anchor="middle">PostGIS database</text>
+  <text x="165" y="551" class="mono" text-anchor="middle">skiing</text>
+  <text x="165" y="573" class="muted" text-anchor="middle">schemas osm and ski</text>
+
+  <!-- merged -> PostGIS -->
+  <line x1="465" y1="518" x2="302" y2="518" class="flow" marker-end="url(#arrow)"/>
+  <rect x="309" y="488" width="146" height="24" rx="12" class="pill"/>
+  <text x="382" y="505" class="pilltext" text-anchor="middle">load_database.py</text>
+
+  <!-- ============ Section 2: database ============ -->
+  <line x1="30" y1="625" x2="1170" y2="625" stroke="#d0d7de" stroke-width="1"/>
+  <text x="30" y="664" class="section">2 · Database "skiing" and how its tables relate</text>
+  <text x="30" y="688" class="sub">Each GeoPackage layer becomes one table in schema osm, with the same fid and columns. Later stages query the views in schema ski.</text>
+
+  <!-- schema osm -->
+  <rect x="30" y="710" width="520" height="520" rx="10" class="schema"/>
+  <text x="50" y="740" class="head">schema osm · tables</text>
+
+  <rect x="50" y="755" width="480" height="54" rx="6" class="table"/>
+  <text x="64" y="777" class="boxtitle">points</text>
+  <text x="516" y="777" class="geom" text-anchor="end">POINT</text>
+  <text x="64" y="799" class="muted">peaks, lift stations, POIs (no merge columns)</text>
+
+  <rect x="50" y="819" width="480" height="54" rx="6" class="table"/>
+  <text x="64" y="841" class="boxtitle">lines</text>
+  <text x="516" y="841" class="geom" text-anchor="end">LINESTRING / MULTI</text>
+  <text x="64" y="863" class="muted">run centerlines, lifts, streams, cutlines</text>
+
+  <rect x="50" y="883" width="480" height="54" rx="6" class="table"/>
+  <text x="64" y="905" class="boxtitle">multilinestrings</text>
+  <text x="516" y="905" class="geom" text-anchor="end">MULTILINESTRING</text>
+  <text x="64" y="927" class="muted">route relations (named runs, rivers)</text>
+
+  <rect x="50" y="947" width="480" height="54" rx="6" class="table"/>
+  <text x="64" y="969" class="boxtitle">multipolygons</text>
+  <text x="516" y="969" class="geom" text-anchor="end">MULTIPOLYGON</text>
+  <text x="64" y="991" class="muted">forest, meadow, run areas, ski areas (+ osm_way_id)</text>
+
+  <rect x="50" y="1011" width="480" height="54" rx="6" class="table"/>
+  <text x="64" y="1033" class="boxtitle">other_relations</text>
+  <text x="516" y="1033" class="geom" text-anchor="end">GEOMETRYCOLLECTION</text>
+  <text x="64" y="1055" class="muted">all other relations</text>
+
+  <rect x="50" y="1075" width="480" height="54" rx="6" class="table"/>
+  <text x="64" y="1097" class="boxtitle">load_info</text>
+  <text x="516" y="1097" class="geom" text-anchor="end">1 row</text>
+  <text x="64" y="1119" class="muted">loaded_at, osm_snapshot, row_counts, signature</text>
+
+  <text x="50" y="1157" class="body"><tspan font-weight="700">Every layer table:</tspan> fid, osm_id, name, piste_type,</text>
+  <text x="50" y="1177" class="body">piste_difficulty, aerialway, natural, landuse, …, other_tags (jsonb), geom</text>
+  <text x="50" y="1201" class="body"><tspan font-weight="700">All but points:</tspan> merge_group, merged_ids (text[]),</text>
+  <text x="50" y="1221" class="body">merged_count, merge_match, merge_conflicts (jsonb)</text>
+
+  <!-- schema ski -->
+  <rect x="650" y="710" width="520" height="520" rx="10" class="schema"/>
+  <text x="670" y="740" class="head">schema ski · views</text>
+
+  <rect x="670" y="755" width="480" height="68" rx="6" class="view"/>
+  <text x="684" y="777" class="boxtitle">runs</text>
+  <text x="1136" y="777" class="geom" text-anchor="end">from osm.lines</text>
+  <text x="684" y="797" class="muted">where piste_type includes downhill</text>
+  <text x="684" y="815" class="body">name · difficulty · grooming · oneway · gladed · length_m</text>
+
+  <rect x="670" y="835" width="480" height="68" rx="6" class="view"/>
+  <text x="684" y="857" class="boxtitle">lifts</text>
+  <text x="1136" y="857" class="geom" text-anchor="end">from osm.lines</text>
+  <text x="684" y="877" class="muted">where aerialway is one of 10 lift types</text>
+  <text x="684" y="895" class="body">name · lift_type · length_m</text>
+
+  <rect x="670" y="915" width="480" height="68" rx="6" class="view"/>
+  <text x="684" y="937" class="boxtitle">run_routes</text>
+  <text x="1136" y="937" class="geom" text-anchor="end">from osm.multilinestrings</text>
+  <text x="684" y="957" class="muted">where piste_type includes downhill</text>
+  <text x="684" y="975" class="body">name · difficulty</text>
+
+  <rect x="670" y="995" width="480" height="68" rx="6" class="view"/>
+  <text x="684" y="1017" class="boxtitle">run_areas</text>
+  <text x="1136" y="1017" class="geom" text-anchor="end">from osm.multipolygons</text>
+  <text x="684" y="1037" class="muted">where piste_type includes downhill</text>
+  <text x="684" y="1055" class="body">name · difficulty · grooming · gladed · area_m2</text>
+
+  <rect x="670" y="1075" width="480" height="68" rx="6" class="view"/>
+  <text x="684" y="1097" class="boxtitle">resorts</text>
+  <text x="1136" y="1097" class="geom" text-anchor="end">from osm.multipolygons</text>
+  <text x="684" y="1117" class="muted">where landuse = winter_sports</text>
+  <text x="684" y="1135" class="body">name · area_m2</text>
+
+  <text x="670" y="1177" class="body"><tspan font-weight="700">Every view:</tspan> fid, osm_id, merged_ids, tags, geom.</text>
+  <text x="670" y="1201" class="body">Lengths and areas are measured on the WGS84 ellipsoid.</text>
+
+  <!-- table -> view connectors -->
+  <path d="M530,846 C600,846 600,789 668,789" class="flow" marker-end="url(#arrow)"/>
+  <path d="M530,846 C600,846 600,869 668,869" class="flow" marker-end="url(#arrow)"/>
+  <path d="M530,910 C600,910 600,949 668,949" class="flow" marker-end="url(#arrow)"/>
+  <path d="M530,974 C600,974 600,1029 668,1029" class="flow" marker-end="url(#arrow)"/>
+  <path d="M530,974 C600,974 600,1109 668,1109" class="flow" marker-end="url(#arrow)"/>
+
+  <!-- ============ Review files ============ -->
+  <text x="1170" y="1300" class="sub" text-anchor="end">Review files in data/out/, written by merge_features.py (not in the database)</text>
+
+  <rect x="30" y="1330" width="340" height="108" rx="8" class="review"/>
+  <text x="46" y="1356" class="boxtitle">merge_groups.csv</text>
+  <text x="46" y="1378" class="muted">one row per merged feature</text>
+  <text x="46" y="1400" class="body">group_id · layer · fid_after · osm_ids ·</text>
+  <text x="46" y="1420" class="body">osm_links · difficulty_before/after</text>
+
+  <rect x="440" y="1330" width="340" height="108" rx="8" class="review"/>
+  <text x="456" y="1356" class="boxtitle">merge_pieces.csv</text>
+  <text x="456" y="1378" class="muted">one row per original OSM piece</text>
+  <text x="456" y="1400" class="body">group_id · osm_type · osm_id · osm_link ·</text>
+  <text x="456" y="1420" class="body">fid_before · role · piste_difficulty</text>
+
+  <rect x="850" y="1330" width="320" height="108" rx="8" class="review"/>
+  <text x="866" y="1356" class="boxtitle">merge_near_misses.csv</text>
+  <text x="866" y="1378" class="muted">close pairs left unmerged, and why</text>
+  <text x="866" y="1400" class="body">reason · osm_id_a · osm_id_b ·</text>
+  <text x="866" y="1420" class="body">osm_link_a/b · distance_m</text>
+
+  <!-- key joins -->
+  <line x1="200" y1="1230" x2="200" y2="1328" class="key"/>
+  <text x="210" y="1274" class="link">merge_group</text>
+  <text x="210" y="1292" class="link">= group_id</text>
+
+  <line x1="500" y1="1230" x2="500" y2="1328" class="key"/>
+  <text x="510" y="1274" class="link">osm_id ∈ merged_ids</text>
+
+  <line x1="370" y1="1384" x2="438" y2="1384" class="key" marker-end="url(#arrow-blue)"/>
+  <text x="404" y="1376" class="link" text-anchor="middle">1 : N</text>
+  <text x="404" y="1404" class="link" text-anchor="middle">group_id</text>
+
+  <!-- Notes -->
+  <rect x="30" y="1468" width="1140" height="100" rx="8" class="note"/>
+  <text x="46" y="1494" class="body">• <tspan font-weight="700">osm_id</tspan> (plus osm_way_id for polygons made from closed ways) is the only id that is stable across files. fid is just a row number.</text>
+  <text x="46" y="1518" class="body">• There are no foreign keys. Runs, lifts and resorts relate by location, e.g. ST_Intersects(runs.geom, resorts.geom).</text>
+  <text x="46" y="1542" class="body">• Run areas and run centerlines are kept apart on purpose. merge_review.html shows every merge on a map.</text>
+</svg>
