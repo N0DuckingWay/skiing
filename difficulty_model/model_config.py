@@ -63,7 +63,24 @@ BAND_GAP_SHARE = 0.01       # ... in less than this share of the runs
 VERY_SHORT_M = 50           # runs shorter than this are flagged very_short (kept)
 FLAT_VERTICAL_M = 5         # runs with less vertical than this are flagged flat (kept)
 MIN_SLOPE_SAMPLES = 5       # runs with fewer slope samples are dropped: too few points to describe the slope
+SHORT_M = 100               # runs from VERY_SHORT_M up to this are flagged short (kept)
+VERY_LONG_M = 5000          # runs longer than this are flagged very_long (kept)
+MAX_MEDIAN_SLOPE_DEG = 55   # runs steeper than this over half their length are dropped: cliffs or wrong heights
+DUPLICATE_GAP_M = 5         # a run is a duplicate when it lies this close to a longer one of its group ...
+DUPLICATE_GAP_SHARE = 0.25  # ... or, if that is less, within this share of its own length ...
+DUPLICATE_OVERLAP_SHARE = 0.9   # ... for at least this share of its length
+GAP_PREDICTORS = ("steepest_50m_deg", "sinuosity", "fall_line_ratio")   # may be missing on modelled runs, as block G may
+
+# ---------------------------------------------------------------- splits
+
+FOLD_SHARE_RANGE = (0.15, 0.25)     # every fold must hold a share of the rows in this range
+MAX_CLASS_GAP = 0.05        # each class's share of a fold may differ by this much from its share of all rows
+MIN_FOLD_CLASS_ROWS = 50    # every development fold must hold this many rows of each class
+MAX_SPLIT_TRIES = 50        # seeds tried for one split into folds before giving up
 IN_RESORT_SHARE = 0.15      # share of the trails outside the out-of-resort test set held out as the in-resort one
+
+# ---------------------------------------------------------------- groups of runs
+
 GROUP_LINK_M = 2000         # runs with a start, middle or end point this close belong to one group
 NAME_LINK_M = 25_000        # runs of one resort name belong to one group when they have points this close
 MAX_GROUP_SHARE = 0.05      # a group holding more than this share of all runs is rebuilt with links of GROUP_LINK_M / 2

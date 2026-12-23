@@ -26,7 +26,8 @@ This file must stay accurate. **Before finishing any task that changes the repo,
 ## Status
 - Done: download Geofabrik US + Canada OSM extracts and keep them current; extract downhill runs; extract all features within 10 mi of any run; first cleaning pass (`clean_features.py`) keeping ski and nature features; second cleaning pass (`merge_features.py`) joining features split across several OSM objects; elevation for every ski way (`download_dem.py` fetches free 1 m–30 m DEMs around ski ways, `elevation.py` measures profiles, drops, grades, plus terrain slope, aspect and downhill heading at every 1 m sample of runs and lifts); per-run feature coverage (`run_features.py`: share of each downhill run inside and near forest, rock, grassland, glacier, water, cliffs, lifts, other runs, ... plus its elevation figures). `ski_nature_merged.gpkg`, `ski_elevation.gpkg` and `run_features.gpkg` are the current hand-off datasets for later stages; both are loaded into a local PostGIS database (`load_database.py`), where every run and lift has a permanent `feature_id` (`feature_ids.py`, schema `registry`).
 - Roadmap: permanent `feature_id`s for run areas and run routes (`ski.run_features` has NULL ids for them today), slope and aspect *around* runs, not just on them (rasters over the 300 m DEM buffer, for glades/off-piste and run areas), slope/aspect for nordic pistes and other routes (excluded today to save ~21 M samples), elevation for nature features (streams, forests; would need 10 m/30 m data, too large at 1 m), free lidar for the resorts still on coarse data (Alberta has none openly licensed today; recheck LidarBC coverage as new projects land).
-- Not started: run difficulty/rating model, personalization, conditions data, routing, iOS app.
+- In progress: run difficulty/rating model (`difficulty_model/`): the scripts that build the modeling dataset, clean it and split it into development and test runs are written; training, evaluation and the dashboard come next.
+- Not started: personalization, conditions data, routing, iOS app.
 
 ## Repository layout
 ```
@@ -45,7 +46,7 @@ osm_data/                      OSM data pipeline
   load_database.py             load the merged data + elevation into local PostGIS
   feature_ids.py               permanent ids for runs and lifts (registry schema)
   check_outputs.py             sanity checks on filter output
-  tests/                       pytest suite (merge_features, download_dem, elevation, feature_ids, run_features)
+  tests/                       pytest suite (merge_features, download_dem, elevation, feature_ids, run_features, load_database)
   osmconf.ini                  GDAL OSM driver config (project copy)
   data/                        GIT-IGNORED; multi-GB inputs and outputs (modeling outputs go in data/model/)
 difficulty_model/              run difficulty model (roadmap stage 2), being built
@@ -54,7 +55,8 @@ difficulty_model/              run difficulty model (roadmap stage 2), being bui
   sample_features.py           per-run steepness figures from its way_samples, weighted by length (no file access)
   run_groups.py                groups of runs within 2 km or of one resort, and each run compared with its group (no file access)
   build_dataset.py             GeoPackages -> data/model/difficulty_dataset.csv: every run line with its rating and candidate predictors
-  tests/                       pytest suite (model_config, sample_features, run_groups, build_dataset)
+  clean_dataset.py             difficulty_dataset.csv -> difficulty_model_data.csv: cleaning rules, flags, test sets, cross-validation folds
+  tests/                       pytest suite (model_config, sample_features, run_groups, build_dataset, clean_dataset); conftest.py holds the made-up dataset later tests share
 scripts/check_claude_md.sh     Stop-hook helper (CLAUDE.md freshness reminder)
 .github/workflows/             ci.yml, claude.yml, claude-code-review.yml
 .claude/settings.json          project hooks (Stop hook for CLAUDE.md freshness)
@@ -83,6 +85,8 @@ ski_nature_merged.gpkg + dem/  --elevation.py-->  data/out/{ski_elevation.gpkg, 
 ski_nature_merged.gpkg + ski_elevation.gpkg  --run_features.py-->  data/out/{run_features.gpkg, run_features.json, run_features_review.csv, run_features_review.html}
 ski_nature_merged.gpkg + ski_elevation.gpkg + dem_index.gpkg + run_features.gpkg  --load_database.py (+ feature_ids.py)-->  PostGIS database "skiing" (schemas osm, terrain, ski, registry) + data/out/feature_ids_review.{csv,html}
 data/out  --check_outputs.py-->  PASS/FAIL report (filter outputs only)
+ski_nature_merged.gpkg + ski_elevation.gpkg + run_features.gpkg (+ registry in PostGIS)  --difficulty_model/build_dataset.py-->  data/model/{difficulty_dataset.csv, difficulty_dataset.json, run_sample_features.csv, run_sample_features.json}
+difficulty_dataset.csv + ski_nature_merged.gpkg  --difficulty_model/clean_dataset.py-->  data/model/{difficulty_model_data.csv, difficulty_cleaning.json, difficulty_cleaning_review.csv, difficulty_cleaning_review.html}
 ```
 `osm_id` / `osm_way_id` is the only OSM id that is stable across files; `fid` is a row number within one GeoPackage. For anything that can't be regenerated (user data, history, app references) use the registry's `feature_id`, which survives reloads and OSM splits/merges/redraws. The elevation outputs key rows by `layer` + `osm_key` (`w<way id>` for lines and closed-way polygons, `r<relation id>` for relations; same form as `merged_ids`). `input_snapshot` (the OSM snapshot time) is copied into every manifest.
 
@@ -180,6 +184,26 @@ Project copy of GDAL's OSM config: more closed-way polygon keys, ski and land-co
 ### Output layers
 `points`, `lines`, `multilinestrings`, `multipolygons`, `other_relations`; common tags as columns, the rest in `other_tags`. Every GeoPackage in the pipeline uses these five layers.
 
+## Difficulty model (`difficulty_model/`)
+Predicts a run's difficulty (0 easy, 1 intermediate, 2 advanced, 3 expert) from its terrain; the training labels are the OSM ratings. Purpose, rules table and run order are in `difficulty_model/README.md`. Read the CSVs with `model_config.read_table`. Every setting and threshold is in `model_config.py`; `config_hash()` covers all its constants. Both scripts below skip when the recorded input signatures and rules hash match (they compare signatures, not file times), print their summary with `--report` (writes nothing), and take `--data-dir` and `--force`.
+
+### `build_dataset.py`
+- One row per downhill run line of `run_features.gpkg`: the rating as mapped (`difficulty_raw`), ids and links, all `run_features` columns, and the predictors of `model_config.BLOCKS` except block G. Judges nothing and changes no run, so it has no review output.
+- Three `run_features` columns are renamed because a predictor takes their name: `n_samples` -> `n_coverage_samples` (`n_slope_samples` is a different count), `descent_m` -> `descent_drawn_m`, `gladed` -> `gladed_tag`.
+- `group_id` = runs linked, directly or through others, by lying within 2 km of each other, or within 25 km when they carry the same resort name (`run_groups.py`; a group with over 5% of all runs is rebuilt with 1 km). Ids are numbered per build, so they are not permanent keys.
+- The figures from `way_samples` are cached in `run_sample_features.csv`, remade only when `ski_elevation.gpkg` or the code measuring them changes. `feature_id` comes from the database; without it the column is empty (warning; run again with `--force`).
+- Stops if `run_features.gpkg` was built from other versions of its inputs, or if the steepness bands worked out from the samples differ from the stored ones.
+- timing: to be measured on the first real run.
+
+### `clean_dataset.py`
+- Gives every run a `status`: `model`, `score_only` (unrated or `freeride`: gets a prediction, never fits or tests a model) or `dropped` (`drop_rule` names the first drop rule that matched). No row is removed. Rules R01-R20 are in `RULES` in the script and in the README. **No rule looks at a rating and the terrain together**: a rating that seems wrong for its run is never a reason to drop or change it (`test_no_rule_reads_label_and_features_together`).
+- Drop rules apply to `score_only` runs too. R11 (mapped twice) compares only runs of one group that no earlier rule dropped, so an abandoned run doesn't take its replacement with it.
+- Block G (the run beside its group) is worked out here, over the runs that are not dropped.
+- Splits: `test` = fold 0 of a `GroupKFold` over whole groups (resorts never seen); `test_in` = 15% of the trails of the other groups (new trails at known resorts; a trail = runs of one group and name); the rest is `dev`, with `cv_fold_r1..r3` from three more group splits. Each split takes the first seed whose folds are alike in size and classes (limits in `model_config.py`); the seeds used are in `difficulty_cleaning.json`. **Model development may only use `dev` rows**; the two test sets are for one final evaluation.
+- Review output: `difficulty_cleaning_review.csv/.html`, one row per run and rule (R01-R05, R07, R09-R11, R16, R20) with OSM links; the rules that only set a flag are counted in `difficulty_cleaning.json`, with the funnel and the dropped share per class.
+- Stops if the merged GeoPackage is not the one `difficulty_dataset.csv` was built from, or if a self-check fails (e.g. a group on both sides of a split, a predictor missing that must not be).
+- timing: to be measured on the first real run.
+
 ## Data-cleaning preferences (from the project owner)
 - **Every cleaning step that changes or merges features must also write a review output** (CSV/HTML) listing OSM identifiers (way/relation ids with openstreetmap.org links, plus map links) before and after, so changes can be verified on the OSM website.
 - Treat `natural=wood`, `landuse=forest` and tree landcover as the same kind of thing; likewise `landuse=grass`, `landuse=meadow` and `natural=grassland`.
@@ -188,9 +212,9 @@ Project copy of GDAL's OSM config: more closed-way polygon keys, ski and land-co
 
 ## Conventions
 - Scripts are re-runnable and idempotent: skip when output is newer than input; write via `tmp_` file then rename; clean intermediates.
-- Docs live next to code: update `osm_data/README.md` whenever behavior, flags or outputs change.
+- Docs live next to code: update `osm_data/README.md` or `difficulty_model/README.md` whenever behavior, flags or outputs change.
 - Never commit data (`*.osm.pbf`, `osm_data/data/`, indexes) or credentials (`proxyinfo.txt`).
-- Tests: `python -m pytest osm_data/tests difficulty_model/tests`. `osm_data/tests` (merge_features, download_dem, elevation, feature_ids matching, run_features inside/near on synthetic shapes; the elevation tests use synthetic tilted-plane GeoTIFFs from `tests/dem_fixtures.py`, no network); `difficulty_model/tests` (label clean-up, predictor allowlist, config hash, per-run steepness figures on synthetic samples, run groups and local context on synthetic coordinates, a whole dataset build on three tiny GeoPackages; no real data, no database). `check_outputs.py` validates the filter outputs; cleaning steps and id changes are checked by hand through their review files. The database loading itself has no automated tests.
+- Tests: `python -m pytest osm_data/tests difficulty_model/tests`. `osm_data/tests` (merge_features, download_dem, elevation, feature_ids matching, run_features inside/near on synthetic shapes; the elevation tests use synthetic tilted-plane GeoTIFFs from `tests/dem_fixtures.py`, no network; load_database: the columns of the `ski` views and the guards against old elevation files, without PostgreSQL); `difficulty_model/tests` (label clean-up, predictor allowlist, config hash, per-run steepness figures on synthetic samples, run groups and local context on synthetic coordinates, a whole dataset build on three tiny GeoPackages, the cleaning rules, duplicate runs and splits, a whole cleaning run on a made-up dataset; no real data, no database). `check_outputs.py` validates the filter outputs; cleaning steps and id changes are checked by hand through their review files. Only the load into PostGIS itself has no automated tests.
 
 ## CI and GitHub
 - Default branch on GitHub (`N0DuckingWay/skiing`): `main`; open PRs against it. The repo setting "Automatically delete head branches" is on, so a PR's source branch is deleted on GitHub when it merges (local branches and worktrees are not touched). `ci.yml` runs on pushes to `main` and on PRs, with a size gate for PRs (PRs touching one file and 50 or fewer changed lines, clean merges of `main`, and workflow-only PRs skip).

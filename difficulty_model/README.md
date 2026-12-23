@@ -2,7 +2,7 @@
 
 Learns how hard a downhill run is from its terrain. The training labels are the difficulty ratings mappers gave runs in OpenStreetMap; the predictors come from the files the OSM pipeline writes (slope, size, surroundings, tags). The result is three candidate models, tested on runs they never saw, and one dashboard page with every result.
 
-**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from each run's slope samples (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the first script (`build_dataset.py`) and their tests; the other scripts below are added one by one.
+**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from each run's slope samples (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the first two scripts (`build_dataset.py`, `clean_dataset.py`) and their tests; the other scripts below are added one by one.
 
 ## Requirements
 Everything is in the `coding-projects` conda env: pandas, numpy, scipy, geopandas, scikit-learn, xgboost, statsmodels, joblib, plotly, jinja2 and pytest.
@@ -22,9 +22,12 @@ Run each from the repository root and always pass the data folder of the main ch
 
 ```bash
 python difficulty_model/build_dataset.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
+python difficulty_model/clean_dataset.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 ```
 
-All results go to `<data-dir>/model/`, which git ignores.
+All results go to `<data-dir>/model/`, which git ignores. A script does nothing when its inputs, the settings and its code are the same as last time. `--force` runs it anyway, and `--report` prints the summary without writing anything.
+
+Run times of steps 1 and 2 - timing: to be measured on the first real run.
 
 ## Target
 The four classes the models predict, and the OSM ratings (`piste:difficulty`) each one holds:
@@ -37,6 +40,73 @@ The four classes the models predict, and the OSM ratings (`piste:difficulty`) ea
 | 3 expert | `expert`, `extreme` |
 
 `freeride` describes a kind of terrain, not a step on this scale. Freeride and unrated runs get a predicted difficulty but are never used to fit or test a model.
+
+## Step 1: the dataset (`build_dataset.py`)
+Reads three files of `<data-dir>/out/`: `ski_nature_merged.gpkg` (tags and lines), `ski_elevation.gpkg` (slope samples) and `run_features.gpkg` (surroundings and elevation figures). It asks the PostGIS database for each run's permanent id; without the database that column stays empty.
+
+| File | Contents |
+|---|---|
+| `difficulty_dataset.csv` | One row per downhill run line: its rating as mapped, ids and OSM links, and every candidate predictor |
+| `difficulty_dataset.json` | Input files, settings hash, runs per rating, groups |
+| `run_sample_features.csv/.json` | Steepness figures from the slope samples, kept so that they are measured only once |
+
+Runs within 2 km of each other, or within 25 km when they belong to the same resort, form a **group** (`group_id`): a resort with its neighbours.
+
+## Step 2: cleaning and test runs (`clean_dataset.py`)
+Reads `difficulty_dataset.csv`, and the run lines of `ski_nature_merged.gpkg` to find runs mapped twice. It stops if that file changed since step 1.
+
+| File | Contents |
+|---|---|
+| `difficulty_model_data.csv` | Every run and column of the dataset, plus the columns below |
+| `difficulty_cleaning.json` | Runs per rule, status, flag and split; dropped share per class; the random seeds used |
+| `difficulty_cleaning_review.csv/.html` | Every run that was dropped, repaired, only scored or merged from different ratings, with links to openstreetmap.org |
+
+| Added column | Meaning |
+|---|---|
+| `status` | `model` (used to fit or test), `score_only` (gets a prediction only) or `dropped` |
+| `drop_rule` | The rule that dropped the run |
+| `y`, `y6` | The rating as class 0-3, and as one of six levels (novice 0 to extreme 5) |
+| `very_short`, `short`, `very_long`, `flat`, `drawn_uphill`, `steep_flag`, `dem_coarse`, `mixed_sources`, `label_conflict`, `is_road`, `closed_loop`, `aspect_missing` | Flags, 0 or 1 (`dem_coarse` and `is_road` are in the dataset already) |
+| `slope_p90_grp_rank` and the rest of block G in `model_config.py` | How steep, long and high the run is beside the others of its group that are not dropped |
+| `trail_id` | Runs of one group with the same name share it; a run without a name has its own |
+| `split` | `dev`, `test` or `test_in` (see below); empty unless `status` is `model` |
+| `cv_fold_r1`, `cv_fold_r2`, `cv_fold_r3` | Fold 0-4 of each `dev` run in three repeats |
+
+### Cleaning rules
+Applied in this order. A run is dropped by the first drop rule that matches, whether it is rated or not. A flagged run is kept.
+
+| Rule | A run that ... | What happens |
+|---|---|---|
+| R01 | has a rating written with capitals or spaces, or a list of ratings | Repaired (the hardest of a list is taken) |
+| R02 | has no rating | Only scored |
+| R03 | is rated `freeride` | Only scored |
+| R04 | has a rating that is not on the OSM list | Dropped |
+| R05 | is tagged abandoned, disused, proposed, razed or removed | Dropped |
+| R06 | is shorter than 50 m | Flag `very_short` |
+| R07 | has no heights for all or part of its length, or fewer than 5 slope samples | Dropped |
+| R08 | has less than 5 m of vertical | Flag `flat` |
+| R09 | has heights from two height datums | Dropped |
+| R10 | is steeper than 55 degrees over half its length | Dropped |
+| R11 | lies within 5 m of a longer run of its group for 90% of its length (for runs under 20 m: within a quarter of their length) | Dropped; the longer run stays |
+| R12 | is drawn uphill | Flag `drawn_uphill` |
+| R13 | has a grade over 100% | Flag `steep_flag` |
+| R14 | has heights from 10 m or 30 m data | Flag `dem_coarse` |
+| R15 | has heights from more than one source | Flag `mixed_sources` |
+| R16 | was merged from pieces with different ratings | Flag `label_conflict`; the hardest rating is kept |
+| R17 | is 50-100 m long, or longer than 5,000 m | Flag `short` or `very_long` |
+| R18 | is also a road or path | Flag `is_road` |
+| R19 | is a closed loop, or nearly one | Flag `closed_loop` |
+| R20 | is on ground too flat to face any direction | Neutral aspect values; flag `aspect_missing` |
+
+No rule compares a rating with the terrain. A steep run rated easy stays as it is, because dropping such runs would make the models look better than they are.
+
+### Test runs
+Two sets of runs are set aside before any model is fitted:
+
+- **Out-of-resort (`test`)**: about 20% of the runs, in whole groups. It shows how good a model is at a resort it never saw.
+- **In-resort (`test_in`)**: 15% of the trails at the other resorts. It shows how good a model is on new trails of a resort it knows. All pieces of a named trail are on the same side, and every group keeps at least one development run.
+
+The other runs (`dev`) are for development. They are divided into five folds of whole groups, three times over. Each division tries one random seed after the other until every fold holds 15-25% of the runs, the share of each class is within 5 points of the overall share, and (for the development folds) every fold has at least 50 runs of each class.
 
 ## Settings
 `model_config.py` holds every setting: random seeds, the target classes, the lists of predictors a model may use, and the limits of the cleaning rules. The scripts record a hash of all of them, so they can tell when results were made with other settings.
