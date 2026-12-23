@@ -767,8 +767,9 @@ def refine_linear(spec: dict, data: pd.DataFrame, splines: bool = True) -> tuple
     Backward elimination drops one predictor at a time and fits again: first those whose sign
     contradicts EXPECTED_SIGN, then those with a p-value above MAX_P, the weakest first. A predictor
     stays if without it the RPS on repeat 1 of the folds would be more than MAX_RPS_LOSS above that of
-    the list this began with. If more than MAX_LINEAR_PREDICTORS are left when nothing is in doubt any
-    more, the weakest go all the same, and the RPS after that is what the next drops are held against.
+    the list this began with. If more than MAX_LINEAR_PREDICTORS are left when no more can go that way,
+    one has to go whatever it costs: one with a wrong sign if there is any, else the weakest of all. The
+    RPS after that is what the next drops are held against, and those that had to stay are tried again.
 
     Then each number with more than two values that is not just "above 0 or not" is tried as a curve,
     the strongest predictor first. It stays one if that lowers the RPS by more than one SE.
@@ -809,11 +810,13 @@ def refine_linear(spec: dict, data: pd.DataFrame, splines: bool = True) -> tuple
         forced = doubtful.empty
         if forced and len(facts) <= mc.MAX_LINEAR_PREDICTORS:
             break
-        choice = doubtful if not forced else facts if rest.empty else rest
+        choice = facts if forced else doubtful          # a forced drop spares nobody, not even those in needed
         name = choice.sort_values(["wrong_sign", "strength"], ascending=[False, True]).index[0]
         p = facts.loc[name, "p"]
-        why = (f"the weakest of {len(facts)}, and at most {mc.MAX_LINEAR_PREDICTORS} may stay" if forced else
-               f"its sign contradicts the expected one (p {p:.2g})" if facts.loc[name, "wrong_sign"] else f"p {p:.2g}")
+        why = (f"its sign contradicts the expected one (p {p:.2g})" if facts.loc[name, "wrong_sign"] else
+               f"the weakest of {len(facts)}" if forced else f"p {p:.2g}")
+        if forced:
+            why += f", and at most {mc.MAX_LINEAR_PREDICTORS} may stay"
         tried = {key: [c for c in columns if c != name] for key, columns in entry.items()}
         tried_rows, rps = score(tried)
         if rps > limit and not forced:
@@ -824,6 +827,7 @@ def refine_linear(spec: dict, data: pd.DataFrame, splines: bool = True) -> tuple
         note(BACKWARD, name, "dropped", why, tried, rps)
         if forced or math.isinf(limit):
             limit = rps + mc.MAX_RPS_LOSS if math.isinf(limit) else max(limit, rps + mc.MAX_RPS_LOSS)
+            needed.clear()          # they were held against the old limit
         entry, rows, facts = tried, tried_rows, linear_facts(tried, data)
 
     curved = [c for c in facts.sort_values("strength", ascending=False).index

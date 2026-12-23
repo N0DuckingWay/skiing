@@ -542,6 +542,42 @@ def test_refine_linear_keeps_at_most_fifteen():
     assert steps["reason"].str.contains("at most 15").all() and (steps["decision"] == "dropped").all()
 
 
+def test_refine_linear_drops_doubtful_predictors_first_when_there_are_too_many():
+    """slope_p90_deg has the wrong sign and is too useful to drop, but one of the 17 has to go."""
+    names = [c for c in mc.ALLOWLIST if mc.EXPECTED_SIGN[c] == 0 and c != "grooming_cat"][:16]
+    data = signals(n=3000, **{c: 0.45 + 0.03 * i for i, c in enumerate(names)}, slope_p90_deg=-0.4)
+    entry, steps = tm.refine_linear(lists(data, [*names, "slope_p90_deg"]), data, splines=False)
+    assert steps["variable"].tolist()[:2] == ["slope_p90_deg"] * 2 and steps["decision"].tolist() == ["kept", "dropped", "dropped"]
+    assert "sign" in steps["reason"][1] and "at most 15" in steps["reason"][1] and "weakest" not in steps["reason"][1]
+    weakest = tm.linear_facts(va.spec_entry(data, names), data)["strength"].idxmin()
+    assert steps["variable"][2] == weakest and "the weakest of 16" in steps["reason"][2]
+    assert set(entry["columns"]) == set(names) - {weakest}
+
+
+def test_refine_linear_tries_doubtful_predictors_again_after_a_forced_drop(monkeypatch):
+    """The first drop costs 0.002, more than allowed, and the next ones nothing: both wrong signs can go."""
+    names = [c for c in mc.ALLOWLIST if mc.EXPECTED_SIGN[c] == 0 and c != "grooming_cat"][:14]
+    data = signals(slope_p90_deg=-0.4, slope_mean_deg=-0.8, **dict.fromkeys(names, 0.8))
+    pretend_scores(monkeypatch, lambda columns: BASE_RPS + 0.002 * (len(columns) < 16))
+    entry, steps = tm.refine_linear(lists(data, ["slope_p90_deg", "slope_mean_deg", *names]), data, splines=False)
+    assert entry["columns"] == names
+    assert steps["variable"].tolist() == ["slope_p90_deg", "slope_mean_deg"] * 2
+    assert steps["decision"].tolist() == ["kept", "kept", "dropped", "dropped"]
+    assert steps["reason"].str.contains("at most 15").tolist() == [False, False, True, False]      # only one was forced
+
+
+def test_refine_linear_shortens_a_list_where_every_predictor_is_doubtful(monkeypatch):
+    """17 wrong signs, and each drop costs 0.002, more than allowed: the two weakest go, the rest stay."""
+    names = [c for c in mc.ALLOWLIST if mc.EXPECTED_SIGN[c] == 1][:17]
+    data = signals(n=3000, **{c: -0.4 - 0.05 * i for i, c in enumerate(names)})
+    pretend_scores(monkeypatch, lambda columns: BASE_RPS + 0.002 * (17 - len(columns)))
+    entry, steps = tm.refine_linear(lists(data, names), data, splines=False)
+    gone = steps[steps["decision"] == "dropped"]
+    assert len(entry["columns"]) == 15 and set(gone["variable"]) == set(names) - set(entry["columns"]) <= set(names[:4])
+    assert gone["reason"].str.contains("at most 15").all() and gone["n_predictors"].tolist() == [16, 15]
+    assert set(steps["variable"][-15:]) == set(entry["columns"]) and (steps["decision"][-15:] == "kept").all()
+
+
 def test_refine_linear_marks_a_curve_only_where_it_helps():
     data = signals(length_m=lambda x: x + 1.5 * x ** 2, vertical_m=1, n_parts=lambda x: 0.8 * (x > 1)).assign(
         n_parts=lambda d: (d["n_parts"] > 1).astype(int))
