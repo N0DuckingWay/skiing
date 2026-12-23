@@ -2,7 +2,7 @@
 
 Learns how hard a downhill run is from its terrain. The training labels are the difficulty ratings mappers gave runs in OpenStreetMap; the predictors come from the files the OSM pipeline writes (slope, size, surroundings, tags). The result is three candidate models, tested on runs they never saw, and one dashboard page with every result.
 
-**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from each run's slope samples (`sample_features.py`) and their tests; the scripts below are added one by one.
+**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from each run's slope samples (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`) and their tests; the scripts below are added one by one.
 
 ## Requirements
 Everything is in the `coding-projects` conda env: pandas, numpy, scipy, geopandas, scikit-learn, xgboost, statsmodels, joblib, plotly, jinja2 and pytest.

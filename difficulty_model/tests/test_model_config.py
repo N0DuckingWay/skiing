@@ -93,6 +93,12 @@ def test_expected_signs_other_than_steeper_is_harder():
             "slope_p90_grp_z"} <= set(mc.MONOTONE_UP)
 
 
+def test_steepness_spread_is_no_level_but_total_steep_length_is():
+    """slope_sd_deg says how uneven a run is, not how steep; len_over_30_m is a length of steep ground."""
+    assert "slope_sd_deg" not in mc.MONOTONE_UP and mc.EXPECTED_SIGN["slope_sd_deg"] == 0
+    assert "len_over_30_m" in mc.MONOTONE_UP and mc.EXPECTED_SIGN["len_over_30_m"] == 1
+
+
 def test_every_family_has_a_complexity_order():
     assert set(mc.COMPLEXITY) == set(mc.FAMILY_SIMPLICITY)
     assert {sign for order in mc.COMPLEXITY.values() for sign in order.values()} == {1, -1}
@@ -121,6 +127,16 @@ def test_config_hash_follows_every_constant(monkeypatch, name, value):
     before = mc.config_hash()
     monkeypatch.setattr(mc, name, value, raising=False)
     assert mc.config_hash() != before
+
+
+def test_config_hash_follows_the_order_inside_complexity(monkeypatch):
+    """The order decides which of two settings counts as simpler."""
+    before = mc.config_hash()
+    order = mc.COMPLEXITY["F3"]
+    first, second, *rest = order
+    swapped = {name: order[name] for name in (second, first, *rest)}
+    monkeypatch.setitem(mc.COMPLEXITY, "F3", swapped)
+    assert swapped == order and mc.config_hash() != before      # equal as dicts, so only the order differs
 
 
 def test_model_dir():

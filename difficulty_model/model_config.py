@@ -47,7 +47,11 @@ FLAT_VERTICAL_M = 5         # runs with less vertical than this are flagged flat
 MIN_SLOPE_SAMPLES = 5       # runs with fewer slope samples are dropped: too few points to describe the slope
 IN_RESORT_SHARE = 0.15      # share of the trails outside the out-of-resort test set held out as the in-resort one
 GROUP_LINK_M = 2000         # runs with a start, middle or end point this close belong to one group
+NAME_LINK_M = 25_000        # runs of one resort name belong to one group when they have points this close
+MAX_GROUP_SHARE = 0.05      # a group holding more than this share of all runs is rebuilt with links of GROUP_LINK_M / 2
 MIN_GROUP_RUNS = 8          # groups with fewer runs get no local-context values (block G), only ctx_missing
+IQR_PER_SD = 1.349          # interquartile range of a normal distribution in standard deviations (slope_p90_grp_z)
+GROUP_Z_LIMIT = 4           # slope_p90_grp_z is clipped to plus or minus this
 
 # ---------------------------------------------------------------- figures from the slope samples
 
@@ -121,7 +125,9 @@ NEVER_COLUMNS = {"name", "resort", "lat", "lon", "country", "feature_id", "osm_k
 MONOTONE_UP = (  # steepness predictors: more of one must never lower the predicted difficulty
     [c for c in BLOCKS["A"] if c != "cross_p90_deg"]
     + [c for c in BLOCKS["B"] if "_over_" in c]
-    + [c for c in BLOCKS["C"] if c.startswith(("slope_", "along_", "steepest_", "longest_"))]
+    + [c for c in BLOCKS["C"] if c.startswith(("slope_", "along_", "steepest_", "longest_"))
+       and c != "slope_sd_deg"]                 # how much the slope varies, not how steep it is
+    + ["len_over_30_m"]
     + ["slope_p90_grp_rank", "slope_p90_grp_z", "steepest_100m_grp_rank"])
 EXPECTED_SIGN = (  # +1 harder, -1 easier as the predictor grows; 0 = no expectation, never dropped for its sign
     dict.fromkeys(ALLOWLIST, 0) | dict.fromkeys(MONOTONE_UP, 1)
@@ -178,16 +184,24 @@ def config_hash() -> str:
     """Hash every constant of this module, so that results made with other settings are noticed.
 
     Constants are found by their upper-case names, so new ones are covered without a change
-    here. Dict entries are hashed in key order: swapping two entries of COMPLEXITY, whose
-    order matters, does not change the hash.
+    here. The order of the entries of a dict counts, because in COMPLEXITY it decides which
+    setting is simpler; the order of the constants in this file does not.
 
     Returns:
         The md5 of all names and values, as 32 hex digits. It is the same in every process.
     """
-    constants = {name: value for name, value in globals().items() if name.isupper()}
-    # Sets have no fixed order (for text it differs in every process), so they are sorted first.
-    text = json.dumps(constants, sort_keys=True,
-                      default=lambda v: sorted(v) if isinstance(v, (set, frozenset)) else str(v))
+    def ordered(value: object) -> object:
+        """Write dicts as lists of [key, value] pairs, and sets as sorted lists, at any depth."""
+        if isinstance(value, dict):
+            return [[key, ordered(entry)] for key, entry in value.items()]
+        if isinstance(value, (set, frozenset)):     # no fixed order: for text it differs in every process
+            return sorted(value)
+        if isinstance(value, (list, tuple)):
+            return [ordered(entry) for entry in value]
+        return value
+
+    constants = sorted((name, value) for name, value in globals().items() if name.isupper())
+    text = json.dumps([[name, ordered(value)] for name, value in constants], default=str)
     return hashlib.md5(text.encode()).hexdigest()
 
 
