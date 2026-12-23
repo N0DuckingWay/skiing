@@ -222,6 +222,22 @@ EARLY_STOP_SHARE = 0.15     # share of the training groups that decides when boo
 TEMPERATURE_RANGE = (0.05, 20)  # temperatures tried when probabilities are recalibrated; 1 changes nothing
 PO_LIMIT_SE = 2             # slopes of two thresholds further apart than this many standard errors are not proportional
 
+# ---------------------------------------------------------------- choosing the predictors while training
+
+# Used by train_models.py.
+OPTIONAL_BLOCKS = ("F", "G")        # blocks that join the predictor lists only when they lower the RPS by more than one SE
+DIAGNOSTIC_BLOCKS = ("X1", "X2")    # blocks whose effect is measured but that never join
+PROBE_COLUMNS = ("probe_1", "probe_2", "probe_3")   # columns of random numbers a predictor of the tree list must beat
+PERMUTATION_REPEATS = 5     # times each predictor is shuffled in each fold to measure its importance
+MAX_P = 0.01                # F1: a predictor with a p-value above this is dropped ...
+MAX_RPS_LOSS = 0.001        # ... unless the drops together would raise the RPS by more than this
+MAX_LINEAR_PREDICTORS = 15  # most predictors of F1
+QUICK_PARAMS = {  # settings that make the families fast in a --quick run, which only shows that the scripts work
+    "F3": {"n_estimators": 100},
+    "F4": {"n_estimators": 150, "early_stopping_rounds": 15},
+    "F5": {"n_estimators": 150, "early_stopping_rounds": 15},
+}
+
 # ---------------------------------------------------------------- metrics
 
 # Used by model_metrics.py; LOGIT_CLIP also by ordinal_models.py.

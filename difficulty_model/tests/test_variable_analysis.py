@@ -194,6 +194,18 @@ def test_weight_of_evidence_by_hand():
     assert b.loc["zero", "woe_1"] == pytest.approx(-np.log(3.5 / 1.5)) and b.loc["zero", "mean_y"] == 0.75
 
 
+def test_bin_table_shows_a_hump_that_pooling_hides(toy):
+    x = toy["sig"].abs()
+    y = np.where(x.between(0.5, 1), 3, 0)
+    base, pooled = va.bin_table(va.base_bins(x), y), va.monotone_bins(x, y)
+    assert list(base) == list(pooled) and base["bin"].tolist() == list(va.base_bins(x).cat.categories) and len(base) == 20
+    assert base["share"].tolist() == pytest.approx([0.05] * 20)
+    middle = base["mean_y"].idxmax()
+    assert 0 < middle < 19 and base["mean_y"][middle] == 3 and base["mean_y"][0] == base["mean_y"][19] == 0
+    first = base["bin"][0]
+    assert base["share_3"][0] == np.mean(y[va.base_bins(x) == first] == 3)
+
+
 # ---------------------------------------------------------------- tables
 
 def test_univariate_table_by_hand():

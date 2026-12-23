@@ -3,7 +3,8 @@
 Three kinds of functions:
 
   Bins and tables describe each variable: its values (univariate_table), how it goes with the
-  difficulty (bivariate_table) and the same as a few steps to draw (monotone_bins).
+  difficulty (bivariate_table), and the bins to draw: as they are (bin_table) or pooled into a few
+  steps (monotone_bins).
   Redundancy: correlation_clusters and vif_prune find variables that repeat others.
   Selection: selection_funnel drops variables in four stages and writes down why:
     1. allowlist   not an allowed predictor
@@ -211,6 +212,30 @@ def is_monotone(x: pd.Series, y: np.ndarray) -> bool:
     return len(mean_y) <= 2 or abs(spearman(range(len(mean_y)), mean_y)) >= mc.MONOTONE_RHO
 
 
+def bin_table(bins: pd.Series, y: np.ndarray) -> pd.DataFrame:
+    """Describe the runs in each bin of a variable.
+
+    With base_bins it shows the full shape, also of a variable whose difficulty rises and falls
+    again; monotone_bins gives the same table for its few pooled bins.
+
+    Args:
+        bins: The bin of each run, from base_bins or name_bins.
+        y: Class of each run.
+
+    Returns:
+        One row per bin, in the order of the bins, with bin (its name, see name_bins), share (of
+        all runs), mean_y, share_0..share_3 (share of the bin's runs in each class) and
+        woe_1..woe_3 (weight of evidence for "is the class at least k?").
+    """
+    counts = class_counts(bins, y)
+    n = counts.sum(axis=1)
+    return pd.concat([
+        pd.DataFrame({"share": n / len(y), "mean_y": counts @ np.array(CLASSES) / n}),
+        counts.div(n, axis=0).add_prefix("share_"),
+        weight_of_evidence(counts)[0].add_prefix("woe_"),
+    ], axis=1).rename_axis("bin").reset_index().astype({"bin": object})
+
+
 def monotone_bins(x: pd.Series, y: np.ndarray, min_share: float = mc.MIN_BIN_SHARE) -> pd.DataFrame:
     """Describe one variable in a few steps that only rise or only fall in difficulty, for charts.
 
@@ -225,9 +250,7 @@ def monotone_bins(x: pd.Series, y: np.ndarray, min_share: float = mc.MIN_BIN_SHA
             only one.
 
     Returns:
-        One row per bin, from low to high values and the missing bin last, with bin (its name, see
-        name_bins), share (of all runs), mean_y, share_0..share_3 (share of the bin's runs in each
-        class) and woe_1..woe_3 (weight of evidence for "is the class at least k?").
+        The bin_table of the pooled bins, from low to high values and the missing bin last.
     """
     y = np.asarray(y)
     bins = base_bins(x)
@@ -248,13 +271,7 @@ def monotone_bins(x: pd.Series, y: np.ndarray, min_share: float = mc.MIN_BIN_SHA
         number = np.where(bins == ZERO, -1, np.nan)
         number[pooled] = pool[old]
         bins = name_bins(x, number)
-    counts = class_counts(bins, y)
-    n = counts.sum(axis=1)
-    return pd.concat([
-        pd.DataFrame({"share": n / len(y), "mean_y": counts @ np.array(CLASSES) / n}),
-        counts.div(n, axis=0).add_prefix("share_"),
-        weight_of_evidence(counts)[0].add_prefix("woe_"),
-    ], axis=1).rename_axis("bin").reset_index().astype({"bin": object})
+    return bin_table(bins, y)
 
 
 # ---------------------------------------------------------------- tables
