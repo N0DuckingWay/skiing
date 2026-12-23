@@ -184,6 +184,14 @@ COMPLEXITY: dict[str, dict[str, int]] = {
     "F6": {"hidden_layer_sizes": 1, "alpha": -1, "max_iter": 1},
 }
 
+# ---------------------------------------------------------------- metrics
+
+# Used by model_metrics.py.
+QUANTILE_BINS = 10          # bins of about equal size behind the calibration error and the PSI
+PSI_FLOOR = 1e-4            # share an empty bin counts as in the PSI, which takes the logarithm of the shares
+LOGIT_CLIP = 1e-6           # probabilities this close to 0 or 1 are moved to this distance before a logit is taken
+CURVE_POINTS = 500          # most points kept of one ROC or CAP curve
+
 # ---------------------------------------------------------------- files
 
 TEXT_COLUMNS = ("osm_key", "feature_id", "group_id", "difficulty_raw",
