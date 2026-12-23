@@ -5,6 +5,7 @@ Run with:  python -m pytest difficulty_model/tests
 
 import io
 import sys
+import warnings
 from pathlib import Path
 
 import joblib
@@ -14,6 +15,7 @@ import pytest
 from scipy.special import expit
 from sklearn.base import BaseEstimator, clone
 from sklearn.dummy import DummyClassifier
+from sklearn.exceptions import ConvergenceWarning as SklearnConvergenceWarning
 from sklearn.metrics import log_loss
 from sklearn.neural_network import MLPClassifier
 from statsmodels.miscmodels.ordinal_model import OrderedModel
@@ -200,6 +202,19 @@ def test_early_stopping_of_the_cumulative_classifier(ordinal_data):
     assert all(m.valid_rows_ is None for m in models)
 
 
+@pytest.mark.parametrize("estimator", [Recorder(), om.CumulativeOrdinalClassifier(Recorder())])     # as in F4 and F5
+def test_early_stopping_names_a_class_that_is_only_in_the_held_out_groups(estimator):
+    groups = np.arange(400) // 10
+    X, y = pd.DataFrame({"a": range(400)}), np.arange(400) % 3.0         # float classes, as in the dataset
+    held_out = om.GroupedEarlyStopping(Recorder()).fit(X, y, groups=groups).estimator_.valid_rows_
+    y[held_out[:5]] = 3
+    with pytest.raises(ValueError, match="class 3 "):
+        om.GroupedEarlyStopping(estimator).fit(X, y, groups=groups)
+    assert om.GroupedEarlyStopping(estimator, n_trees_fixed=5).fit(X, y).classes_.tolist() == [0, 1, 2, 3]    # none held out
+    y[np.setdiff1d(np.arange(400), held_out)[0]] = 3                    # one run of it to learn from is enough
+    assert om.GroupedEarlyStopping(estimator).fit(X, y, groups=groups).classes_.tolist() == [0, 1, 2, 3]
+
+
 # ---------------------------------------------------------------- clipping and temperature
 
 def test_clipper_and_temperature():
@@ -279,6 +294,29 @@ def test_linear_preprocessor_learns_from_the_training_rows_only(raw):
     assert out["deg"].iloc[1] == pytest.approx(centre["deg"].iloc[0])                                      # training median
     assert out.filter(like="bent_m").iloc[0].to_numpy() == pytest.approx(centre.filter(like="bent_m").iloc[0])
     assert out.notna().all(axis=None) and out.index.equals(new.index)
+
+
+def test_indicator_columns_are_not_clipped(ordinal_data):
+    """Above zero in 0.4% of the training rows: the caps would make the column all zeros, and F1 could not be fitted."""
+    X, y, g = ordinal_data
+    rows = np.r_[[np.flatnonzero(y == k)[0] for k in range(4)], np.flatnonzero(y == 3)[1]]      # in every class
+    X["rare_pct"] = 0.0
+    X.loc[rows, "rare_pct"] = [5, 20, 0.1, 60, 100]
+    assert np.percentile(X["rare_pct"], mc.CLIP_PERCENTILES[1]) == 0
+    entry = BASE | {"columns": ["a", "b", "rare_pct"], "share": ["rare_pct"], "indicator": ["rare_pct"]}
+    model = om.fit_model(om.build_model("F1", {}, {"linear": entry}), X, y, g)
+    design = model[:-1].transform(X)
+    assert design["rare_pct"].nunique() == 2 and (design["rare_pct"] > 0).to_numpy().nonzero()[0].tolist() == sorted(rows)
+    assert model[-1].converged_ and model[-1].summary_frame(g).notna().all(axis=None)
+    assert np.isfinite(om.proportional_odds_check(design, y, g).to_numpy(dtype=float)).all()
+
+
+def test_a_gap_in_an_indicator_column_is_not_above_zero(raw):
+    """As in variable_analysis, which judges these columns by is_positive alone."""
+    pre = om.linear_preprocessor(ENTRY).fit(raw)
+    out = pre.transform(raw[:3].assign(rare_pct=[np.nan, 0, 1], both_m=[np.nan, 0, 1]))
+    for c in ("rare_pct", "both_m"):
+        assert out[c].iloc[0] == out[c].iloc[1] < out[c].iloc[2]
 
 
 def test_preprocessors_accept_an_empty_column_and_no_categories(raw):
@@ -377,6 +415,51 @@ def test_fit_model_stops_boosting_early_on_whole_groups(ordinal_data):
     assert [m.get_booster().num_boosted_rounds() for m in refit.estimator_.estimators_] == [3, 4, 5]
     six = np.digitize(X["a"], [-1.5, -0.5, 0, 0.5, 1.5])                    # the six-level target: one count for all thresholds
     assert om.fit_model(om.build_model("F5", {}, SPEC, n_trees=4), X, six, g).predict_proba(X).shape == (1200, 6)
+
+
+class FilterProbe(DummyClassifier):
+    """Notes the warning filters that hold while it is fitted."""
+
+    def fit(self, X, y):
+        self.filters_ = list(warnings.filters)
+        return super().fit(X, y)
+
+
+def test_fit_model_does_not_touch_the_warning_filters(ordinal_data):
+    """They belong to all threads: a change made around one fit reaches the fits beside it, and can stay for good."""
+    X, y, g = ordinal_data
+    before = list(warnings.filters)
+    assert om.fit_model(FilterProbe(), X, y, g).filters_ == before
+    om.fit_model(om.build_model("F6", {"max_iter": 2}, SPEC), X, y, g)
+    assert warnings.filters == before
+
+
+def test_networks_fitted_on_threads_give_no_warning(ordinal_data):
+    X, y, g = ordinal_data
+    network = om.build_model("F6", {"hidden_layer_sizes": (4,), "max_iter": 3}, SPEC)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        om.fit_model(clone(network), X, y, g)
+        before = {f for f in warnings.filters if f[2] is SklearnConvergenceWarning}
+        fits = joblib.Parallel(n_jobs=8, prefer="threads")(
+            joblib.delayed(om.fit_model)(clone(network), X, y, g) for _ in range(60))
+        # Only what is about the network: scikit-learn swaps the filters itself during a fit, which can leave traces.
+        assert {f for f in warnings.filters if f[2] is SklearnConvergenceWarning} == before == set()
+    assert not [w for w in caught if w.category is SklearnConvergenceWarning]
+    assert all(m[-1].n_iter_ == 3 for m in fits)                        # all of them did reach the end
+
+
+@pytest.mark.parametrize("settings", [{"max_iter": 5}, {"max_iter": 500, "tol": 0.01}])     # reaches the end; stops before
+def test_silent_network_learns_what_scikit_learns_own_does(ordinal_data, settings):
+    X, y, _ = ordinal_data
+    own = MLPClassifier(hidden_layer_sizes=(5,), random_state=mc.SEED, **settings)
+    if settings["max_iter"] == 5:
+        with pytest.warns(SklearnConvergenceWarning, match="Maximum iterations"):
+            own.fit(X[NUMBERS], y)
+    else:
+        assert own.fit(X[NUMBERS], y).n_iter_ < 500
+    silent = om.SilentMLPClassifier(hidden_layer_sizes=(5,), random_state=mc.SEED, **settings).fit(X[NUMBERS], y)
+    assert silent.n_iter_ == own.n_iter_ and np.array_equal(silent.predict_proba(X[NUMBERS]), own.predict_proba(X[NUMBERS]))
 
 
 def test_every_family_fits_the_modeling_dataset(model_frame):

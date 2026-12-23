@@ -86,6 +86,18 @@ def test_bin_that_starts_at_zero_is_not_the_zero_bin():
     assert bins[0] == "0 to 4" and bins.nunique() == 20
 
 
+@pytest.mark.parametrize("first", [0.0, -0.0])
+def test_minus_zero_is_zero(first):
+    """-0.0 equals 0 but is written "-0", which would hide the zero bin from monotone_bins."""
+    x = pd.Series(np.r_[first, -first, np.zeros(98), np.arange(1, 901)])
+    bins = va.base_bins(x)
+    assert (bins == "zero").sum() == 100 and bins.cat.categories[0] == "zero"
+    shown = va.monotone_bins(x, np.arange(1000) // 250)
+    assert shown["bin"][0] == "zero" and shown["share"][0] == pytest.approx(0.1)
+    assert va.base_bins(pd.Series([first, -first, 1])).tolist() == ["zero", "zero", "1"]        # two values
+    assert va.base_bins(pd.Series(np.r_[first, np.arange(1, 100)]))[0] == "0 to 4"              # no bin of its own
+
+
 def test_text_is_binned_by_category():
     bins = va.base_bins(pd.Series(["mogul", None, "classic", "mogul"]))
     assert bins.tolist() == ["mogul", "missing", "classic", "mogul"]
@@ -288,6 +300,33 @@ def test_vif_prune_lowers_the_vif_of_the_protected_variable_too(toy):
     assert "total" in kept and (log.loc[kept, "vif"] < mc.VIF_LIMIT).all() and len(kept) < len(df.columns)
     dropped = log[log["decision"] == "dropped"]
     assert (dropped["vif"] < mc.VIF_LIMIT).all() and dropped["reason"].str.contains("total").all()
+
+
+@pytest.mark.parametrize("closeness, own_vif_too_high", [(0.55, False), (0.3, True)])
+def test_vif_prune_spares_what_has_nothing_to_do_with_the_protected_variable(toy, closeness, own_vif_too_high):
+    """The pair has the highest VIF after the lead, but only the lead's parts can bring that of the lead down.
+
+    When the pair is over the limit itself, one of the two goes first and for its own sake.
+    """
+    rng = np.random.default_rng(3)
+    parts = pd.DataFrame(rng.normal(size=(len(toy), 4)) * [1, 1.4, 1, 1]).add_prefix("part_")
+    pair = pd.DataFrame({"pair_0": toy["noise"], "pair_1": toy["noise"] + closeness * rng.normal(size=len(toy))})
+    df = pd.concat([pair, parts], axis=1).assign(lead=parts.sum(axis=1) + rng.normal(0, 0.8, len(toy)))
+    first = va.vif_prune(df, list(df), limit=1000)[1].set_index("variable")["vif"]
+    assert first.drop("lead").idxmax() in pair and first["lead"] > mc.VIF_LIMIT
+    assert (first[list(pair)].max() > mc.VIF_LIMIT) == own_vif_too_high and first[list(parts)].max() < mc.VIF_LIMIT
+
+    kept, log = va.vif_prune(df, list(df), protected="lead")
+    dropped = log[log["decision"] == "dropped"].set_index("variable")
+    assert "lead" in kept and (log.loc[log["decision"] == "kept", "vif"] < mc.VIF_LIMIT).all()
+    assert len(set(pair) & set(kept)) == (1 if own_vif_too_high else 2)
+    if own_vif_too_high:
+        assert dropped.index[0] in pair and "lead" not in dropped["reason"].iloc[0]
+        dropped = dropped[1:]
+    assert dropped.index.tolist() == ["part_1"]             # the largest part explains the lead best
+    before, after = (va.vif_prune(df, cols, limit=1000)[1].set_index("variable").loc["lead", "vif"]
+                     for cols in ([*kept, "part_1"], kept))
+    assert dropped["reason"].iloc[0].endswith(f"lowers the VIF of lead most, from {before:.3g} to {after:.3g}")
 
 
 def test_vif_prune_does_not_protect_a_constant(toy):

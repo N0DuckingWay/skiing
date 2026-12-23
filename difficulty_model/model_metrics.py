@@ -12,7 +12,10 @@ Some metrics look at one threshold k at a time, that is at the yes/no question "
 than class k?". They take y_binary (1 or True = yes) and the probability or score for yes.
 
 A metric that means nothing for the given runs is NaN, never an error: a ranking when all runs
-have the same class, a threshold that no run passes, or anything when a probability is missing.
+have the same class, a threshold that no run passes, or anything when a probability is missing or
+there are no runs. The most probable class (hard_class) and the tables (confusion, per_class_table,
+decile_table) raise a ValueError when a probability is missing, so that a failed prediction is
+never counted or written as an easy run.
 
 This module reads and writes no files.
 
@@ -49,6 +52,20 @@ METRIC_KEYS = (             # everything all_metrics returns, in this order
 
 # ---------------------------------------------------------------- figures taken from the probabilities
 
+def check_complete(proba: np.ndarray) -> None:
+    """Stop when a probability is missing.
+
+    Args:
+        proba: (n, K) array of class probabilities.
+
+    Raises:
+        ValueError: At least one run has a missing probability. The message says how many.
+    """
+    incomplete = int(np.isnan(proba).any(axis=1).sum())
+    if incomplete:
+        raise ValueError(f"{incomplete} of {len(proba)} rows have a missing probability")
+
+
 def expected_score(proba: np.ndarray) -> np.ndarray:
     """Mean class number under the probabilities, 0 to K - 1, one per run."""
     # Summed row by row, so that equal rows get exactly equal scores; proba @ classes does not promise that.
@@ -56,7 +73,18 @@ def expected_score(proba: np.ndarray) -> np.ndarray:
 
 
 def hard_class(proba: np.ndarray) -> np.ndarray:
-    """Most probable class of each run; the easier one when two are equally probable."""
+    """Find the most probable class of each run.
+
+    Args:
+        proba: (n, K) array of class probabilities.
+
+    Returns:
+        One class number per run; the easier one when two are equally probable.
+
+    Raises:
+        ValueError: A probability is missing (argmax would make that run class 0).
+    """
+    check_complete(proba)
     return proba.argmax(axis=1)
 
 
@@ -187,6 +215,8 @@ def cap_curve(y_binary: np.ndarray, score: np.ndarray,
         down, x is the share of all runs taken and y the share of the yes runs among them. Runs
         with equal scores are taken together. One NaN point when only one answer occurs.
     """
+    if not can_rank(y_binary, score):
+        return np.array([math.nan]), np.array([math.nan])
     false_rate, true_rate = roc_points(y_binary, score, max_points)
     yes_share = np.mean(y_binary)
     return yes_share * true_rate + (1 - yes_share) * false_rate, true_rate
@@ -210,13 +240,13 @@ def rps_per_row(y: np.ndarray, proba: np.ndarray) -> np.ndarray:
 
 
 def rps(y: np.ndarray, proba: np.ndarray) -> float:
-    """Mean ranked probability score (rps_per_row); the models are chosen by it. Lower is better."""
-    return float(rps_per_row(y, proba).mean())
+    """Mean ranked probability score (rps_per_row); the models are chosen by it. Lower is better, NaN without runs."""
+    return float(rps_per_row(y, proba).mean()) if len(y) else math.nan
 
 
 def mse_score(y: np.ndarray, proba: np.ndarray) -> float:
-    """Mean squared gap between true class and expected score. Counts the steps between classes as equal."""
-    return float(np.mean((y - expected_score(proba)) ** 2))
+    """Mean squared gap between true class and expected score, all steps counted as equal. NaN without runs."""
+    return float(np.mean((y - expected_score(proba)) ** 2)) if len(y) else math.nan
 
 
 def rmse_score(y: np.ndarray, proba: np.ndarray) -> float:
@@ -328,9 +358,10 @@ def weighted_kappa(y: np.ndarray, proba: np.ndarray, weights: str) -> float:
             the distance squared.
 
     Returns:
-        1 for full agreement, 0 for no more than chance. NaN when all runs have the same class.
+        1 for full agreement, 0 for no more than chance. NaN when all runs have the same class or
+        a probability is missing.
     """
-    if len(np.unique(y)) < 2:
+    if len(np.unique(y)) < 2 or not measurable(proba):
         return math.nan
     # labels: without them a class nobody has would be left out and its neighbours count as one step apart.
     return float(skm.cohen_kappa_score(y, hard_class(proba), labels=np.arange(proba.shape[1]), weights=weights))
@@ -446,9 +477,15 @@ def per_class_table(y: np.ndarray, proba: np.ndarray) -> pd.DataFrame:
         have it), recall (share of the runs of this class given it), f1 and support (runs of
         this class). Precision is NaN when no run is given the class, recall when none has it,
         f1 when both.
+
+    Raises:
+        ValueError: A probability is missing.
     """
     classes = pd.RangeIndex(proba.shape[1], name="class")
-    figures = skm.precision_recall_fscore_support(y, hard_class(proba), labels=classes.to_numpy(), zero_division=np.nan)
+    figures = (math.nan, math.nan, math.nan, 0)                 # without runs, which scikit-learn does not accept
+    if len(y):
+        figures = skm.precision_recall_fscore_support(y, hard_class(proba), labels=classes.to_numpy(),
+                                                      zero_division=np.nan)
     return pd.DataFrame(dict(zip(("precision", "recall", "f1", "support"), figures)), index=classes)
 
 
@@ -460,9 +497,15 @@ def confusion(y: np.ndarray, proba: np.ndarray) -> np.ndarray:
         proba: Class probabilities.
 
     Returns:
-        (K, K) array of counts: row = true class, column = predicted class.
+        (K, K) array of counts: row = true class, column = predicted class. All 0 without runs.
+
+    Raises:
+        ValueError: A probability is missing.
     """
-    return skm.confusion_matrix(y, hard_class(proba), labels=np.arange(proba.shape[1]))
+    classes = np.arange(proba.shape[1])
+    if not len(y):                                              # scikit-learn does not accept that
+        return np.zeros((len(classes), len(classes)), dtype=int)
+    return skm.confusion_matrix(y, hard_class(proba), labels=classes)
 
 
 def decile_table(y: np.ndarray, proba: np.ndarray) -> pd.DataFrame:
@@ -477,7 +520,11 @@ def decile_table(y: np.ndarray, proba: np.ndarray) -> pd.DataFrame:
         mean_score, mean_true_class and share_0..share_<K-1> (share of the runs in each class).
         Runs with equal scores share a decile, so there can be fewer than ten. The table's
         attrs["monotone"] says whether mean_true_class never falls from one decile to the next.
+
+    Raises:
+        ValueError: A probability is missing.
     """
+    check_complete(proba)
     score = expected_score(proba)
     decile = np.searchsorted(bin_edges(score, 10), score) + 1
     runs = pd.DataFrame({"mean_score": score, "mean_true_class": y}

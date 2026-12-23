@@ -143,6 +143,41 @@ def test_one_class_no_rows_and_missing_probabilities():
         assert np.isnan(list(mm.headline_metrics(y_, p_).values())).all()
 
 
+@pytest.mark.parametrize("name", ["hard_class", "confusion", "per_class_table", "decile_table"])
+def test_tables_and_the_hard_class_refuse_missing_probabilities(name):
+    """A failed prediction must never be counted, or written to a file, as an easy run."""
+    y, proba = graded_runs(40)
+    args = (proba,) if name == "hard_class" else (y, proba)
+    assert len(getattr(mm, name)(*args))
+    proba[3, 1] = proba[7] = np.nan                         # one probability missing, and all of them
+    with pytest.raises(ValueError, match="2 of 40 .* missing probability"):
+        getattr(mm, name)(*args)
+
+
+def test_every_metric_is_nan_with_a_missing_probability():
+    y, proba = graded_runs(40)
+    proba[3] = np.nan
+    assert np.isnan([mm.weighted_kappa(y, proba, "quadratic"), mm.weighted_kappa(y, proba, "linear"), mm.rps(y, proba),
+                     mm.mse_score(y, proba), mm.rmse_score(y, proba), *mm.threshold_ar(y, proba),
+                     mm.accuracy_ratio(y, mm.expected_score(proba))]).all()
+
+
+def test_tables_of_no_runs_are_empty():
+    y, proba = np.array([], dtype=int), np.empty((0, 4))
+    counts = mm.confusion(y, proba)
+    assert counts.tolist() == [[0] * 4] * 4 and counts.dtype == mm.confusion(np.array([1]), np.eye(4)[[1]]).dtype
+    table, usual = mm.per_class_table(y, proba), mm.per_class_table(np.array([1]), np.eye(4)[[1]])
+    assert table["support"].tolist() == [0] * 4 and table[["precision", "recall", "f1"]].isna().all(axis=None)
+    assert table.columns.equals(usual.columns) and table.index.equals(usual.index) and table.dtypes.equals(usual.dtypes)
+
+
+def test_metrics_of_no_runs_are_nan_without_a_warning():
+    y, proba = np.array([], dtype=int), np.empty((0, 4))
+    assert np.isnan([mm.rps(y, proba), mm.mse_score(y, proba), mm.rmse_score(y, proba)]).all()
+    x, captured = mm.cap_curve(y > 1, proba[:, 1])
+    assert np.isnan(x).tolist() == np.isnan(captured).tolist() == [True]
+
+
 def test_same_prediction_for_every_run_ranks_nothing():
     y, _ = graded_runs(1001)
     m = mm.all_metrics(y, np.tile([0.231, 0.361, 0.299, 0.109], (1001, 1)))   # the class-prior baseline

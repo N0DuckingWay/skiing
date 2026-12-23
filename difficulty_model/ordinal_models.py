@@ -35,7 +35,6 @@ Typical usage example:
 from __future__ import annotations
 
 import itertools
-import warnings
 
 import numpy as np
 import pandas as pd
@@ -47,7 +46,6 @@ from sklearn.base import BaseEstimator, ClassifierMixin, OneToOneFeatureMixin, T
 from sklearn.compose import ColumnTransformer
 from sklearn.dummy import DummyClassifier
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.exceptions import ConvergenceWarning
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import log_loss
@@ -55,7 +53,6 @@ from sklearn.model_selection import GroupShuffleSplit
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, OrdinalEncoder, SplineTransformer, StandardScaler
-from sklearn.utils import _safe_indexing
 from sklearn.utils.validation import validate_data
 from statsmodels.miscmodels.ordinal_model import OrderedModel
 from statsmodels.stats.sandwich_covariance import cov_cluster
@@ -106,7 +103,15 @@ class OrderedLogit(ProbabilityClassifier):
         self.distr = distr
 
     def fit(self, X, y) -> OrderedLogit:
-        """Find the coefficients by maximum likelihood. X must be numeric, without missing values."""
+        """Find the coefficients by maximum likelihood.
+
+        Args:
+            X: The predictors: numeric, without missing values.
+            y: The class of each row.
+
+        Returns:
+            This classifier. Look at converged_ before using it.
+        """
         X, y = validate_data(self, X, y)
         self.classes_ = np.unique(y)
         self.result_ = OrderedModel(y, X, distr=self.distr).fit(method="bfgs", maxiter=mc.LOGIT_MAX_ITER, disp=0)
@@ -242,15 +247,16 @@ class GroupedEarlyStopping(ProbabilityClassifier):
         """Fit the estimator.
 
         Args:
-            X: The predictors.
-            y: The class of each row.
+            X: The predictors, a DataFrame.
+            y: The class of each row, a number.
             groups: Group of each row. Not used with n_trees_fixed.
 
         Returns:
             This classifier.
 
         Raises:
-            ValueError: Neither groups nor n_trees_fixed is given.
+            ValueError: Neither groups nor n_trees_fixed is given, or every row of some class is in
+                the groups kept out, so the model would never learn that the class exists.
         """
         y = np.asarray(y)
         self.estimator_ = clone(self.estimator)
@@ -262,8 +268,11 @@ class GroupedEarlyStopping(ProbabilityClassifier):
         elif groups is not None:
             split = GroupShuffleSplit(n_splits=1, test_size=self.valid_share, random_state=self.seed)
             train, valid = next(split.split(X, y, np.asarray(groups)))
-            self.estimator_.fit(_safe_indexing(X, train), y[train],
-                                eval_set=[(_safe_indexing(X, valid), y[valid])], verbose=False)
+            unseen = np.setdiff1d(y, y[train])
+            if len(unseen):
+                raise ValueError(f"no row of class {', '.join(f'{k:g}' for k in unseen)} is left to fit on: all are in "
+                                 "the groups kept out for early stopping")
+            self.estimator_.fit(X.iloc[train], y[train], eval_set=[(X.iloc[valid], y[valid])], verbose=False)
             self.best_iteration_ = self.estimator_.best_iteration
         else:
             raise ValueError("early stopping needs the groups of the rows; give groups to fit, or set n_trees_fixed")
@@ -274,6 +283,31 @@ class GroupedEarlyStopping(ProbabilityClassifier):
         """Probability of each class: (n, K) array."""
         proba = self.estimator_.predict_proba(X).astype(float)
         return proba / proba.sum(axis=1, keepdims=True)         # XGBoost's 32-bit numbers don't add up to exactly 1
+
+
+class SilentMLPClassifier(MLPClassifier):
+    """scikit-learn's neural network, without its warning that it learned for max_iter rounds (F6).
+
+    How long the network learns is one of its settings, so reaching the end is no failure. n_iter_
+    still tells whether it did. A filter in the warnings module could hide the warning too, but not
+    while models are fitted on several threads: all threads share the filters, and scikit-learn swaps
+    them during every fit. For the solvers "adam" (the default) and "sgd" with a fixed learning rate.
+    """
+
+    def _update_no_improvement_count(self, *args, **kwargs) -> None:
+        """Note after each round whether the loss still falls; after the last one, say that it does not.
+
+        The training then ends as it does when the loss stops falling, just before scikit-learn would
+        warn. The network is the same: nothing is learned after the last round. This method is
+        private to scikit-learn. If a later version drops it, the warning comes back and no more.
+
+        Args:
+            *args: What scikit-learn passes on.
+            **kwargs: The same.
+        """
+        super()._update_no_improvement_count(*args, **kwargs)
+        if self.n_iter_ == self.max_iter:
+            self._no_improvement_count = self.n_iter_no_change + 1
 
 
 def fix_trees(booster: XGBClassifier, n_trees: int) -> XGBClassifier:
@@ -368,7 +402,16 @@ def is_positive(values):
 
 
 def linear_step(key: str) -> TransformerMixin:
-    """Transformer for one of the spec keys in LINEAR_STEPS."""
+    """Make the transformer for one way of changing a number.
+
+    Args:
+        key: One of the spec keys in LINEAR_STEPS.
+
+    Returns:
+        An unfitted transformer: log(1 + x) for "log", x / 100 for "share", 1.0 or 0.0 for x > 0
+        for "indicator", or the curve of SPLINE_SETTINGS for "spline", which makes several columns
+        of one. The others keep the column's name.
+    """
     if key == "spline":
         return SplineTransformer(**mc.SPLINE_SETTINGS)
     return FunctionTransformer({"log": np.log1p, "share": percent_to_share, "indicator": is_positive}[key],
@@ -381,9 +424,11 @@ def linear_preprocessor(entry: dict) -> ColumnTransformer:
     A numeric column goes through these steps, in this order: caps (Clipper), median for missing
     values (no column says where; ctx_missing already does for block G), log(1 + x) if it is
     listed in log, division by 100 if in share, x > 0 if in indicator, a curve of five columns if
-    in spline, and scaling to mean 0 and standard deviation 1. A categorical column becomes one
-    0/1 column per category but the first, so that they don't add up to a constant; a category
-    that no training run has counts as the first (with a warning).
+    in spline, and scaling to mean 0 and standard deviation 1. A column in indicator starts at
+    x > 0, and a missing value counts as not above 0: the caps would turn a column that is above 0
+    in very few runs into all zeros. A categorical column becomes one 0/1 column per category but
+    the first, so that they don't add up to a constant; a category that no training run has counts
+    as the first (with a warning).
 
     Args:
         entry: One predictor list of feature_spec.json ("columns", "log", "share", ...).
@@ -395,13 +440,16 @@ def linear_preprocessor(entry: dict) -> ColumnTransformer:
         the order differs from that of entry["columns"].
     """
     numeric = [c for c in entry["columns"] if c not in entry["categorical"]]
-    steps = {c: tuple(key for key in LINEAR_STEPS if c in entry[key]) for c in numeric}
-    transformers = [
-        ("_".join(keys) or "plain",
-         make_pipeline(Clipper(), SimpleImputer(strategy="median", keep_empty_features=True),
-                       *(linear_step(key) for key in keys), StandardScaler()),
-         [c for c in numeric if steps[c] == keys])
-        for keys in dict.fromkeys(steps.values())]
+    steps = {}
+    for c in numeric:
+        keys = tuple(key for key in LINEAR_STEPS if c in entry[key])
+        steps[c] = keys[keys.index("indicator"):] if "indicator" in keys else keys
+    transformers = []
+    for keys in dict.fromkeys(steps.values()):
+        first = [] if "indicator" in keys else [Clipper(), SimpleImputer(strategy="median", keep_empty_features=True)]
+        transformers.append(("_".join(keys) or "plain",
+                             make_pipeline(*first, *(linear_step(key) for key in keys), StandardScaler()),
+                             [c for c in numeric if steps[c] == keys]))
     encoder = OneHotEncoder(drop="first", handle_unknown="ignore", sparse_output=False)
     return ColumnTransformer([*transformers, ("categorical", encoder, list(entry["categorical"]))],
                              verbose_feature_names_out=False).set_output(transform="pandas")
@@ -456,7 +504,7 @@ def build_model(family: str, params: dict, spec: dict, n_trees: int | list[int] 
     elif family == "F3":
         model = RandomForestClassifier(n_jobs=1, random_state=mc.SEED, **params)
     elif family == "F6":
-        model = MLPClassifier(early_stopping=False, random_state=mc.SEED, **params)     # its own would split groups
+        model = SilentMLPClassifier(early_stopping=False, random_state=mc.SEED, **params)   # its own would split groups
     else:
         model = XGBClassifier(tree_method="hist", n_jobs=1, random_state=mc.SEED, **params)
         if family == "F5":
@@ -480,10 +528,7 @@ def fit_model(model, X, y, groups):
     """
     last, prefix = (model[-1], f"{model.steps[-1][0]}__") if isinstance(model, Pipeline) else (model, "")
     extra = {f"{prefix}groups": groups} if isinstance(last, GroupedEarlyStopping) else {}
-    with warnings.catch_warnings():
-        # How long the neural network learns (max_iter) is one of its settings, so reaching the end is no failure.
-        warnings.filterwarnings("ignore", message="Stochastic Optimizer: Maximum iterations", category=ConvergenceWarning)
-        return model.fit(X, y, **extra)
+    return model.fit(X, y, **extra)
 
 
 # ---------------------------------------------------------------- the assumption behind F1
@@ -492,7 +537,9 @@ def proportional_odds_check(X: pd.DataFrame, y, groups) -> pd.DataFrame:
     """Check whether each predictor matters equally at every threshold, as the ordered logit assumes.
 
     Fits a plain logit with all predictors for each question "harder than class k?" and compares
-    the slopes a predictor gets.
+    the slopes a predictor gets. The slopes come from the same runs, so they are correlated. The
+    standard error of the gap between two of them ignores that, which makes it somewhat too large:
+    a small violation can be missed.
 
     Args:
         X: The predictors as F1 sees them (model[:-1].transform(runs)): numeric, without missing

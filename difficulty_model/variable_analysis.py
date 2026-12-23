@@ -78,9 +78,9 @@ def name_bins(x: pd.Series, number: np.ndarray) -> pd.Series:
         The name of each value's bin, as an ordered categorical with the index of x: "12.3 to
         15.1" (lowest and highest value), "2" for a bin with one value, "zero" for one with
         nothing but zeros, "missing". The categories run from low to high values, "missing" last.
-        Numbers have three digits, or as many as it takes to tell the bins apart.
+        Numbers have three digits, or as many as it takes to tell the bins apart. -0.0 is 0.
     """
-    value = pd.Series(x.to_numpy(dtype=float))
+    value = pd.Series(x.to_numpy(dtype=float)) + 0.0            # turns -0.0 into 0.0, which would be written "-0"
     ranges = value.groupby(number).agg(["min", "max", "mean"]).sort_values("mean")
     for digits in itertools.count(3):
         ends = [[np.format_float_positional(end, precision=digits, fractional=False, trim="-") for end in pair]
@@ -121,7 +121,16 @@ def base_bins(x: pd.Series) -> pd.Series:
 
 
 def class_counts(bins: pd.Series, y: np.ndarray) -> pd.DataFrame:
-    """Count the runs of each class in each bin: one row per bin, in order, and one column per class."""
+    """Count the runs of each class in each bin.
+
+    Args:
+        bins: The bin of each run, from base_bins or name_bins.
+        y: Class of each run.
+
+    Returns:
+        The counts: one row per bin, in the order of the bins, and one column per class in CLASSES
+        (0 where a class has no runs).
+    """
     return pd.crosstab(bins.array, np.asarray(y)).reindex(columns=CLASSES, fill_value=0)
 
 
@@ -156,7 +165,17 @@ def spearman(a, b) -> float:
 
 
 def univariate_ar(x: pd.Series, y: np.ndarray) -> float:
-    """Accuracy ratio of one numeric variable as a ranking of the runs, without those where it is missing."""
+    """Measure how well one numeric variable alone ranks the runs by difficulty.
+
+    Args:
+        x: The values. Runs where it is missing are left out.
+        y: Class of each run.
+
+    Returns:
+        The accuracy ratio (model_metrics.accuracy_ratio): 1 when every harder run has the higher
+        value, 0 for no ranking, -1 when every harder run has the lower one. NaN when the runs
+        that are left all have the same class.
+    """
     found = x.notna().to_numpy()
     return mm.accuracy_ratio(np.asarray(y)[found], x.to_numpy(dtype=float)[found])
 
@@ -367,32 +386,45 @@ def vif_prune(df: pd.DataFrame, columns: list[str], limit: float = mc.VIF_LIMIT,
         columns: The variables, numbers only.
         limit: Variables are dropped one at a time until every VIF is under this.
         protected: A variable that stays however high its VIF is: the others give way until its
-            VIF is under the limit too. A constant can't be protected, as its VIF never falls.
+            VIF is under the limit too. While any other is over the limit, the one of them with the
+            highest VIF goes. When only the protected one is, the variable goes whose removal lowers
+            its VIF most, so that one that has nothing to do with it stays. A constant can't be
+            protected, as its VIF never falls.
 
     Returns:
         A (kept, log) tuple. kept lists the variables that stay, in the order given. log has one
         row per variable: variable, vif (when it was dropped, or at the end), decision ("kept" or
         "dropped") and reason (empty when kept). The dropped ones come first, in order. A variable
         may be dropped with a VIF under the limit to lower that of the protected one; its reason
-        says so.
+        says so, with that VIF before and after.
     """
     values = df[columns].astype(float)
     values = values.fillna(values.median())
     constant = values.columns[values.nunique() == 1]
     kept, log = list(columns), []
-    while kept:
-        design = add_constant(values[kept].to_numpy(), has_constant="add")      # column 0; without it VIFs mean nothing
+
+    def vif_among(variable: str, together: list[str]) -> float:
+        """VIF of one variable among those it is used together with (itself included)."""
+        if variable in constant:
+            return np.inf                                           # the regression can't tell: it has no variance
+        design = add_constant(values[together].to_numpy(), has_constant="add")  # column 0; without it VIFs mean nothing
         with np.errstate(divide="ignore", invalid="ignore"):        # an R^2 of exactly 1
-            vif = pd.Series([variance_inflation_factor(design, i) for i in range(1, len(kept) + 1)], index=kept)
-        vif[vif.index.isin(constant)] = np.inf                      # the regression can't tell: it has no variance
+            return variance_inflation_factor(design, together.index(variable) + 1)
+
+    while kept:
+        vif = pd.Series({c: vif_among(c, kept) for c in kept})
         if vif.max() < limit:
             log += [{"variable": c, "vif": vif[c], "decision": "kept", "reason": ""} for c in kept]
             break
-        worst = vif[(vif.index != protected) | vif.index.isin(constant)].idxmax()
-        kept.remove(worst)
+        others = vif[(vif.index != protected) | vif.index.isin(constant)]
+        worst = others.idxmax()
         reason = f"VIF {vif[worst]:.3g}"
-        if vif[worst] < limit:
-            reason += f", gives way to {protected} (VIF {vif[protected]:.3g})"
+        if vif[worst] < limit:                                      # only the protected one is over the limit
+            after = pd.Series({c: vif_among(protected, [k for k in kept if k != c]) for c in others.index})
+            worst = after.idxmin()
+            reason = (f"VIF {vif[worst]:.3g}, but dropping it lowers the VIF of {protected} most, from "
+                      f"{vif[protected]:.3g} to {after[worst]:.3g}")
+        kept.remove(worst)
         log.append({"variable": worst, "vif": vif[worst], "decision": "dropped", "reason": reason})
     return kept, pd.DataFrame(log, columns=["variable", "vif", "decision", "reason"])
 
@@ -424,7 +456,16 @@ def stage_log(name: str, stage: str, columns: list[str], dropped: dict[str, str]
 
 
 def indicator_columns(df: pd.DataFrame, columns: list[str]) -> list[str]:
-    """The numeric variables among columns that are never negative and mostly 0 (INDICATOR_ZERO_SHARE of the values)."""
+    """Find the variables a linear model should see as "above 0 or not".
+
+    Args:
+        df: The development runs.
+        columns: The variables to look at, numbers or text.
+
+    Returns:
+        The numeric ones among columns that are never negative and are 0 for at least
+        INDICATOR_ZERO_SHARE of the runs where they are not missing, in the order given.
+    """
     return [c for c in columns if is_numeric_dtype(df[c]) and df[c].min() >= 0
             and (df[c].dropna() == 0).mean() >= mc.INDICATOR_ZERO_SHARE]
 
