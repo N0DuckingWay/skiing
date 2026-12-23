@@ -87,7 +87,7 @@ Applied in this order. A run is dropped by the first drop rule that matches, whe
 | R08 | has less than 5 m of vertical | Flag `flat` |
 | R09 | has heights from two height datums | Dropped |
 | R10 | is steeper than 55 degrees over half its length | Dropped |
-| R11 | lies within 5 m of a longer run of its group for 90% of its length (for runs under 20 m: within a quarter of their length) | Dropped; the longer run stays |
+| R11 | lies within 5 m of a longer run of its group for 90% of its length (for runs under 20 m: within a quarter of their length). A longer run that a rule above dropped does not count | Dropped; the longer run stays |
 | R12 | is drawn uphill | Flag `drawn_uphill` |
 | R13 | has a grade over 100% | Flag `steep_flag` |
 | R14 | has heights from 10 m or 30 m data | Flag `dem_coarse` |
