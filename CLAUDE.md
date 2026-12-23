@@ -58,7 +58,7 @@ difficulty_model/              run difficulty model (roadmap stage 2), being bui
   clean_dataset.py             difficulty_dataset.csv -> difficulty_model_data.csv: cleaning rules, flags, test sets, cross-validation folds
   model_metrics.py             every metric of the models (all_metrics, HEADLINE_METRICS), tables, curves, bootstrap over whole groups (no file access)
   ordinal_models.py            the models: three baselines and six families as scikit-learn pipelines (build_model); fit them with fit_model, which hands on the groups for early stopping (no file access)
-  variable_analysis.py         describes each candidate predictor against the rating (bins, information value, accuracy ratio) and drops weak or repeated ones: selection_funnel gives the predictor lists of feature_spec.json and a log with the reasons (no file access)
+  variable_analysis.py         describes each candidate predictor against the rating (bins, information value, accuracy ratio) and drops weak or repeated ones: selection_funnel gives the predictor lists of feature_spec.json and a log with the reasons; for linear models the strongest variable is never dropped for its VIF, the others give way (no file access)
   tests/                       pytest suite (model_config, sample_features, run_groups, build_dataset, clean_dataset, model_metrics, ordinal_models, variable_analysis); conftest.py holds the made-up dataset later tests share
 scripts/check_claude_md.sh     Stop-hook helper (CLAUDE.md freshness reminder)
 .github/workflows/             ci.yml, claude.yml, claude-code-review.yml

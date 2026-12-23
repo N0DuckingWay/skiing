@@ -266,6 +266,62 @@ def test_vif_prune_with_gaps_constants_and_sums(toy):
     assert none == [] and empty.empty and "vif" in empty
 
 
+def test_vif_prune_never_drops_the_protected_variable(toy):
+    """The total has the highest VIF of the three, so it is the first to go unless it is protected."""
+    df = toy.assign(total=toy["sig"] + toy["noise"] + 0.5 * toy["gappy"].fillna(0))
+    cols = ["sig", "noise", "total"]
+    assert va.vif_prune(df, cols)[0] == ["sig", "noise"]
+    kept, log = va.vif_prune(df, cols, protected="total")
+    log = log.set_index("variable")
+    assert "total" in kept and len(kept) == 2 and (log.loc[kept, "vif"] < mc.VIF_LIMIT).all()
+    assert log["decision"].tolist() == ["dropped", "kept", "kept"]
+
+
+def test_vif_prune_lowers_the_vif_of_the_protected_variable_too(toy):
+    """Each of the six parts is under the limit; only their sum is over it. The log says whom a part gives way to."""
+    parts = pd.DataFrame(np.random.default_rng(1).normal(size=(len(toy), 6))).add_prefix("part_")
+    df = parts.assign(total=parts.sum(axis=1) + toy["noise"])
+    first = va.vif_prune(df, list(df), limit=100)[1].set_index("variable")["vif"]
+    assert first.drop("total").max() < mc.VIF_LIMIT < first["total"]
+    kept, log = va.vif_prune(df, list(df), protected="total")
+    log = log.set_index("variable")
+    assert "total" in kept and (log.loc[kept, "vif"] < mc.VIF_LIMIT).all() and len(kept) < len(df.columns)
+    dropped = log[log["decision"] == "dropped"]
+    assert (dropped["vif"] < mc.VIF_LIMIT).all() and dropped["reason"].str.contains("total").all()
+
+
+def test_vif_prune_does_not_protect_a_constant(toy):
+    """Nothing the others do brings its VIF down, so protecting it would empty the list."""
+    kept, log = va.vif_prune(toy, ["sig", "const", "noise"], protected="const")
+    assert kept == ["sig", "noise"] and log["variable"][0] == "const"
+
+
+def test_linear_redundancy_keeps_the_strongest_variable(toy):
+    """What clusters and VIF did to steepness: the strongest variable speaks for its cluster, then goes itself.
+
+    Four things make a run steep. None is close enough to p90_grade_pct to be in its cluster, but
+    together they give it away.
+    """
+    rng = np.random.default_rng(2)
+    parts = pd.DataFrame(rng.normal(size=(len(toy), 4))).add_prefix("part_")
+    steep = parts.sum(axis=1) + rng.normal(0, 0.45, len(toy))
+    df = parts.assign(p90_grade_pct=steep, slope_p90_deg=steep + rng.normal(0, 0.3, len(toy)),
+                      slope_mean_deg=steep + rng.normal(0, 0.4, len(toy)))
+    y = pd.qcut(steep + rng.normal(0, 1, len(toy)), 4, labels=False)
+    table = va.bivariate_table(df, y, list(df))
+    assert table.set_index("variable")["iv_mean"].idxmax() == "p90_grade_pct"
+    leads = [*parts, "p90_grade_pct"]
+    assert va.vif_prune(df, leads)[0] == list(parts)                # what happens when nothing is protected
+
+    kept, log = va.linear_redundancy(df, y, list(df), table, indicator=[], categorical=[])
+    log = log.set_index("variable")
+    assert "p90_grade_pct" in kept and len(kept) == 4 and (log.loc[kept, "vif"] < mc.VIF_LIMIT).all()
+    covered = log["reason"].str.contains("cluster")
+    assert set(log.index[covered]) == {"slope_p90_deg", "slope_mean_deg"}
+    assert log.loc[covered, "reason"].str.contains("p90_grade_pct").all()       # and that one is in the list
+    assert log.loc[list(set(parts) - set(kept)), "reason"].str.contains("VIF").all()
+
+
 def test_linear_redundancy_accepts_text_and_gappy_columns(toy):
     cols = ["sig", "sig2", "rare", "grade", "gappy"]
     table = va.bivariate_table(toy, toy["y"], cols)

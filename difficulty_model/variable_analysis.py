@@ -327,6 +327,20 @@ def correlation_clusters(df: pd.DataFrame, columns: list[str], threshold: float)
     return pd.Series(fcluster(tree, 1 - threshold, criterion="distance"), index=columns)
 
 
+def strongest_first(columns: Sequence[str], iv: pd.Series) -> list[str]:
+    """Sort variables by how much each says about the difficulty.
+
+    Args:
+        columns: The variables.
+        iv: iv_mean of each variable, by name.
+
+    Returns:
+        The variables, the highest iv_mean first. Of several with the same (to six decimals), an
+        "over" column of the pipeline's steepness bands comes first, then the order given.
+    """
+    return sorted(columns, key=lambda c: (-round(iv[c], 6), c not in mc.OVER_BAND_COLUMNS))
+
+
 def cluster_keepers(clusters: pd.Series, iv: pd.Series) -> pd.Series:
     """Choose the variable each cluster keeps.
 
@@ -335,17 +349,14 @@ def cluster_keepers(clusters: pd.Series, iv: pd.Series) -> pd.Series:
         iv: iv_mean of each variable, by name.
 
     Returns:
-        For each variable the one its cluster keeps: that with the highest iv_mean. If several
-        have the same (to six decimals), an "over" column of the pipeline's steepness bands wins,
-        then the first.
+        For each variable the one its cluster keeps: the first of its members in strongest_first.
     """
-    order = sorted(clusters.index, key=lambda c: (-round(iv[c], 6), c not in mc.OVER_BAND_COLUMNS))
-    best = clusters[order].drop_duplicates()
+    best = clusters[strongest_first(clusters.index, iv)].drop_duplicates()
     return clusters.map(dict(zip(best, best.index)))
 
 
-def vif_prune(df: pd.DataFrame, columns: list[str],
-              limit: float = mc.VIF_LIMIT) -> tuple[list[str], pd.DataFrame]:
+def vif_prune(df: pd.DataFrame, columns: list[str], limit: float = mc.VIF_LIMIT,
+              protected: str | None = None) -> tuple[list[str], pd.DataFrame]:
     """Drop variables that the others predict together, the worst first.
 
     The variance inflation factor (VIF) of a variable is 1 / (1 - R^2) of a linear regression on
@@ -355,11 +366,15 @@ def vif_prune(df: pd.DataFrame, columns: list[str],
         df: The runs. Missing values count as the variable's median.
         columns: The variables, numbers only.
         limit: Variables are dropped one at a time until every VIF is under this.
+        protected: A variable that stays however high its VIF is: the others give way until its
+            VIF is under the limit too. A constant can't be protected, as its VIF never falls.
 
     Returns:
         A (kept, log) tuple. kept lists the variables that stay, in the order given. log has one
         row per variable: variable, vif (when it was dropped, or at the end), decision ("kept" or
-        "dropped") and reason (empty when kept). The dropped ones come first, in order.
+        "dropped") and reason (empty when kept). The dropped ones come first, in order. A variable
+        may be dropped with a VIF under the limit to lower that of the protected one; its reason
+        says so.
     """
     values = df[columns].astype(float)
     values = values.fillna(values.median())
@@ -373,9 +388,12 @@ def vif_prune(df: pd.DataFrame, columns: list[str],
         if vif.max() < limit:
             log += [{"variable": c, "vif": vif[c], "decision": "kept", "reason": ""} for c in kept]
             break
-        worst = vif.idxmax()
+        worst = vif[(vif.index != protected) | vif.index.isin(constant)].idxmax()
         kept.remove(worst)
-        log.append({"variable": worst, "vif": vif[worst], "decision": "dropped", "reason": f"VIF {vif[worst]:.3g}"})
+        reason = f"VIF {vif[worst]:.3g}"
+        if vif[worst] < limit:
+            reason += f", gives way to {protected} (VIF {vif[protected]:.3g})"
+        log.append({"variable": worst, "vif": vif[worst], "decision": "dropped", "reason": reason})
     return kept, pd.DataFrame(log, columns=["variable", "vif", "decision", "reason"])
 
 
@@ -445,7 +463,9 @@ def linear_redundancy(df: pd.DataFrame, y: np.ndarray, columns: list[str], table
     Drops, in this order: variables linear models never use (LINEAR_EXCLUDE); those the
     difficulty does not rise or fall with steadily, or that go against their expected sign; all
     but one of each cluster that correlates at LINEAR_CLUSTER_RHO; and what vif_prune drops.
-    Excluded variables go first so that they can't take the place of one that may be used.
+    Excluded variables go first so that they can't take the place of one that may be used. The
+    strongest variable left after the clusters is protected from vif_prune: the others together often
+    explain it best, and then it would be the first to go, and its whole cluster with it.
 
     Args:
         df: The development runs.
@@ -475,7 +495,9 @@ def linear_redundancy(df: pd.DataFrame, y: np.ndarray, columns: list[str], table
     clusters = correlation_clusters(seen, [c for c in numeric if c not in dropped], mc.LINEAR_CLUSTER_RHO)
     keeper = cluster_keepers(clusters, facts["iv_mean"])
     dropped |= {c: f"in a cluster with {keeper[c]}" for c in keeper.index if keeper[c] != c}
-    kept, vif_log = vif_prune(seen, [c for c in keeper.index if keeper[c] == c])
+    leads = [c for c in keeper.index if keeper[c] == c]
+    strongest = next(iter(strongest_first(leads, facts["iv_mean"])), None)
+    kept, vif_log = vif_prune(seen, leads, protected=strongest)
     vif = vif_log.set_index("variable")
     dropped |= {c: vif.loc[c, "reason"] for c in vif.index if c not in kept}
     log = stage_log("linear", "redundancy", columns, dropped, clusters, vif["vif"])
