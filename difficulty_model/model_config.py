@@ -1,0 +1,202 @@
+"""Every setting of the run difficulty model: seeds, target classes, predictor lists, limits.
+
+The other modules and scripts of this package read their constants from here, so a change to
+a setting is made once and noticed everywhere: config_hash() covers every upper-case constant
+in this file, and the scripts store it in their manifests to tell whether results are current.
+
+Constants must be plain Python values (numbers, text, None, and lists, tuples, sets or dicts
+of them), because the hash is taken from their JSON form.
+
+Typical usage example:
+
+    import model_config as mc
+    label, action = mc.normalize_label("Intermediate ")    # ("intermediate", "repaired")
+    y = mc.TARGET_MAP[label]                               # 1
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+
+import pandas as pd
+
+# ---------------------------------------------------------------- seeds and budgets
+
+SEED = 20261223             # base random seed; also the first seed tried for the test split
+CV_SEEDS = (101, 202, 303)  # first seed tried for each repeat of the development folds
+N_FOLDS = 5                 # folds per repeat; the out-of-resort test set is one fold of such a split
+BOOTSTRAP_DRAWS = 1000      # bootstrap draws (of whole groups) behind every 95% interval
+JOBS = 10                   # default number of parallel threads (--jobs)
+
+# ---------------------------------------------------------------- target
+
+CLASS_NAMES = ("easy", "intermediate", "advanced", "expert")  # the four target classes; position = y
+TARGET_MAP = {"novice": 0, "easy": 0, "intermediate": 1, "advanced": 2, "expert": 3, "extreme": 3}  # OSM label -> y
+TARGET6_ORDER = ("novice", "easy", "intermediate", "advanced", "expert", "extreme")  # easiest first; position = y6
+SCORE_ONLY_LABELS = ("freeride",)       # real labels off the scale: runs are scored, never fitted or tested
+LABEL_KEY_PATTERN = r"difficulty|colou?r|symbol"  # tag keys that give the rating away; never a predictor
+LIFECYCLE_PREFIXES = ("abandoned", "disused", "proposed", "razed", "removed")  # tag prefixes of runs that aren't in use
+
+# ---------------------------------------------------------------- run rules
+
+VERY_SHORT_M = 50           # runs shorter than this are flagged very_short (kept)
+FLAT_VERTICAL_M = 5         # runs with less vertical than this are flagged flat (kept)
+MIN_SLOPE_SAMPLES = 5       # runs with fewer slope samples are dropped: too few points to describe the slope
+IN_RESORT_SHARE = 0.15      # share of the trails outside the out-of-resort test set held out as the in-resort one
+GROUP_LINK_M = 2000         # runs with a start, middle or end point this close belong to one group
+MIN_GROUP_RUNS = 8          # groups with fewer runs get no local-context values (block G), only ctx_missing
+
+# ---------------------------------------------------------------- predictors
+
+RANGE_BAND_COLUMNS = [f"{kind}_{band}_pct" for kind in ("slope", "along")   # share of length in each steepness band
+                      for band in ("10_20", "20_30", "30_40", "40_50", "50_90")]
+OVER_BAND_COLUMNS = [f"{kind}_over_{deg}_pct" for kind in ("slope", "along")  # share of length at or above each angle
+                     for deg in (20, 30, 40)]
+SURROUNDING_TYPES = ("forest", "scrub", "grassland", "rock", "glacier", "wetland", "terrain_park", "cliff",
+                     "water")  # run_features types with an inside and a near share (ski_area is left out)
+NAME_KEYWORDS = {  # flag -> words that set it when one is a whole word of the run's name (case ignored)
+    "name_glade": ("glade", "glades", "trees", "woods"),
+    "name_chute": ("chute", "couloir", "gully", "bowl", "cliff", "face", "headwall"),
+    "name_easy": ("bunny", "magic", "carpet", "learning", "beginner", "school", "easy", "meadow"),
+    "name_way": ("way", "road", "traverse", "catwalk", "runout", "connector", "access"),
+    "name_park": ("park", "pipe"),
+}
+
+# Candidate predictors by block. A model may use blocks A-I only; X1 and X2 are diagnostics.
+BLOCKS: dict[str, list[str]] = {
+    # Slope summary.
+    "A": ["slope_mean_deg", "slope_p90_deg", "slope_max_deg", "cross_p90_deg", "max_grade_pct", "p90_grade_pct",
+          "avg_grade_pct"],
+    # Steepness bands: the pipeline's sixteen columns and four derived ones.
+    "B": RANGE_BAND_COLUMNS + OVER_BAND_COLUMNS + ["slope_0_10_pct", "slope_over_10_pct", "along_under_10_pct",
+                                                   "along_over_10_pct"],
+    # From the per-metre samples, weighted by length.
+    "C": ["slope_p50_deg", "slope_p75_deg", "slope_p95_deg", "slope_p99_deg", "slope_sd_deg",
+          "along_p50_deg", "along_p90_deg", "fall_line_ratio", "traverse_pct", "flat_pct", "uphill_pct",
+          "steepest_50m_deg", "steepest_100m_deg", "steepest_200m_deg", "steepest_100m_along_deg",
+          "longest_over_25_m", "longest_over_30_m", "len_over_30_m", "cross_mean_abs_deg"],
+    # Size and shape.
+    "D": ["length_m", "vertical_m", "descent_m", "ascent_share", "sinuosity", "n_parts"],
+    # Surroundings.
+    "E": [f"{name}_{role}_pct" for name in SURROUNDING_TYPES for role in ("inside", "near")]
+         + ["lift_near_pct", "other_run_near_pct", "road_path_near_pct", "unmapped_pct", "forest_total_pct"],
+    # OSM tags (used only if they improve the models).
+    "F": ["gladed", "grooming_cat", "lit", "oneway", "is_road"],
+    # Local context: the group, then the run within its group (used only if they improve the models).
+    "G": ["grp_n_runs", "grp_vertical_m", "grp_slope_p90_median", "grp_slope_p90_iqr",
+          "slope_p90_grp_rank", "slope_p90_grp_z", "steepest_100m_grp_rank", "length_grp_rank", "vertical_grp_rank",
+          "ele_top_rel", "ctx_missing"],
+    # Measurement quality.
+    "H": ["dem_coarse"],
+    # Aspect.
+    "I": ["northness", "eastness", "aspect_spread"],
+    # Diagnostics only: geography and name keywords.
+    "X1": ["lat", "lon", "country"],
+    "X2": list(NAME_KEYWORDS),
+}
+ALLOWLIST = [c for block, columns in BLOCKS.items() if not block.startswith("X") for c in columns]  # models use only these
+LINEAR_EXCLUDE = RANGE_BAND_COLUMNS + ["slope_0_10_pct", "along_under_10_pct"]  # linear models use the "over" shares
+NEVER_COLUMNS = {"name", "resort", "lat", "lon", "country", "feature_id", "osm_key", "group_id", "merge_conflicts",
+                 "merged_ids", "merged_count", "y", "y6", "difficulty_raw", "drop_m", "ele_start", "ele_end",
+                 "heading_reversed", "ascent_m"}  # identifiers, labels, and figures that depend on drawing direction
+MONOTONE_UP = (  # steepness predictors: more of one must never lower the predicted difficulty
+    [c for c in BLOCKS["A"] if c != "cross_p90_deg"]
+    + [c for c in BLOCKS["B"] if "_over_" in c]
+    + [c for c in BLOCKS["C"] if c.startswith(("slope_", "along_", "steepest_", "longest_"))]
+    + ["slope_p90_grp_rank", "slope_p90_grp_z", "steepest_100m_grp_rank"])
+EXPECTED_SIGN = (  # +1 harder, -1 easier as the predictor grows; 0 = no expectation, never dropped for its sign
+    dict.fromkeys(ALLOWLIST, 0) | dict.fromkeys(MONOTONE_UP, 1)
+    | dict.fromkeys(("slope_0_10_pct", "along_under_10_pct", "flat_pct"), -1))
+
+# ---------------------------------------------------------------- model families
+
+# F1 proportional-odds logit, F2 multinomial logit, F3 random forest, F4 XGBoost, F5 cumulative
+# XGBoost, F6 neural network.
+FAMILY_SIMPLICITY = ("F1", "F2", "F3", "F5", "F4", "F6")    # simplest first
+# Which of two settings of a family is simpler: compare parameter by parameter in this order;
+# the first difference decides. +1 = the smaller value is simpler, -1 = the larger one is.
+COMPLEXITY: dict[str, dict[str, int]] = {
+    "F1": {},                                               # nothing to tune
+    "F2": {"C": 1, "l1_ratio": -1},
+    "F3": {"max_depth": 1, "min_samples_leaf": -1, "max_features": 1},
+    "F4": {"max_depth": 1, "min_child_weight": -1, "reg_lambda": -1, "gamma": -1},
+    "F5": {"max_depth": 1, "min_child_weight": -1, "reg_lambda": -1, "gamma": -1},
+    "F6": {"hidden_layer_sizes": 1, "alpha": -1, "max_iter": 1},
+}
+
+# ---------------------------------------------------------------- files
+
+TEXT_COLUMNS = ("osm_key", "feature_id", "group_id", "difficulty_raw",
+                "label_conflict_values")    # dataset columns always read as text, even when all digits or empty
+
+
+def normalize_label(raw: str | None) -> tuple[str | None, str]:
+    """Clean one raw difficulty value.
+
+    Case and surrounding spaces are ignored. A list ("easy;intermediate", also with commas)
+    becomes its hardest known value; freeride counts in a list only when no value on the
+    difficulty scale is there, and unknown entries are ignored.
+
+    Args:
+        raw: The piste:difficulty value as mapped, or None / NaN when there is none.
+
+    Returns:
+        A (label, action) tuple. label is a member of TARGET6_ORDER or SCORE_ONLY_LABELS, or
+        None. action is "ok" (label is raw unchanged), "repaired" (label differs from raw),
+        "unlabelled" (raw is empty; label is None) or "unknown" (no known value in raw;
+        label is None).
+    """
+    entries = [] if pd.isna(raw) else [e.strip().lower() for e in re.split("[;,]", raw) if e.strip()]
+    if not entries:
+        return None, "unlabelled"
+    for known in (*reversed(TARGET6_ORDER), *SCORE_ONLY_LABELS):
+        if known in entries:
+            return known, "ok" if known == raw else "repaired"
+    return None, "unknown"
+
+
+def config_hash() -> str:
+    """Hash every constant of this module, so that results made with other settings are noticed.
+
+    Constants are found by their upper-case names, so new ones are covered without a change
+    here. Dict entries are hashed in key order: swapping two entries of COMPLEXITY, whose
+    order matters, does not change the hash.
+
+    Returns:
+        The md5 of all names and values, as 32 hex digits. It is the same in every process.
+    """
+    constants = {name: value for name, value in globals().items() if name.isupper()}
+    # Sets have no fixed order (for text it differs in every process), so they are sorted first.
+    text = json.dumps(constants, sort_keys=True,
+                      default=lambda v: sorted(v) if isinstance(v, (set, frozenset)) else str(v))
+    return hashlib.md5(text.encode()).hexdigest()
+
+
+def model_dir(data_dir: Path, quick: bool = False) -> Path:
+    """Folder that holds the modeling outputs.
+
+    Args:
+        data_dir: The pipeline's data directory (--data-dir).
+        quick: Whether the outputs are those of a --quick (smoke test) run.
+
+    Returns:
+        <data_dir>/model, or <data_dir>/model/quick. The folder may not exist yet.
+    """
+    return data_dir / "model" / "quick" if quick else data_dir / "model"
+
+
+def read_table(path: Path) -> pd.DataFrame:
+    """Read a CSV of the modeling dataset.
+
+    Args:
+        path: A CSV with some or all of the dataset's columns.
+
+    Returns:
+        The table. Identifiers and labels (TEXT_COLUMNS) are text with NaN where the cell is
+        empty; every other column has the type pandas finds for the whole column.
+    """
+    # low_memory=False: types are found once per column, not once per chunk of rows.
+    return pd.read_csv(path, dtype=dict.fromkeys(TEXT_COLUMNS, str), low_memory=False)

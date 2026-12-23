@@ -32,7 +32,7 @@ This file must stay accurate. **Before finishing any task that changes the repo,
 ```
 README.md                      one-line title ("# skiing")
 CLAUDE.md                      this file
-osm_data/                      OSM data pipeline (all Python so far)
+osm_data/                      OSM data pipeline
   README.md                    detailed user docs for the pipeline (keep in sync)
   common.py                    shared helpers
   download_osm.py              download/update Geofabrik extracts
@@ -47,7 +47,11 @@ osm_data/                      OSM data pipeline (all Python so far)
   check_outputs.py             sanity checks on filter output
   tests/                       pytest suite (merge_features, download_dem, elevation, feature_ids, run_features)
   osmconf.ini                  GDAL OSM driver config (project copy)
-  data/                        GIT-IGNORED; multi-GB inputs and outputs
+  data/                        GIT-IGNORED; multi-GB inputs and outputs (modeling outputs go in data/model/)
+difficulty_model/              run difficulty model (roadmap stage 2), being built
+  README.md                    user docs: purpose, run order (keep in sync)
+  model_config.py              every setting: seeds, target classes, predictor lists, limits, config_hash()
+  tests/                       pytest suite (model_config)
 scripts/check_claude_md.sh     Stop-hook helper (CLAUDE.md freshness reminder)
 .github/workflows/             ci.yml, claude.yml, claude-code-review.yml
 .claude/settings.json          project hooks (Stop hook for CLAUDE.md freshness)
@@ -55,10 +59,10 @@ scripts/check_claude_md.sh     Stop-hook helper (CLAUDE.md freshness reminder)
 ```
 
 ## Environment
-- Python from the `coding-projects` conda env: geopandas, shapely, pyogrio, numpy, pyosmium (for `pyosmium-up-to-date` and relation member lists), scipy and rapidfuzz (`merge_features.py`), rasterio, pystac-client and exactextract (elevation steps), pytest. Install from conda-forge only: `conda install -n coding-projects --override-channels -c conda-forge --freeze-installed <pkg>`; mixing in `defaults` makes the solver hang for an hour.
+- Python from the `coding-projects` conda env: geopandas, shapely, pyogrio, numpy, pyosmium (for `pyosmium-up-to-date` and relation member lists), scipy and rapidfuzz (`merge_features.py`), rasterio, pystac-client and exactextract (elevation steps), pandas, scikit-learn, xgboost, statsmodels, joblib, plotly and jinja2 (`difficulty_model/`), pytest. Install from conda-forge only: `conda install -n coding-projects --override-channels -c conda-forge --freeze-installed <pkg>`; mixing in `defaults` makes the solver hang for an hour.
 - CLI tools: `osmium-tool` (`brew install osmium-tool`), GDAL (`ogr2ogr`), `curl`.
 - Database: Homebrew `postgresql@18` + `postgis`, running as a `brew services` service on localhost:5432 (trust auth, database `skiing`, data under `/opt/homebrew/var/postgresql@18`). Claude's command sandbox may block the connection.
-- Scripts import `common` directly, so run them as `python osm_data/<script>.py` (script dir is on `sys.path`).
+- Scripts import `common` directly, so run them as `python osm_data/<script>.py` (script dir is on `sys.path`). Modules in `difficulty_model/` import each other the same way and put `osm_data/` on `sys.path` to use its helpers, so module and test file names must be unique across the two folders.
 - **Data directory**: keep real data in the main checkout, not a git worktree, so worktree cleanup doesn't delete it:
   `/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data`. Always pass `--data-dir` explicitly when working from a worktree (default is `osm_data/data` beside the script).
 - Disk: ~32 GB kept, ~55 GB peak while filtering (72 GB with `--keep-work`). First download ~19 GB. DEM cells in `data/dem/` add 10.4 GB (23,114 cells; first download ~2 h 15 min, mostly slow USGS catalog queries and 1 h 45 min of range reads; LidarBC + DOGAMI added 23 min); `ski_elevation.gpkg` ~4.4 GB (3.5 GB of it `way_samples`, 16.9 M points; `elevation.py` takes ~13 min, ~2.7 GB RAM); `run_features.py` takes ~4 min, ~0.7 GB RAM, writes `run_features.gpkg` 27 MB + ~40 MB review files; the database grows to ~9.3 GB (`terrain.way_samples` ~6 GB with indexes; a load takes ~8 min).
@@ -183,10 +187,10 @@ Project copy of GDAL's OSM config: more closed-way polygon keys, ski and land-co
 - Scripts are re-runnable and idempotent: skip when output is newer than input; write via `tmp_` file then rename; clean intermediates.
 - Docs live next to code: update `osm_data/README.md` whenever behavior, flags or outputs change.
 - Never commit data (`*.osm.pbf`, `osm_data/data/`, indexes) or credentials (`proxyinfo.txt`).
-- Tests: `python -m pytest osm_data/tests` (merge_features, download_dem, elevation, feature_ids matching, run_features inside/near on synthetic shapes; the elevation tests use synthetic tilted-plane GeoTIFFs from `tests/dem_fixtures.py`, no network). `check_outputs.py` validates the filter outputs; cleaning steps and id changes are checked by hand through their review files. The database loading itself has no automated tests.
+- Tests: `python -m pytest osm_data/tests difficulty_model/tests`. `osm_data/tests` (merge_features, download_dem, elevation, feature_ids matching, run_features inside/near on synthetic shapes; the elevation tests use synthetic tilted-plane GeoTIFFs from `tests/dem_fixtures.py`, no network); `difficulty_model/tests` (label clean-up, predictor allowlist, config hash; no real data, no database). `check_outputs.py` validates the filter outputs; cleaning steps and id changes are checked by hand through their review files. The database loading itself has no automated tests.
 
 ## CI and GitHub
 - Default branch on GitHub (`N0DuckingWay/skiing`): `main`; open PRs against it. The repo setting "Automatically delete head branches" is on, so a PR's source branch is deleted on GitHub when it merges (local branches and worktrees are not touched). `ci.yml` runs on pushes to `main` and on PRs, with a size gate for PRs (PRs touching one file and 50 or fewer changed lines, clean merges of `main`, and workflow-only PRs skip).
-  - Lint: `ruff check --isolated --select E4,E9,F osm_data/` (syntax errors, import placement, pyflakes). Run the same locally before pushing.
-  - Test: only `python -m compileall -q osm_data`. The pytest suite in `osm_data/tests` is not run in CI yet; run it locally.
+  - Lint: `ruff check --isolated --select E4,E9,F osm_data/ difficulty_model/` (syntax errors, import placement, pyflakes). Run the same locally before pushing.
+  - Test: only `python -m compileall -q osm_data difficulty_model`. The pytest suites (`osm_data/tests`, `difficulty_model/tests`) are not run in CI yet; run them locally.
 - `claude.yml`: responds to `@claude` mentions on issues and PRs. `claude-code-review.yml`: automated PR review.
