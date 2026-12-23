@@ -2,6 +2,7 @@
 
 make_model_frame returns a small frame with the columns and the structure of
 difficulty_model_data.csv, so that training, evaluation and dashboard tests need no real data.
+SPEC and CANDS stand for the predictor lists and the three candidates where any will do.
 """
 
 import sys
@@ -31,6 +32,14 @@ SCORE_ONLY_ROWS = 60                                    # half of them without a
 LABEL_LIMITS = (10, 17, 23, 30, 36)                     # steepness at which the next harder rating starts
 WORDS = ("Ridge", "Glade", "Chute", "Meadow", "Way", "Park", "Main Street", "North Side")   # run names start with these
 SURFACE_ODDS = {"forest": 0.8, "scrub": 0.2, "grassland": 0.3}  # share of runs with some of it; other types: 0.05
+
+BASE = {"log": [], "share": [], "indicator": [], "spline": [], "categorical": [], "monotone": []}  # how no column is prepared
+SPEC = {"linear": BASE | {"columns": ["a", "b", "gappy", "cat"], "categorical": ["cat"], "spline": ["gappy"]},
+        "linear_full": BASE | {"columns": ["a", "b", "noise", "gappy", "cat"], "categorical": ["cat"]},
+        "tree": BASE | {"columns": ["a", "b", "noise", "gappy", "cat"], "categorical": ["cat"],
+                        "monotone": ["a"]}}             # a feature_spec.json for made-up columns
+CANDS = [{"slot": slot, "family": family, "params": {}, "n_trees": None, "temperature": None, "reason": "test"}
+         for slot, family in enumerate(("F1", "F4", "F5"), start=1)]    # the candidates of a candidates.json
 
 
 def make_model_frame(n: int = 600, groups: int = 30, seed: int = 0) -> pd.DataFrame:

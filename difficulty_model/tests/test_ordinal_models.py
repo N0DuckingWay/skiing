@@ -27,14 +27,11 @@ sys.path.insert(0, str(PACKAGE_DIR))
 
 import model_config as mc  # noqa: E402
 import ordinal_models as om  # noqa: E402
+from conftest import BASE, SPEC  # noqa: E402
 
 pytestmark = pytest.mark.filterwarnings("error")    # no family may warn about a fit that went well
 
 FAMILIES = ("B0", "B1", "B2", "F1", "F2", "F3", "F4", "F5", "F6")
-BASE = {"log": [], "share": [], "indicator": [], "spline": [], "categorical": [], "monotone": []}
-SPEC = {"linear": BASE | {"columns": ["a", "b", "gappy", "cat"], "categorical": ["cat"], "spline": ["gappy"]},
-        "linear_full": BASE | {"columns": ["a", "b", "noise", "gappy", "cat"], "categorical": ["cat"]},
-        "tree": BASE | {"columns": ["a", "b", "noise", "gappy", "cat"], "categorical": ["cat"], "monotone": ["a"]}}
 NUMBERS = ["a", "b", "noise"]
 FEW_TREES = {"F3": {"n_estimators": 20}, "F4": {"n_estimators": 40, "early_stopping_rounds": 5},
              "F5": {"n_estimators": 40, "early_stopping_rounds": 5}}     # enough where the quality does not matter
