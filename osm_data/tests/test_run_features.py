@@ -18,6 +18,7 @@ from shapely.geometry import LineString, Point, box
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import elevation as el  # noqa: E402
 import run_features as rf  # noqa: E402
 
 CRS = 32618
@@ -205,7 +206,8 @@ def test_build_table_shares_and_checks():
     run_rows = gpd.GeoDataFrame({
         "layer": ["lines"], "osm_key": ["w1"], "kind": ["run"], "measure": ["length"], "name": ["A"],
         "resort": [None], "gladed": [None], "length_2d_m": [800.0], "area_m2": [np.nan],
-        **{c: [None] for c in rf.ELEVATION_COLUMNS}}, geometry=[LineString([(0, 0), (1, 0)])], crs=4326)
+        **{c: [None] for c in rf.ELEVATION_COLUMNS}, "slope_over_30_pct": [12.5], "along_over_30_pct": [7.5]},
+        geometry=[LineString([(0, 0), (1, 0)])], crs=4326)
     res = rf.measure_batch(runs(("w1", LineString([(100, 200), (900, 200)]))),
                            features(forest("w9", box(0, 0, 1000, 500))))
     amounts = pd.DataFrame({"total": res.total, "n_samples": res.n_samples, "covered": res.covered}
@@ -216,8 +218,34 @@ def test_build_table_shares_and_checks():
     assert table.loc[0, "unmapped_pct"] == 0
     assert "water_inside_pct" in table and "cliff_inside_pct" in table
     assert "lift_inside_pct" not in table           # near-only types have no inside column
+    assert table.loc[0, "slope_over_30_pct"] == 12.5
+    assert table.loc[0, "along_over_30_pct"] == 7.5
+    assert list(table)[-17:] == [*el.BAND_COLUMNS, "elevation_flags"]
     fails = rf.self_checks(table, amounts, 1)
     assert fails == ["no run has an elevation row (is ski_elevation.gpkg from this merged GeoPackage?)"]
+
+
+def test_band_columns_are_copied():
+    assert set(el.BAND_COLUMNS) <= set(rf.ELEVATION_COLUMNS)
+    assert rf.ELEVATION_COLUMNS[-1] == "flags"
+
+
+def test_old_elevation_file_gets_a_clear_message():
+    old = pd.DataFrame({"layer": ["lines"], "osm_key": ["w1"]})
+    with pytest.raises(SystemExit, match="Run osm_data/elevation.py first"):
+        rf.check_elevation_columns(old)
+    # read_runs checks before it reads anything: the merged GeoPackage named here doesn't exist.
+    with pytest.raises(SystemExit, match="Run osm_data/elevation.py first"):
+        rf.read_runs(Path("no_such.gpkg"), old)
+
+
+def test_only_the_missing_elevation_columns_are_named():
+    complete = pd.DataFrame(columns=["layer", "osm_key", *rf.ELEVATION_COLUMNS])
+    rf.check_elevation_columns(complete)            # a current file passes
+    with pytest.raises(SystemExit) as stop:
+        rf.check_elevation_columns(complete.drop(columns=["slope_over_30_pct", "along_10_20_pct"]))
+    assert str(stop.value) == ("ski_elevation.gpkg has no slope_over_30_pct, along_10_20_pct. "
+                               "Run osm_data/elevation.py first.")
 
 
 def test_feature_sql_reads_each_layer_once_with_flags():

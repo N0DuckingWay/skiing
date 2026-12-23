@@ -9,7 +9,8 @@ Reads <data-dir>/out/ski_nature_merged.gpkg and <data-dir>/out/ski_elevation.gpk
                               layer + osm_key like way_elevation. For each feature type
                               the share of the run inside it (<type>_inside_pct) and near
                               it (<type>_near_pct), unmapped_pct, and the run's elevation
-                              figures copied from way_elevation.
+                              figures copied from way_elevation, with the share of its
+                              length in each steepness band.
                               layer run_feature_links: one row per run, feature type and
                               OSM feature: how much of the run is inside or near that
                               feature (metres for lines, square metres for areas).
@@ -68,8 +69,8 @@ from common import (
     write_json,
 )
 from download_dem import osm_key, read_ski_ways
-from elevation import file_signature, transformer, utm_epsg
-from load_database import LIFT_TYPES
+from elevation import BAND_COLUMNS, file_signature, transformer, utm_epsg
+from load_database import ELEVATION_NAME, LIFT_TYPES
 from merge_features import map_link, osm_link, write_csv
 
 # ---------------------------------------------------------------- rules
@@ -179,7 +180,7 @@ OTHER_RUN_LAYER = {"length": "lines", "area": "multipolygons"}
 ELEVATION_COLUMNS = ["ele_start", "ele_end", "ele_min", "ele_max", "ele_mean", "drop_m", "ascent_m", "descent_m",
                      "length_3d_m", "avg_grade_pct", "max_grade_pct", "p90_grade_pct", "slope_mean_deg",
                      "slope_p90_deg", "slope_max_deg", "cross_p90_deg", "aspect_main_deg", "aspect_main",
-                     "aspect_spread", "dem_source", "dem_res_m", "share_1m", "vertical_datum", "flags"]
+                     "aspect_spread", "dem_source", "dem_res_m", "share_1m", "vertical_datum", *BAND_COLUMNS, "flags"]
 
 
 def rules() -> dict:
@@ -208,6 +209,20 @@ def inside_types() -> list[str]:
 
 # ---------------------------------------------------------------- reading
 
+def check_elevation_columns(elevation: pd.DataFrame) -> None:
+    """Stop if the elevation table was written by an older elevation.py that lacks some columns.
+
+    Args:
+        elevation: The way_elevation table.
+
+    Raises:
+        SystemExit: If any of ELEVATION_COLUMNS is missing, naming the missing ones.
+    """
+    missing = [c for c in ELEVATION_COLUMNS if c not in elevation.columns]
+    if missing:
+        sys.exit(f"{ELEVATION_NAME} has no {', '.join(missing)}. Run osm_data/elevation.py first.")
+
+
 def read_runs(src: Path, elevation: pd.DataFrame) -> gpd.GeoDataFrame:
     """Read every downhill run (lines, route relations, areas) with its elevation row.
 
@@ -218,7 +233,11 @@ def read_runs(src: Path, elevation: pd.DataFrame) -> gpd.GeoDataFrame:
     Returns:
         A GeoDataFrame (EPSG:4326) with columns layer, osm_key, kind, measure ("length"
         or "area"), name, gladed and the way_elevation columns, one row per run.
+
+    Raises:
+        SystemExit: If the way_elevation table lacks a column (see check_elevation_columns).
     """
+    check_elevation_columns(elevation)
     ways = read_ski_ways(src)
     runs = ways[ways["kind"].isin(RUN_KINDS)].reset_index(drop=True)
     runs["measure"] = np.where(runs["kind"] == "run_area", "area", "length")

@@ -28,8 +28,9 @@ default one named "skiing":
                     and updated by every load, never replaced.
 
 If ski_elevation.gpkg is missing the load goes ahead without terrain data, with a warning.
-If it was built from a different ski_nature_merged.gpkg the load stops: run elevation.py
-first. run_features.gpkg is loaded only if it was built from the same merged GeoPackage
+If it was built from a different ski_nature_merged.gpkg, or by an older elevation.py that
+didn't write every column the views need, the load stops: run elevation.py first.
+run_features.gpkg is loaded only if it was built from the same merged GeoPackage
 and elevation file; otherwise the load goes ahead without it, with a warning.
 
 The load builds everything in staging schemas (osm_new, terrain_new), then swaps them in
@@ -68,6 +69,7 @@ from pathlib import Path
 
 import feature_ids
 from common import DEFAULT_DATA_DIR, connect_ro, log, read_json, setup_logging
+from elevation import BAND_COLUMNS
 
 INPUT_NAME = "ski_nature_merged.gpkg"
 ELEVATION_NAME = "ski_elevation.gpkg"
@@ -123,7 +125,7 @@ LINE_ELEVATION = {"ele_start": "float8", "ele_end": "float8", "ele_min": "float8
                   "max_grade_pct": "float8", "dem_res_m": "float8", "flags": "text",
                   "slope_max_deg": "float8", "slope_p90_deg": "float8", "slope_mean_deg": "float8",
                   "cross_p90_deg": "float8", "aspect_main_deg": "float8", "aspect_main": "text",
-                  "aspect_spread": "float8", "heading_reversed": "int4"}
+                  "aspect_spread": "float8", "heading_reversed": "int4", **dict.fromkeys(BAND_COLUMNS, "float8")}
 AREA_ELEVATION = {"ele_min": "float8", "ele_max": "float8", "ele_mean": "float8", "dem_res_m": "float8",
                   "flags": "text"}
 
@@ -319,6 +321,25 @@ def input_signature(gpkg: Path, terrain: dict[str, Path] | None) -> dict:
     }
 
 
+def check_elevation_columns(gpkg: Path) -> None:
+    """Stop if ski_elevation.gpkg was written by an older elevation.py that lacks some columns.
+
+    Without this the load would only fail at the swap, when the views are created, after
+    every table has been staged.
+
+    Args:
+        gpkg: ski_elevation.gpkg.
+
+    Raises:
+        SystemExit: If way_elevation lacks any of LINE_ELEVATION, naming the missing ones.
+    """
+    with connect_ro(gpkg) as con:
+        columns = {row[1] for row in con.execute("PRAGMA table_info(way_elevation)")}
+    missing = [c for c in LINE_ELEVATION if c not in columns]
+    if missing:
+        sys.exit(f"{gpkg.name} has no {', '.join(missing)}. Run osm_data/elevation.py first.")
+
+
 def terrain_inputs(data_dir: Path, gpkg: Path) -> dict[str, Path] | None:
     """Find the elevation files to load, and check they match the merged GeoPackage.
 
@@ -332,8 +353,8 @@ def terrain_inputs(data_dir: Path, gpkg: Path) -> dict[str, Path] | None:
         or None (with a warning) if ski_elevation.gpkg doesn't exist.
 
     Raises:
-        SystemExit: If ski_elevation.gpkg was built from a different merged GeoPackage, or
-            dem_index.gpkg is missing.
+        SystemExit: If ski_elevation.gpkg was built from a different merged GeoPackage or
+            lacks a column the views need, or dem_index.gpkg is missing.
     """
     elevation = gpkg.with_name(ELEVATION_NAME)
     if not elevation.exists():
@@ -346,6 +367,7 @@ def terrain_inputs(data_dir: Path, gpkg: Path) -> dict[str, Path] | None:
             or built_from.get("mtime_ns") != stat.st_mtime_ns):
         sys.exit(f"{elevation.name} was built from a different {gpkg.name}. "
                  "Run elevation.py first (or delete it to load without terrain data).")
+    check_elevation_columns(elevation)
     index = data_dir / "dem" / "dem_index.gpkg"
     if not index.exists():
         sys.exit(f"{index} not found. Run download_dem.py first.")
