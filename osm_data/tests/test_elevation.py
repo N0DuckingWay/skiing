@@ -276,6 +276,51 @@ def test_aspect_is_from_true_north_far_from_the_central_meridian(tmp_path):
     assert np.allclose(s["aspect_deg"][mid], true, atol=0.05)
 
 
+def test_sample_weights_are_half_steps():
+    assert el.sample_weights(np.array([0.0, 1.0, 2.0, 4.0])).tolist() == [0.5, 1.0, 1.5, 1.0]
+    assert el.sample_weights(np.array([0.0])).tolist() == [0.0]
+
+
+def test_slope_bands_edges_and_weights():
+    slope = np.array([5, 10, 19.99, 20, 29.99, 30, 40, 50, 89, np.nan])   # 9 finite; 6 are >= 20
+    b = el.slope_bands(slope, np.ones(10))
+    assert b["slope_10_20_pct"] == pytest.approx(200 / 9)
+    assert b["slope_20_30_pct"] == pytest.approx(200 / 9)
+    assert b["slope_30_40_pct"] == pytest.approx(100 / 9)
+    assert b["slope_40_50_pct"] == pytest.approx(100 / 9)
+    assert b["slope_50_90_pct"] == pytest.approx(200 / 9)
+    assert b["slope_over_20_pct"] == pytest.approx(600 / 9)
+    assert b["slope_over_30_pct"] == pytest.approx(400 / 9)
+    assert b["slope_over_40_pct"] == pytest.approx(300 / 9)
+    w = el.slope_bands(np.array([15.0, 35.0]), np.array([3.0, 1.0]))
+    assert (w["slope_10_20_pct"], w["slope_30_40_pct"], w["slope_over_20_pct"], w["slope_over_40_pct"]) == (75, 25, 25, 0)
+    assert list(b) == el.SLOPE_BAND_COLUMNS
+
+
+def test_slope_bands_are_length_shares_on_uneven_coarse_samples():
+    # Five samples on a 100 m part, three of them in its first 10 m: a share of samples would
+    # put 20% in every band.
+    w = el.sample_weights(np.array([0.0, 5.0, 10.0, 60.0, 100.0]))
+    assert w.sum() == 100
+    b = el.slope_bands(np.array([45.0, 35.0, 25.0, 15.0, 90.0]), w)
+    assert [b[c] for c in el.SLOPE_BAND_COLUMNS[:5]] == pytest.approx([45, 27.5, 5, 2.5, 20])
+    for over, first in (("slope_over_20_pct", 1), ("slope_over_30_pct", 2), ("slope_over_40_pct", 3)):
+        assert b[over] == sum(b[c] for c in el.SLOPE_BAND_COLUMNS[first:5])      # exact, not approximate
+
+
+def test_slope_bands_empty_cases():
+    assert el.slope_bands(np.array([np.nan, np.nan]), np.ones(2)) == {}
+    assert el.slope_bands(np.array([25.0]), np.array([0.0])) == {}
+
+
+def test_along_bands_count_uphill_and_gentle_stretches_in_no_band():
+    a = el.slope_bands(np.array([-5.0, 15.0, 35.0, 25.0]), np.ones(4), prefix="along")
+    assert list(a) == el.ALONG_BAND_COLUMNS
+    assert (a["along_10_20_pct"], a["along_20_30_pct"], a["along_30_40_pct"], a["along_40_50_pct"]) == (25, 25, 25, 0)
+    assert (a["along_over_20_pct"], a["along_over_30_pct"], a["along_over_40_pct"]) == (50, 25, 0)
+    assert el.slope_bands(np.array([-30.0, -12.0]), np.ones(2), prefix="along")["along_over_20_pct"] == 0
+
+
 def test_measure_areas_mean_is_the_plane_at_the_centroid(tmp_path):
     pytest.importorskip("exactextract")
     dem = make_dem(tmp_path, [(write_plane(tmp_path / "a.tif"), "usgs-1m", 2, "NAVD88")])

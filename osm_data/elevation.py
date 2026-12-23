@@ -109,6 +109,14 @@ FLAT_DEG = 2.0            # aspect is left empty where the ground is flatter tha
 ALONG_CHECK_DEG = 2.0     # self-check: median gap between the two along-way slopes on 1 m data
 CHECK_EVERY = 10          # self-check uses every 10th sample
 COMPASS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+# Steepness bands: shares of a way's length by ground angle (degrees).
+SLOPE_BAND_EDGES = (10.0, 20.0, 30.0, 40.0, 50.0, 90.0)   # bands are [lo, hi); the last includes 90
+SLOPE_OVER_DEG = (20.0, 30.0, 40.0)                       # "over X" shares: X or steeper; each must be a band edge
+SLOPE_BAND_COLUMNS = (                                    # from slope_deg: the ground's steepest angle
+    [f"slope_{lo:.0f}_{hi:.0f}_pct" for lo, hi in zip(SLOPE_BAND_EDGES, SLOPE_BAND_EDGES[1:])]
+    + [f"slope_over_{deg:.0f}_pct" for deg in SLOPE_OVER_DEG])
+ALONG_BAND_COLUMNS = [c.replace("slope", "along", 1) for c in SLOPE_BAND_COLUMNS]   # from along_deg: along the run
+BAND_COLUMNS = SLOPE_BAND_COLUMNS + ALONG_BAND_COLUMNS    # all sixteen, in output order
 
 
 def rules() -> dict:
@@ -437,6 +445,50 @@ def terrain_angles(gx: np.ndarray, gy: np.ndarray, north: np.ndarray,
     cross = np.degrees(np.arctan(-(gx * uy - gy * ux)))   # right of heading = (uy, -ux)
     return {"slope_deg": slope, "aspect_deg": aspect, "heading_deg": (heading_grid - north) % 360,
             "along_deg": along, "cross_deg": cross}
+
+
+def sample_weights(d: np.ndarray) -> np.ndarray:
+    """Length each sample of one part stands for: half the step to each neighbour.
+
+    Samples are unevenly spaced (every OSM vertex is kept), so a share of samples is not a
+    share of length; these weights make it one.
+
+    Args:
+        d: Distance of each sample along the part, increasing, in metres.
+
+    Returns:
+        One weight per sample, in metres. They sum to the part's length, d[-1] - d[0]; a
+        part of one sample gets [0.0].
+    """
+    step = np.diff(d, prepend=d[:1], append=d[-1:])     # 0 before the first and after the last sample
+    return (step[:-1] + step[1:]) / 2
+
+
+def slope_bands(values: np.ndarray, weight: np.ndarray, prefix: str = "slope") -> dict[str, float]:
+    """Share of a way's length in each steepness band, and at or over each threshold.
+
+    Args:
+        values: Angle at each sample in degrees, slope_deg or along_deg (NaN where unknown).
+        weight: Length each sample stands for (sample_weights).
+        prefix: First word of the column names: "slope" or "along".
+
+    Returns:
+        The eight shares in percent, keyed and ordered like SLOPE_BAND_COLUMNS with the
+        prefix put in. They are shares of the length of every sample with a finite value,
+        including ground under 10 degrees and stretches that climb (along_deg under 0),
+        which are in no band. Each "over" share is exactly the sum of the bands from its
+        threshold up. Empty when no value is finite or the finite ones have no length.
+    """
+    ok = np.isfinite(values)
+    total = weight[ok].sum()
+    if not total > 0:
+        return {}
+    # The first bin (0 to 10 degrees) has no column; values under 0 fall outside every bin.
+    length, _ = np.histogram(values[ok], bins=[0, *SLOPE_BAND_EDGES], weights=weight[ok])
+    bands = (100 * length[1:] / total).tolist()
+    over = [sum(share for lo, share in zip(SLOPE_BAND_EDGES, bands) if lo >= deg) for deg in SLOPE_OVER_DEG]
+    names = [c.replace("slope", prefix, 1) for c in SLOPE_BAND_COLUMNS]
+    return dict(zip(names, bands + over))
 
 
 def terrain_summary(slope: np.ndarray, aspect: np.ndarray, cross: np.ndarray, reversed_: bool) -> dict:
