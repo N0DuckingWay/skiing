@@ -48,6 +48,7 @@ import pandas as pd
 from joblib import Parallel, delayed
 from pandas.api.types import is_numeric_dtype
 from sklearn.base import clone
+from sklearn.compose import ColumnTransformer
 from sklearn.inspection import permutation_importance
 from sklearn.pipeline import Pipeline
 
@@ -99,13 +100,31 @@ def class_probabilities(model, X: pd.DataFrame) -> np.ndarray:
     return proba
 
 
-def cv_predict(model, X: pd.DataFrame, y, groups, folds: np.ndarray) -> tuple[np.ndarray, list[dict]]:
+def needed_columns(model) -> list[str]:
+    """Find the columns a model picks from the runs.
+
+    Args:
+        model: A model from build_model, or any classifier.
+
+    Returns:
+        Their names. Empty for B0, which uses none, and for a classifier that is not from build_model.
+    """
+    first = model[0] if isinstance(model, Pipeline) else model
+    return [c for _, _, columns in first.transformers for c in columns] if isinstance(first, ColumnTransformer) else []
+
+
+def cv_predict(model, X: pd.DataFrame, y, groups, folds: np.ndarray, label: str = "") -> tuple[np.ndarray, list[dict]]:
     """Predict every run with a model that was fitted without the run's fold.
 
     A fit fails when it raises a ValueError (as scikit-learn, XGBoost and numpy do when the data
     don't allow one) or says itself that it did not converge (converged_, the ordered logits).
     The fold's predictions and figures are missing then and the reason is logged. The mean RPS of
     such a model is missing too, which is how the rules below leave it out.
+
+    A mistake in the code is no failed fit and is raised: a predictor that is not in X, or a
+    TypeError. scikit-learn's error for a setting that makes no sense is both a TypeError and a
+    ValueError, so it is raised. That of XGBoost is only a ValueError: a wrong setting of F4 or F5
+    still looks like a failed fit, and only the log tells.
 
     Args:
         model: A model from build_model, or any classifier. It is not changed: a copy is fitted
@@ -114,6 +133,7 @@ def cv_predict(model, X: pd.DataFrame, y, groups, folds: np.ndarray) -> tuple[np
         y: Class of each run.
         groups: Group of each run, for the models that stop early.
         folds: Fold of each run, for one repeat. Any numbers will do; quick mode has no fold 0.
+        label: What the log calls the model when a fit fails; the name of its class if empty.
 
     Returns:
         A (proba, rows) tuple. proba is an (n, 4) array of class probabilities in the order of X.
@@ -125,10 +145,15 @@ def cv_predict(model, X: pd.DataFrame, y, groups, folds: np.ndarray) -> tuple[np
 
     Raises:
         ValueError: A run has no fold. Test runs have none.
+        KeyError: X lacks a column that the model uses.
+        TypeError: scikit-learn refuses a setting of the model, or there is another mistake in the code.
     """
     y, groups, folds = np.asarray(y), np.asarray(groups), np.asarray(folds, dtype=float)
     if np.isnan(folds).any():
         raise ValueError(f"{np.isnan(folds).sum()} runs without a fold; only development runs have one")
+    absent = [c for c in needed_columns(model) if c not in X]
+    if absent:
+        raise KeyError(f"the runs lack columns that the model uses: {', '.join(absent)}")
     proba, rows = np.full((len(X), len(mc.CLASS_NAMES)), np.nan), []
     for fold in np.unique(folds):
         train, test = np.flatnonzero(folds != fold), np.flatnonzero(folds == fold)
@@ -139,6 +164,8 @@ def cv_predict(model, X: pd.DataFrame, y, groups, folds: np.ndarray) -> tuple[np
             if not getattr(last, "converged_", True):
                 failure = "it did not converge"
         except ValueError as error:
+            if isinstance(error, TypeError):        # scikit-learn's InvalidParameterError is both
+                raise
             failure = str(error)
         seconds = time.perf_counter() - started
         if failure is None:
@@ -146,8 +173,8 @@ def cv_predict(model, X: pd.DataFrame, y, groups, folds: np.ndarray) -> tuple[np
             train_ar = mm.accuracy_ratio(y[train], mm.expected_score(class_probabilities(fitted, X.iloc[train])))
             best_iteration = getattr(last, "best_iteration_", None)
         else:
-            log.warning("fold %d: %s could not be fitted: %s", fold,
-                        type(model[-1] if isinstance(model, Pipeline) else model).__name__, failure)
+            name = label or type(model[-1] if isinstance(model, Pipeline) else model).__name__
+            log.warning("%s, fold %d: could not be fitted: %s", name, fold, failure)
             train_ar, best_iteration = math.nan, None
         metrics = mm.all_metrics(y[test], proba[test])
         rows.append({"fold": int(fold)} | {name: metrics[name] for name in FOLD_METRICS}
@@ -172,14 +199,16 @@ def score_config(family: str, params: dict, spec: dict, data: pd.DataFrame, repe
     Returns:
         One row per repeat and fold with the columns of cv_results.csv (CV_COLUMNS). setting_id
         stands for the family and its settings: the same ones always get the same id. params is
-        JSON text. cv_predict explains the figures.
+        JSON text. cv_predict explains the figures. A fit that failed is logged with the family,
+        setting_id, repeat and fold.
     """
     text = as_json(params)
     setting = {"family": family, "setting_id": f"{family}-{hashlib.md5(text.encode()).hexdigest()[:8]}", "params": text,
                "stage": stage}
     model = om.build_model(family, params, spec)
     results = Parallel(n_jobs=jobs, prefer="threads")(
-        delayed(cv_predict)(model, data, data["y"], data["group_id"], data[f"cv_fold_r{repeat}"]) for repeat in repeats)
+        delayed(cv_predict)(model, data, data["y"], data["group_id"], data[f"cv_fold_r{repeat}"],
+                            label=f"family {family}, setting {setting['setting_id']}, repeat {repeat}") for repeat in repeats)
     return pd.DataFrame([setting | {"repeat": repeat} | row for repeat, (_, rows) in zip(repeats, results) for row in rows],
                         columns=CV_COLUMNS)
 
@@ -236,7 +265,8 @@ def one_se_pick(settings: pd.DataFrame, fold_rows: pd.DataFrame, complexity: dic
 
     Args:
         settings: The settings to choose from: setting_id and one column per parameter.
-        fold_rows: Their per-fold rows (score_config). Rows of other settings are ignored.
+        fold_rows: Their per-fold rows (score_config), all on the same folds. Rows of other settings
+            are ignored.
         complexity: The parameters that say which setting is simpler, the most important first: 1
             when a smaller value is simpler, -1 when a larger one is (COMPLEXITY).
 
@@ -246,9 +276,15 @@ def one_se_pick(settings: pd.DataFrame, fold_rows: pd.DataFrame, complexity: dic
         fold is never chosen.
 
     Raises:
-        ValueError: Every setting failed in some fold.
+        ValueError: Every setting failed in some fold, or the settings were not all scored on the same
+            repeats and folds, so that their mean RPS can't be compared.
     """
     rows = {setting: fold_rows[fold_rows["setting_id"] == setting] for setting in settings["setting_id"]}
+    scored_on = {setting: set(zip(own["repeat"], own["fold"])) for setting, own in rows.items()}
+    first = next(iter(scored_on), None)
+    odd = [setting for setting, folds in scored_on.items() if folds != scored_on[first]]
+    if odd:
+        raise ValueError(f"the settings were not all scored on the same folds: {', '.join(odd)} differ from {first}")
     rps = {setting: own["rps"].to_numpy().mean() for setting, own in rows.items()}
     rps = {setting: value for setting, value in rps.items() if not math.isnan(value)}
     if not rps:
@@ -416,9 +452,12 @@ def check_lock(path: Path, refreeze: bool, rules_changed_only: bool) -> None:
 
 
 def git_commit() -> str | None:
-    """Commit of the checkout this file is in (edits since then don't show), or None outside of git."""
-    found = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
-                           capture_output=True, text=True)
+    """Commit of the checkout this file is in (edits since then don't show), or None outside of git or without git."""
+    try:
+        found = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
+                               capture_output=True, text=True)
+    except OSError:         # there is no git program
+        return None
     return found.stdout.strip() or None
 
 
@@ -785,8 +824,9 @@ def refine_linear(spec: dict, data: pd.DataFrame, splines: bool = True) -> tuple
     Returns:
         An (entry, steps) tuple. entry is the linear list of feature_spec.json. steps has one row per
         try, in order: stage ("backward elimination" or "spline"), variable, decision ("dropped" or
-        "kept"), reason, n_predictors (in the list that was tried) and rps (of that list, missing when it
-        could not be fitted in every fold).
+        "kept"), reason (for backward elimination with the RPS before and after the predictor is taken
+        out), n_predictors (in the list that was tried) and rps (of that list, missing when it could not
+        be fitted in every fold).
     """
     steps = []
 
@@ -801,9 +841,13 @@ def refine_linear(spec: dict, data: pd.DataFrame, splines: bool = True) -> tuple
         steps.append({"stage": stage, "variable": name, "decision": decision, "reason": reason,
                       "n_predictors": len(tried["columns"]), "rps": rps if math.isfinite(rps) else math.nan})
 
+    def shown(rps: float) -> str:
+        """An RPS for people to read."""
+        return f"{rps:.4f}" if math.isfinite(rps) else "missing"
+
     entry, needed = spec["linear_full"], set()
-    rows, start = score(entry)
-    limit, facts = start + mc.MAX_RPS_LOSS, linear_facts(entry, data)
+    rows, before = score(entry)
+    limit, facts = before + mc.MAX_RPS_LOSS, linear_facts(entry, data)
     while len(facts) > 1:
         rest = facts.drop(index=list(needed))
         doubtful = rest[rest["wrong_sign"] | ~(rest["p"] <= mc.MAX_P)]          # a missing p is a doubt too
@@ -819,16 +863,16 @@ def refine_linear(spec: dict, data: pd.DataFrame, splines: bool = True) -> tuple
             why += f", and at most {mc.MAX_LINEAR_PREDICTORS} may stay"
         tried = {key: [c for c in columns if c != name] for key, columns in entry.items()}
         tried_rows, rps = score(tried)
+        cost = f"(RPS {shown(before)} -> {shown(rps)})"
         if rps > limit and not forced:
             needed.add(name)
-            note(BACKWARD, name, "kept", f"{why}, but without it the RPS would be {rps:.4f}, above the limit of {limit:.4f}",
-                 tried, rps)
+            note(BACKWARD, name, "kept", f"{why}, but without it the RPS would be above the limit of {limit:.4f} {cost}", tried, rps)
             continue
-        note(BACKWARD, name, "dropped", why, tried, rps)
+        note(BACKWARD, name, "dropped", f"{why} {cost}", tried, rps)
         if forced or math.isinf(limit):
             limit = rps + mc.MAX_RPS_LOSS if math.isinf(limit) else max(limit, rps + mc.MAX_RPS_LOSS)
             needed.clear()          # they were held against the old limit
-        entry, rows, facts = tried, tried_rows, linear_facts(tried, data)
+        entry, rows, before, facts = tried, tried_rows, rps, linear_facts(tried, data)
 
     curved = [c for c in facts.sort_values("strength", ascending=False).index
               if splines and c not in entry["indicator"] + entry["categorical"] and data[c].nunique() > 2]
@@ -846,12 +890,14 @@ def refine_linear(spec: dict, data: pd.DataFrame, splines: bool = True) -> tuple
 
 # ---------------------------------------------------------------- stage 5: stability, and the tables
 
-def stability(spec: dict, data: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+def stability(spec: dict, data: pd.DataFrame, joined: Collection[str]) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Repeat the choice of predictors and the fit of F1 on the training runs of each fold of repeat 1.
 
     Args:
         spec: The finished predictor lists.
         data: The development runs.
+        joined: The blocks of OPTIONAL_BLOCKS that joined the lists in stage 2, also those of which later
+            stages left nothing.
 
     Returns:
         A (coefficients, survival) tuple.
@@ -864,9 +910,8 @@ def stability(spec: dict, data: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFram
             how many folds selection_funnel keeps it for the tree and the linear list) and n_folds. The
             candidates are those of stage 1 and the blocks that joined.
     """
-    used = {c for entry in spec.values() for c in entry["columns"]}
-    absent = [block for block in mc.OPTIONAL_BLOCKS if not used & set(mc.BLOCKS[block])]
-    candidates = [c for c in mc.ALLOWLIST if c not in block_columns(absent)]
+    left_out = block_columns(block for block in mc.OPTIONAL_BLOCKS if block not in joined)
+    candidates = [c for c in mc.ALLOWLIST if c not in left_out]
     entry = spec["linear"]
     coefs, survivors = {}, []
     for fold, train, _ in training_folds(data):
@@ -950,7 +995,9 @@ def describe_variables(spec: dict, data: pd.DataFrame, selection: pd.DataFrame) 
         table[column] = table["variable"].map(by_list[name][figure].last())             # the last one that is not missing
     dropped = selection[selection["decision"] == "dropped"].set_index("variable")
     for name, entry in spec.items():
-        own = dropped[dropped["list"].isin(["both", name.removesuffix("_full")]) & ~((name == "linear_full") & (dropped["stage"] == BACKWARD))]
+        own = dropped[dropped["list"].isin(["both", name.removesuffix("_full")])]
+        if name == "linear_full":       # the log has one name for both linear lists, but backward elimination shortens only that of F1
+            own = own[own["stage"] != BACKWARD]
         table[f"decision_{name}"] = np.where(table["variable"].isin(entry["columns"]), "kept", "dropped")
         table[f"reason_{name}"] = table["variable"].map(own["reason"])
     return table
@@ -970,7 +1017,8 @@ def build_feature_spec(data: pd.DataFrame, jobs: int, quick: bool) -> tuple[dict
         data: The development runs. For a quick run those that quick_standins marks must be gone
             already; that leaves folds 1 to 4 of repeat 1.
         jobs: Number of threads.
-        quick: Whether this is a smoke test: fewer trees (QUICK_PARAMS), and no curves for F1.
+        quick: Whether this is a smoke test: fewer trees (QUICK_PARAMS), and no curves for F1, so
+            selection_log has no rows for stage "spline".
 
     Returns:
         A (spec, tables) tuple. spec is the content of feature_spec.json: the lists linear (F1),
@@ -992,8 +1040,9 @@ def build_feature_spec(data: pd.DataFrame, jobs: int, quick: bool) -> tuple[dict
              len(spec["linear_full"]["columns"]))
     ablation = block_ablation(spec, data, mc.BLOCKS, jobs, params)
     spec, block_log = join_blocks(spec, data, ablation, funnel_log)
+    joined = ablation.loc[ablation["joins"], "block"].tolist()
 
-    log.info("stage 3: the list of the tree models (joined: %s)", ", ".join(ablation.loc[ablation["joins"], "block"]) or "no block")
+    log.info("stage 3: the list of the tree models (joined: %s)", ", ".join(joined) or "no block")
     tree, importance = prune_tree_list(spec, data, jobs, params)
     own = importance[~importance["is_probe"]].set_index("variable")
     logs = [funnel_log, block_log, stage_rows("tree", "pruning", spec["tree"]["columns"], own.loc[own["below_probe"], "reason"].to_dict(),
@@ -1001,14 +1050,17 @@ def build_feature_spec(data: pd.DataFrame, jobs: int, quick: bool) -> tuple[dict
 
     log.info("stage 4: the list of F1 (%d of %d left for tree models)", len(tree), len(spec["tree"]["columns"]))
     linear, steps = refine_linear(spec, data, splines=not quick)
-    for stage, columns in ((BACKWARD, spec["linear_full"]["columns"]), (SPLINE, linear["columns"])):
+    stages = {BACKWARD: spec["linear_full"]["columns"]}
+    if not quick:           # a quick run tries no curve
+        stages[SPLINE] = linear["columns"]
+    for stage, columns in stages.items():
         last = steps[steps["stage"] == stage].drop_duplicates("variable", keep="last").set_index("variable")
         logs.append(stage_rows("linear", stage, columns, last["reason"].to_dict(), last.index[last["decision"] == "dropped"]))
     spec = {"linear": linear, "linear_full": spec["linear_full"], "tree": va.spec_entry(data, tree)}
     selection = pd.concat(logs, ignore_index=True)
 
     log.info("stage 5: stability (%d predictors for F1, %d of them as curves)", len(linear["columns"]), len(linear["spline"]))
-    coefficients, survival = stability(spec, data)
+    coefficients, survival = stability(spec, data, joined)
     numeric = [c for c in mc.ALLOWLIST if is_numeric_dtype(data[c])]
     return spec, {
         "block_ablation": ablation, "permutation_importance": importance, "transforms": transforms_table(spec, data),

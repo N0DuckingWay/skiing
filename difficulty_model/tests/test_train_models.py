@@ -14,6 +14,7 @@ import pandas as pd
 import pytest
 from sklearn.base import clone
 from sklearn.dummy import DummyClassifier
+from sklearn.utils._param_validation import InvalidParameterError
 
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE_DIR))
@@ -29,7 +30,7 @@ pytestmark = pytest.mark.filterwarnings("error")
 
 FEW_TREES = {"n_estimators": 40, "early_stopping_rounds": 5}    # enough where the quality does not matter
 CV_RESULTS_COLUMNS = ["family", "setting_id", "params", "stage", "repeat", "fold", "rps", "log_loss", "ar", "accuracy",
-                      "rmse_score", "fit_seconds", "best_iteration", "train_ar", "n_train", "n_test"]
+                      "rmse_score", "fit_seconds", "best_iteration", "train_ar", "n_train", "n_test"]  # what cv_results.csv must hold
 
 
 @pytest.fixture(scope="module")
@@ -148,6 +149,38 @@ def test_cv_predict_does_not_hide_mistakes_in_the_code(dev):
         tm.cv_predict(Broken(), dev, dev["y"], dev["group_id"], dev["cv_fold_r1"])
 
 
+@pytest.mark.parametrize("family, params", [("F2", {"C": "typo"}), ("F3", {"max_depth": 3.0})])
+def test_cv_predict_does_not_hide_a_setting_that_makes_no_sense(dev, spec, family, params):
+    """scikit-learn's error for it is a ValueError too, like the one for data that allow no fit."""
+    with pytest.raises(InvalidParameterError, match=next(iter(params))):
+        tm.score_config(family, params, spec, dev, [1], jobs=1)
+
+
+@pytest.mark.parametrize("family", ["F1", "F2", "F3", "F4"])
+def test_cv_predict_does_not_hide_a_misspelled_predictor(dev, spec, family):
+    typo = {name: entry | {"columns": [*entry["columns"], "slope_p09_deg"]} for name, entry in spec.items()}
+    with pytest.raises(KeyError, match="slope_p09_deg") as raised:
+        tm.score_config(family, {}, typo, dev, [1], jobs=1)
+    assert "length_m" not in str(raised.value)          # only what is missing is named
+
+
+def test_score_config_logs_which_fit_failed(dev, spec, monkeypatch, caplog):
+    fit_model = om.fit_model
+
+    def fragile(model, X, y, groups):
+        if 3 not in set(X["cv_fold_r2"]):
+            raise ValueError("no luck")
+        return fit_model(model, X, y, groups)
+
+    monkeypatch.setattr(om, "fit_model", fragile)
+    with caplog.at_level(logging.WARNING):
+        rows = tm.score_config("B1", {}, spec, dev, [1, 2], jobs=2)
+    assert rows.loc[rows["rps"].isna(), ["repeat", "fold"]].to_numpy().tolist() == [[2, 3]]
+    assert len(caplog.records) == 1
+    message = caplog.records[0].getMessage()
+    assert all(text in message for text in ("family B1", rows["setting_id"].iloc[0], "repeat 2", "fold 3", "no luck"))
+
+
 def test_score_config_gives_rows_in_the_layout_of_cv_results(dev, spec):
     params = {"max_depth": np.int64(2), **FEW_TREES}    # a random draw gives numpy numbers
     rows = tm.score_config("F4", params, spec, dev, [2, 3], jobs=2, stage="final")
@@ -201,8 +234,8 @@ def test_paired_difference_is_missing_when_a_fold_failed():
     assert np.isnan(tm.paired_difference(folds([0.1, np.nan, 0.1]), folds([0.1, 0.1, 0.1]))).all()
 
 
-BASE_RPS = np.array([0.10, 0.11, 0.09, 0.10, 0.10])
-JITTER = np.array([0.001, -0.001, 0.001, -0.001, 0.0])
+BASE_RPS = np.array([0.10, 0.11, 0.09, 0.10, 0.10])     # RPS of a model in each of five folds; the mean is 0.1
+JITTER = np.array([0.001, -0.001, 0.001, -0.001, 0.0])  # added to BASE_RPS: the same mean, but a difference with an SE above 0
 
 
 def test_one_se_pick_prefers_the_simpler_setting():
@@ -252,9 +285,23 @@ def test_one_se_pick_never_takes_a_setting_that_failed_in_a_fold():
         tm.one_se_pick(settings[:1], rows, {"max_depth": 1})
 
 
+def test_one_se_pick_refuses_settings_scored_on_different_folds():
+    """Such as tuning rows (repeat 1) beside final rows (repeats 2 and 3): some folds are easier than others."""
+    settings = pd.DataFrame({"setting_id": ["a", "b"], "max_depth": [1, 5]})
+    a, b = folds(BASE_RPS).assign(setting_id="a"), folds(BASE_RPS + JITTER).assign(setting_id="b")
+    for other in (b.assign(repeat=1), b[:4], pd.concat([b, b.assign(repeat=3)]), b[:0]):
+        for rows in (pd.concat([a, other]), pd.concat([other, a])):
+            with pytest.raises(ValueError, match="same folds"):
+                tm.one_se_pick(settings, rows, {"max_depth": 1})
+    with pytest.raises(ValueError, match="every setting failed"):
+        tm.one_se_pick(settings[:0], a, {"max_depth": 1})       # nothing to choose from
+    unused = b.assign(setting_id="c", repeat=1)         # not one of the settings to choose from
+    assert tm.one_se_pick(settings, pd.concat([a, b[::-1], unused]), {"max_depth": 1}) == "a"
+
+
 # ---------------------------------------------------------------- the three candidates
 
-RPS = {"F1": .130, "F2": .129, "F3": .120, "F4": .110, "F5": .1105, "F6": .125}
+RPS = {"F1": .130, "F2": .129, "F3": .120, "F4": .110, "F5": .1105, "F6": .125}     # RPS of each family on a leaderboard
 
 
 def board(rps, **changes):
@@ -534,6 +581,17 @@ def test_refine_linear_limits_the_total_loss(monkeypatch):
     assert mc.MAX_RPS_LOSS == 0.001 and (steps["decision"] == "kept").sum() == 2
 
 
+def test_refine_linear_says_what_each_step_costs(monkeypatch):
+    """The RPS of the list before the step and after it; for a predictor that stays, what dropping it would cost."""
+    data = signals(length_m=1, sinuosity=0, n_parts=0, lift_near_pct=0, unmapped_pct=0)
+    pretend_scores(monkeypatch, lambda columns: BASE_RPS + 0.0004 * (5 - len(columns)))
+    _, steps = tm.refine_linear(lists(data, data.columns[:5]), data, splines=False)
+    assert steps["decision"].tolist() == ["dropped", "dropped", "kept", "kept"]
+    costs = ["(RPS 0.1000 -> 0.1004)", "(RPS 0.1004 -> 0.1008)", "(RPS 0.1008 -> 0.1012)", "(RPS 0.1008 -> 0.1012)"]
+    assert [cost in reason for cost, reason in zip(costs, steps["reason"])] == [True] * 4
+    assert steps["reason"][2:].str.contains("limit of 0.1010", regex=False).all()
+
+
 def test_refine_linear_keeps_at_most_fifteen():
     names = [c for c in mc.ALLOWLIST if mc.EXPECTED_SIGN[c] == 0 and c != "grooming_cat"][:17]
     data = signals(n=3000, **{c: 0.4 + 0.05 * i for i, c in enumerate(names)})
@@ -575,6 +633,7 @@ def test_refine_linear_shortens_a_list_where_every_predictor_is_doubtful(monkeyp
     gone = steps[steps["decision"] == "dropped"]
     assert len(entry["columns"]) == 15 and set(gone["variable"]) == set(names) - set(entry["columns"]) <= set(names[:4])
     assert gone["reason"].str.contains("at most 15").all() and gone["n_predictors"].tolist() == [16, 15]
+    assert "RPS 0.1000 -> 0.1020" in gone["reason"].iloc[0] and "RPS 0.1020 -> 0.1040" in gone["reason"].iloc[1]
     assert set(steps["variable"][-15:]) == set(entry["columns"]) and (steps["decision"][-15:] == "kept").all()
 
 
@@ -595,7 +654,9 @@ def test_refine_linear_survives_a_list_that_cannot_be_fitted(monkeypatch):
     """No fold can be fitted until sinuosity is gone: dropping it must count as better, not as worse."""
     data = signals(length_m=1, vertical_m=1, sinuosity=0, n_parts=0)
     pretend_scores(monkeypatch, lambda columns: BASE_RPS * (np.nan if "sinuosity" in columns else 1))
-    assert tm.refine_linear(lists(data, data.columns[:4]), data, splines=False)[0]["columns"] == ["length_m", "vertical_m"]
+    entry, steps = tm.refine_linear(lists(data, data.columns[:4]), data, splines=False)
+    assert entry["columns"] == ["length_m", "vertical_m"]
+    assert "RPS missing -> 0.1000" in steps.set_index("variable").loc["sinuosity", "reason"]
     pretend_scores(monkeypatch, lambda columns: BASE_RPS * (1 if "sinuosity" in columns else np.nan))
     assert "sinuosity" in tm.refine_linear(lists(data, data.columns[:4]), data, splines=False)[0]["columns"]
 
@@ -618,7 +679,7 @@ def test_stability_counts_signs_and_survivals():
     spec = lists(data, ["length_m", "vertical_m", "sinuosity"])
     others = [c for c in mc.ALLOWLIST if c not in data]
     data = data.assign(**dict.fromkeys(others, 1.0))                    # constants: the funnel drops them in every fold
-    coefficients, survival = tm.stability(spec, data)
+    coefficients, survival = tm.stability(spec, data, [])
     own = coefficients.set_index("variable")
     assert own.index.tolist() == ["length_m", "vertical_m", "sinuosity"] and (own["n_folds"] == 5).all()
     assert own.loc[["length_m", "vertical_m"], "positive_folds"].tolist() == [5, 5]
@@ -630,8 +691,8 @@ def test_stability_counts_signs_and_survivals():
     survival = survival.set_index("variable")
     assert survival.loc["length_m", ["tree_folds", "linear_full_folds", "n_folds"]].tolist() == [5, 5, 5]
     assert survival.loc["slope_p90_deg", "tree_folds"] == 0 and not set(survival.index) & set(OPTIONAL)
-    joined = spec | {"tree": va.spec_entry(data, ["length_m", "ctx_missing"])}
-    assert set(tm.stability(joined, data)[1]["variable"]) >= set(mc.BLOCKS["G"])    # the block that joined is a candidate too
+    survival = tm.stability(spec, data, ["G"])[1]       # a block that joined is a candidate, also when none of it is left in the lists
+    assert set(survival["variable"]) == set(mc.ALLOWLIST) - set(mc.BLOCKS["F"])
 
 
 def test_stability_goes_on_when_a_fold_cannot_be_fitted(monkeypatch, caplog):
@@ -648,7 +709,7 @@ def test_stability_goes_on_when_a_fold_cannot_be_fitted(monkeypatch, caplog):
 
     monkeypatch.setattr(om, "fit_model", fragile)
     with caplog.at_level(logging.WARNING):
-        own = tm.stability(lists(data, ["length_m", "sinuosity"]), data)[0].set_index("variable")
+        own = tm.stability(lists(data, ["length_m", "sinuosity"]), data, [])[0].set_index("variable")
     assert own[["coef_fold_2", "coef_fold_4"]].isna().all(axis=None) and own[["coef_fold_0", "coef_fold_1", "coef_fold_3"]].notna().all(axis=None)
     assert (own["n_folds"] == 3).all() and own.loc["length_m", "positive_folds"] == 3
     assert "fold 2" in caplog.text and "no luck" in caplog.text and "fold 4" in caplog.text
@@ -693,6 +754,31 @@ def test_selection_log_covers_every_stage(chosen):
     last = log[log["stage"] == "backward elimination"]
     assert last["variable"].tolist() == spec["linear_full"]["columns"]
     assert last.loc[last["decision"] == "kept", "variable"].tolist() == spec["linear"]["columns"]
+    assert last.loc[last["decision"] == "dropped", "reason"].str.contains(r"\(RPS \d\.\d{4} -> \d\.\d{4}\)$").all()
+    assert "spline" not in set(log["stage"])                        # a quick run tries no curve
+
+
+def test_build_feature_spec_takes_in_a_block_that_helps():
+    """A full run (not a quick one) on runs whose rating depends on two OSM tags as well: block F joins, G does not."""
+    data = signals(slope_p90_deg=1.5, length_m=1, sinuosity=0, gladed=1.5, lit=-1.5)
+    data = data.assign(**{c: (data[c] > 0).astype(int) for c in ("gladed", "lit")})
+    others = [c for columns in mc.BLOCKS.values() for c in columns if c not in data]
+    data = data.join(pd.DataFrame(1.0, index=data.index, columns=others))       # constants, which say nothing
+    spec, tables = tm.build_feature_spec(data, jobs=4, quick=False)
+    ablation, log = tables["block_ablation"].set_index("block"), tables["selection_log"]
+    assert ablation.index[ablation["joins"]].tolist() == ["F"]
+    assert all({"slope_p90_deg", "length_m", "gladed", "lit"} <= set(entry["columns"]) for entry in spec.values())
+    assert not log.duplicated(["list", "variable", "stage"]).any()
+    again = log[log["stage"] == "redundancy with blocks"]
+    assert set(mc.BLOCKS["F"]) <= set(again["variable"]) and not set(mc.BLOCKS["G"]) & set(again["variable"])
+    assert again.loc[again["decision"] == "kept", "variable"].tolist() == spec["linear_full"]["columns"]
+    assert log.loc[log["stage"] == "spline", "variable"].tolist() == spec["linear"]["columns"]
+    survival = tables["selection_stability"].set_index("variable")
+    assert set(survival.index) == set(mc.ALLOWLIST) - set(mc.BLOCKS["G"]) and survival.loc["gladed", "tree_folds"] == 5
+    story = tables["variable_analysis"].set_index("variable")
+    for name, entry in spec.items():
+        gone = ~story.index.isin(entry["columns"])
+        assert story.loc[gone, f"reason_{name}"].str.len().gt(5).all() and story.loc[~gone, f"reason_{name}"].isna().all()
 
 
 def test_binning_shows_every_variable_before_and_after_pooling(chosen, dev):
@@ -795,6 +881,13 @@ def test_freeze_writes_what_it_froze(frozen):
     tm.freeze(CANDS, SPEC, p, data, recommended=3)              # not opened yet: training may run again
     f = json.loads(p.read_text())
     assert f["recommended"] == 3 and f["openings"] == f["refreezes"] == []
+
+
+@pytest.mark.parametrize("variable", ["PATH", "GIT_DIR"])
+def test_git_commit_is_none_without_git(monkeypatch, tmp_path, variable):
+    """Without the program (nothing on the PATH) and outside of a repository (GIT_DIR leads nowhere)."""
+    monkeypatch.setenv(variable, str(tmp_path / "nothing"))
+    assert tm.git_commit() is None
 
 
 def test_freeze_does_not_erase_an_opening(frozen):
