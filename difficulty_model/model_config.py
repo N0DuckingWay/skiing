@@ -168,6 +168,27 @@ EXPECTED_SIGN = (  # +1 harder, -1 easier as the predictor grows; 0 = no expecta
     dict.fromkeys(ALLOWLIST, 0) | dict.fromkeys(MONOTONE_UP, 1)
     | dict.fromkeys(("slope_0_10_pct", "along_under_10_pct", "flat_pct"), -1))
 
+# ---------------------------------------------------------------- variable analysis and selection
+
+# Used by variable_analysis.py. A share of the values leaves out the missing ones.
+SUMMARY_PERCENTILES = (1, 5, 25, 50, 75, 95, 99)    # percentiles in the table that describes each variable
+BASE_BINS = 20              # most bins of about equal size a variable is cut into to see how y changes with it
+ZERO_BIN_SHARE = 0.05       # zero gets a bin of its own when at least this share of the values are 0
+CELL_EXTRA = 0.5            # added to each count behind the weight of evidence, which takes the logarithm of shares
+MIN_BIN_SHARE = 0.05        # bins made for display hold at least this share of the runs
+MONOTONE_RHO = 0.9          # a variable is monotone when bin order and mean y of the bins correlate this strongly
+MAX_MISSING_SHARE = 0.5     # a variable missing for more than this share of the runs is dropped ...
+MAX_ONE_VALUE_SHARE = 0.99  # ... and so is one with a single value for more than this share of its values
+INDICATOR_ZERO_SHARE = 0.9  # linear models only see whether a variable is above 0 if this share or more is 0
+MIN_IV = 0.02               # a variable is dropped for weakness when its mean information value is under this ...
+MIN_UNIVARIATE_AR = 0.05    # ... and its accuracy ratio, up or down, is under this
+LEAKAGE_AR = 0.9            # a variable that ranks the runs better than this on its own must come from the ratings ...
+STEEPNESS_BLOCKS = ("A", "B", "C", "G")     # ... unless it is in one of these blocks: the slope, alone or beside others
+TREE_CLUSTER_RHO = 0.90     # tree models: of variables that correlate at least this strongly one is kept
+LINEAR_CLUSTER_RHO = 0.75   # the same for linear models
+VIF_LIMIT = 5.0             # linear models: every variance inflation factor must be under this
+LOG_SKEW = 1                # variables more skewed than this (and never negative) are logged for linear models
+
 # ---------------------------------------------------------------- model families
 
 # F1 proportional-odds logit, F2 multinomial logit, F3 random forest, F4 XGBoost, F5 cumulative
