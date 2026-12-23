@@ -21,6 +21,7 @@ PACKAGE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE_DIR))
 sys.path.insert(0, str(PACKAGE_DIR.parent / "osm_data"))
 
+import build_dataset as bd  # noqa: E402
 import clean_dataset as cd  # noqa: E402
 import model_config as mc  # noqa: E402
 from conftest import make_model_frame  # noqa: E402
@@ -231,6 +232,64 @@ def test_one_of_two_identical_runs_is_dropped():
 def test_a_dropped_run_does_not_take_its_duplicate_with_it():
     """The abandoned long run goes; the shorter run along it is the only one left there, so it stays."""
     assert drop_rules_of(line(300), line(280, east=2), lifecycle=["disused", None])[0] == ["R05", ""]
+
+
+def test_only_runs_still_kept_count_as_the_longer_run():
+    """The middle run goes because of the longest; the shortest is 8 m from that one, so nothing kept lies along it."""
+    rules, review = drop_rules_of(line(300), line(290, east=4), line(280, east=8))
+    assert rules == ["", "R11", ""] and [(r["osm_key"], r["before"]) for r in review] == [("w1", "along w0 (no name)")]
+
+
+@pytest.mark.parametrize("long, short, same", [
+    ("Sunday Saddle Road", None, True), ("Sunday Saddle Road", " ", True), (None, None, True),
+    ("Winnisook", "winisook", True), ("Bear Claw", "Bearclaw", True),
+    ("Sunday Saddle Road", "Bookends Traverse", False), ("Upper Bowl", "Lower Bowl", False), (None, "Bookends Traverse", False),
+])
+def test_a_run_with_another_name_is_kept_and_flagged(long, short, same):
+    """Only a run without a name or with the name of the longer run is the same run mapped twice."""
+    df = runs({"length_m": 300.0, "name": long}, {"length_m": 280.0, "name": short})
+    out, review = cd.apply_rules(df, gpd.GeoSeries([line(300), line(280, east=2)], index=df["osm_key"], crs=4326))
+    assert out["status"].tolist() == ["model", "dropped" if same else "model"]
+    assert out["drop_rule"].fillna("").tolist() == ["", "R11" if same else ""]
+    assert out["overlaps_longer_run"].tolist() == [0, 0 if same else 1]
+    [row] = review
+    assert (row["rule"], row["osm_key"], row["name"]) == ("R11", "w1", short or "")
+    assert row["action"] == ("drop" if same else "kept; flagged")
+    assert row["before"] == f"along w0 ({long or 'no name'})" and row["osm_link"] == "https://www.openstreetmap.org/way/1"
+    assert row["after"].startswith("dropped" if same else "kept") and row["after"].split()[-1] == "https://www.openstreetmap.org/way/0"
+
+
+def test_a_run_only_scored_stays_so_when_it_lies_along_another():
+    df = runs({"length_m": 300.0, "name": "Main"}, {"length_m": 280.0, "name": "Side", "difficulty_raw": "freeride"})
+    out, review = cd.apply_rules(df, gpd.GeoSeries([line(300), line(280, east=2)], index=df["osm_key"], crs=4326))
+    assert out.loc[1, ["status", "overlaps_longer_run"]].tolist() == ["score_only", 1] and [r["rule"] for r in review] == ["R03", "R11"]
+
+
+def test_review_files_list_a_kept_run_with_links_to_both(tmp_path):
+    df = runs({"length_m": 300.0, "name": "Main"}, {"length_m": 280.0, "name": "Side"})
+    _, review = cd.apply_rules(df, gpd.GeoSeries([line(300), line(280, east=2)], index=df["osm_key"], crs=4326))
+    cd.write_review(tmp_path / "review.csv", tmp_path / "review.html", review, "")
+    for name in ("review.csv", "review.html"):
+        written = (tmp_path / name).read_text(encoding="utf-8")
+        assert all(part in written for part in ("kept; flagged", "openstreetmap.org/way/0", "openstreetmap.org/way/1"))
+
+
+def test_a_run_along_several_is_compared_with_all_of_them():
+    """The last run lies along two longer ones; it has the name of the shorter of these, so it is that run mapped twice."""
+    placed = [line(300), line(290, east=2), line(280, east=1)]
+    df = runs(*({"length_m": GEOD.geometry_length(geom), "name": name} for geom, name in zip(placed, ("Main", "Side", "side"))))
+    out, review = cd.apply_rules(df, gpd.GeoSeries(placed, index=df["osm_key"], crs=4326))
+    assert out["drop_rule"].fillna("").tolist() == ["", "", "R11"] and out["overlaps_longer_run"].tolist() == [0, 1, 0]
+    assert [(r["osm_key"], r["before"]) for r in review] == [("w2", "along w1 (Side)"), ("w1", "along w0 (Main)")]
+
+
+def test_kept_runs_do_not_count_as_dropped_in_the_summary():
+    df = runs({"length_m": 300.0, "name": "Main"}, {"length_m": 290.0, "name": "Side"}, {"length_m": 280.0})
+    out, review = cd.apply_rules(df, gpd.GeoSeries([line(300), line(290, east=2), line(280, east=1)], index=df["osm_key"], crs=4326))
+    summary = cd.summarize(out, review)
+    rule = next(row for row in summary["funnel"] if row["rule"] == "R11")
+    assert (rule["action"], rule["n"], rule["n_by_class"], rule["n_left"]) == ("drop", 1, {"intermediate": 1}, 2)
+    assert summary["flag_counts"]["overlaps_longer_run"] == 1 and summary["status_counts"] == {"model": 2, "dropped": 1}
 
 
 def test_duplicates_are_found_at_any_place():
@@ -459,8 +518,15 @@ def data_dir(tmp_path, big_frame):
         pyogrio.write_dataframe(gpd.GeoDataFrame(rows, geometry=shapes[layer], crs=4326), merged, layer=layer, promote_to_multi=False)
     big_frame.to_csv(tmp_path / "model" / "difficulty_dataset.csv", index=False)
     (tmp_path / "model" / "difficulty_dataset.json").write_text(json.dumps(
-        {"inputs": {"ski_nature_merged": file_signature(merged)}, "input_snapshot": "2026-11-08T21:21:00Z"}))
+        {"inputs": {"ski_nature_merged": file_signature(merged)}, "input_snapshot": "2026-11-08T21:21:00Z",
+         "rules_hash": bd.rules_hash()}))
     return tmp_path
+
+
+def change_manifest(data_dir, **values):
+    """Change entries of the manifest that build_dataset.py leaves beside the dataset."""
+    path = data_dir / "model" / "difficulty_dataset.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | values))
 
 
 def run_script(data_dir, *options):
@@ -536,6 +602,7 @@ def test_what_makes_the_script_run_again(data_dir, monkeypatch, change):
         (data_dir / "model" / "difficulty_cleaning_review.html").unlink()
     elif change == "a setting changed":
         monkeypatch.setattr(mc, "SHORT_M", 120)
+        change_manifest(data_dir, rules_hash=bd.rules_hash())       # the dataset was built again with it, and is the same
     else:
         dataset = data_dir / "model" / "difficulty_dataset.csv"
         dataset.write_text(dataset.read_text())
@@ -545,12 +612,25 @@ def test_what_makes_the_script_run_again(data_dir, monkeypatch, change):
 
 def test_rules_cover_the_settings_and_the_code():
     assert cd.rules()["config_hash"] == mc.config_hash()
-    assert {"clean_dataset.py", "model_config.py", "run_groups.py"} <= set(cd.rules()["code_md5"])
+    assert {"clean_dataset.py", "model_config.py", "run_groups.py", "merge_features.py"} <= set(cd.rules()["code_md5"])
 
 
 def test_report_writes_nothing(data_dir, capsys):
     run_script(data_dir, "--report")
     assert not [name for name in FILES if (data_dir / "model" / name).exists()] and "3,998" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("options", [(), ("--report",)])
+def test_the_counts_per_rule_are_printed_when_no_split_qualifies(data_dir, big_frame, capsys, options):
+    """One group with over a third of the runs makes its fold too large with every seed."""
+    group = big_frame["group_id"].mask(big_frame.index < 1500, "g0")
+    big_frame.assign(group_id=group).to_csv(data_dir / "model" / "difficulty_dataset.csv", index=False)
+    with pytest.raises(SystemExit, match="no split"):
+        run_script(data_dir, *options)
+    printed = capsys.readouterr().out
+    assert "4,060 runs" in printed and all(rule in printed for rule in cd.RULES)
+    assert '"model": 3998' in printed and "flag_counts" in printed
+    assert not [name for name in FILES if (data_dir / "model" / name).exists()]
 
 
 def test_failed_self_check_stops_before_writing(data_dir, monkeypatch):
@@ -565,6 +645,15 @@ def test_changed_merged_file_is_refused(data_dir):
     merged.write_bytes(merged.read_bytes() + b" ")
     with pytest.raises(SystemExit, match="ski_nature_merged.gpkg.*build_dataset.py"):
         run_script(data_dir)
+
+
+@pytest.mark.parametrize("options", [(), ("--force",), ("--report",)])
+@pytest.mark.parametrize("recorded", ["of older code", None])
+def test_dataset_built_with_other_rules_is_refused(data_dir, recorded, options):
+    change_manifest(data_dir, rules_hash=recorded)
+    with pytest.raises(SystemExit, match="Run difficulty_model/build_dataset.py first"):
+        run_script(data_dir, *options)
+    assert not [name for name in FILES if (data_dir / "model" / name).exists()]
 
 
 @pytest.mark.parametrize("name", ["difficulty_dataset.csv", "difficulty_dataset.json"])

@@ -157,7 +157,7 @@ def make_model_frame(n: int = 600, groups: int = 30, seed: int = 0) -> pd.DataFr
         elevation_flags=[";".join(pipeline_flags.columns[row == 1]) or None for row in pipeline_flags.to_numpy()],
         drop_m=np.where(uphill == 1, -vertical, vertical), drawn_uphill=uphill, steep_flag=steep, mixed_sources=mixed_sources,
         very_short=(length < 50).astype(int), short=((length >= 50) & (length < 100)).astype(int),
-        very_long=(length > 5000).astype(int), flat=(vertical < 5).astype(int),
+        very_long=(length > 5000).astype(int), flat=(vertical < 5).astype(int), overlaps_longer_run=0,
         closed_loop=df["sinuosity"].isna().astype(int), lifecycle=pd.Series(np.nan, index=rows, dtype="str"),
         tag_keys=pd.Series(np.nan, index=rows, dtype="str"), has_label_like_tag=0)
 

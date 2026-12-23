@@ -53,20 +53,20 @@ Reads three files of `<data-dir>/out/`: `ski_nature_merged.gpkg` (tags and lines
 Runs within 2 km of each other, or within 25 km when they belong to the same resort, form a **group** (`group_id`): a resort with its neighbours.
 
 ## Step 2: cleaning and test runs (`clean_dataset.py`)
-Reads `difficulty_dataset.csv`, and the run lines of `ski_nature_merged.gpkg` to find runs mapped twice. It stops if that file changed since step 1.
+Reads `difficulty_dataset.csv`, and the run lines of `ski_nature_merged.gpkg` to find runs mapped twice. It stops if that file, or the code or settings of step 1 (any edit of `model_config.py` counts), changed since step 1: run step 1 again first.
 
 | File | Contents |
 |---|---|
 | `difficulty_model_data.csv` | Every run and column of the dataset, plus the columns below |
 | `difficulty_cleaning.json` | Runs per rule, status, flag and split; dropped share per class; the random seeds used |
-| `difficulty_cleaning_review.csv/.html` | Every run that was dropped, repaired, only scored or merged from different ratings, with links to openstreetmap.org |
+| `difficulty_cleaning_review.csv/.html` | Every run that was dropped, repaired, only scored, merged from different ratings, or kept although it lies along a longer run, with links to openstreetmap.org |
 
 | Added column | Meaning |
 |---|---|
 | `status` | `model` (used to fit or test), `score_only` (gets a prediction only) or `dropped` |
 | `drop_rule` | The rule that dropped the run |
 | `y`, `y6` | The rating as class 0-3, and as one of six levels (novice 0 to extreme 5) |
-| `very_short`, `short`, `very_long`, `flat`, `drawn_uphill`, `steep_flag`, `dem_coarse`, `mixed_sources`, `label_conflict`, `is_road`, `closed_loop`, `aspect_missing` | Flags, 0 or 1 (`dem_coarse` and `is_road` are in the dataset already) |
+| `very_short`, `short`, `very_long`, `flat`, `overlaps_longer_run`, `drawn_uphill`, `steep_flag`, `dem_coarse`, `mixed_sources`, `label_conflict`, `is_road`, `closed_loop`, `aspect_missing` | Flags, 0 or 1 (`dem_coarse` and `is_road` are in the dataset already) |
 | `slope_p90_grp_rank` and the rest of block G in `model_config.py` | How steep, long and high the run is beside the others of its group that are not dropped |
 | `trail_id` | Runs of one group with the same name share it; a run without a name has its own |
 | `split` | `dev`, `test` or `test_in` (see below); empty unless `status` is `model` |
@@ -87,7 +87,7 @@ Applied in this order. A run is dropped by the first drop rule that matches, whe
 | R08 | has less than 5 m of vertical | Flag `flat` |
 | R09 | has heights from two height datums | Dropped |
 | R10 | is steeper than 55 degrees over half its length | Dropped |
-| R11 | lies within 5 m of a longer run of its group for 90% of its length (for runs under 20 m: within a quarter of their length). A longer run that a rule above dropped does not count | Dropped; the longer run stays |
+| R11 | lies within 5 m of a longer run of its group for 90% of its length (for runs under 20 m: within a quarter of their length). A longer run that was itself dropped, by this rule or one above, does not count | No name, or the same name (small misspellings ignored): dropped as mapped twice; the longer run stays. Another name: kept, flag `overlaps_longer_run`, and listed for review as "kept; flagged" |
 | R12 | is drawn uphill | Flag `drawn_uphill` |
 | R13 | has a grade over 100% | Flag `steep_flag` |
 | R14 | has heights from 10 m or 30 m data | Flag `dem_coarse` |

@@ -20,8 +20,9 @@ changed. Writes, under <data-dir>/model/:
                                        cv_fold_r1..r3   fold 0-4 of dev runs, for three repeats
                                        Read it with model_config.read_table.
     difficulty_cleaning.json           runs per rule, status, flag and split, and the seeds used
-    difficulty_cleaning_review.csv     one row per run and rule that dropped it, repaired a value
-    difficulty_cleaning_review.html    or took it out of modeling, with openstreetmap.org links
+    difficulty_cleaning_review.csv     one row per run and rule that dropped it, repaired a value,
+    difficulty_cleaning_review.html    took it out of modeling or found it lying along a longer run
+                                       of another name, with openstreetmap.org links
 
 RULES lists the rules in the order they are applied; a run is dropped by the first drop rule that
 matches. No rule looks at a rating together with the terrain, so a rating that seems wrong for its
@@ -55,9 +56,10 @@ from sklearn.model_selection import GroupKFold
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "osm_data"))
 
+import build_dataset  # noqa: E402
+import merge_features  # noqa: E402
 import model_config as mc  # noqa: E402
 import run_groups  # noqa: E402
-from build_dataset import code_md5  # noqa: E402
 from common import (  # noqa: E402
     DEFAULT_DATA_DIR,
     finish,
@@ -72,7 +74,7 @@ from common import (  # noqa: E402
 from download_dem import read_ski_ways, text  # noqa: E402
 from elevation import file_signature, utm_epsg  # noqa: E402
 from load_database import INPUT_NAME  # noqa: E402
-from merge_features import osm_link, write_csv  # noqa: E402
+from merge_features import compare_names, name_key, osm_link, write_csv  # noqa: E402
 
 RULES = {  # rule -> (what it does to a run, which runs it applies to), in the order applied
     "R01": ("repair", "rating written with capitals or spaces, or as a list (the hardest is taken)"),
@@ -85,7 +87,7 @@ RULES = {  # rule -> (what it does to a run, which runs it applies to), in the o
     "R08": ("flag", f"less than {mc.FLAT_VERTICAL_M} m of vertical"),
     "R09": ("drop", "heights from two height datums"),
     "R10": ("drop", f"steeper than {mc.MAX_MEDIAN_SLOPE_DEG} degrees over half its length"),
-    "R11": ("drop", "lies along a longer run of its group (mapped twice)"),
+    "R11": ("drop", "lies along a longer run of its group and has no name or the same one (with another name: kept and flagged)"),
     "R12": ("flag", "drawn uphill"),
     "R13": ("flag", "a grade over 100%"),
     "R14": ("flag", "some heights from 10 m or 30 m data"),
@@ -97,17 +99,18 @@ RULES = {  # rule -> (what it does to a run, which runs it applies to), in the o
     "R20": ("repair", "no main direction because the ground is flat: aspect set to neutral values"),
 }
 FLAGS = {  # flag column (0 or 1) -> the rule that sets it
-    "very_short": "R06", "flat": "R08", "drawn_uphill": "R12", "steep_flag": "R13", "dem_coarse": "R14",
-    "mixed_sources": "R15", "label_conflict": "R16", "short": "R17", "very_long": "R17", "is_road": "R18",
-    "closed_loop": "R19", "aspect_missing": "R20"}
+    "very_short": "R06", "flat": "R08", "overlaps_longer_run": "R11", "drawn_uphill": "R12", "steep_flag": "R13",
+    "dem_coarse": "R14", "mixed_sources": "R15", "label_conflict": "R16", "short": "R17", "very_long": "R17",
+    "is_road": "R18", "closed_loop": "R19", "aspect_missing": "R20"}
 STATUSES = ("model", "score_only", "dropped")   # what a run is used for: fitting and testing, only a prediction, nothing
 SPLITS = ("dev", "test", "test_in")             # parts of the runs with status model
 LARGEST_GROUPS = 5                              # groups listed per split in the manifest
 
 
 def rules() -> dict:
-    """The settings, this script, and the module that works out block G (any edit runs the cleaning again)."""
-    return {"config_hash": mc.config_hash(), "code_md5": code_md5(__file__, mc.__file__, run_groups.__file__)}
+    """The settings, this script, and the modules that work out block G and compare names (any edit runs the cleaning again)."""
+    return {"config_hash": mc.config_hash(),
+            "code_md5": build_dataset.code_md5(__file__, mc.__file__, run_groups.__file__, merge_features.__file__)}
 
 
 def rules_hash() -> str:
@@ -122,23 +125,31 @@ def osm_page(key: str) -> str:
     return osm_link({"w": "way", "r": "relation"}[key[0]], key[1:])
 
 
-def find_duplicates(df: pd.DataFrame, geoms: gpd.GeoSeries) -> pd.Series:
-    """Find the runs that lie along a longer run of their group (rule R11).
+def find_overlaps(df: pd.DataFrame, geoms: gpd.GeoSeries) -> tuple[pd.Series, pd.Series]:
+    """Find the runs that lie along a longer run of their group, and which of them are that run mapped twice (rule R11).
 
     A run lies along another when at least DUPLICATE_OVERLAP_SHARE of it is within
     DUPLICATE_GAP_M of it, or within DUPLICATE_GAP_SHARE of its own length if that is less, so
-    that a very short run is not lost for touching a long one. Of two equally long runs the
-    first in the table counts as the longer.
+    that a very short run is not lost for touching a long one. It is the same run mapped twice
+    if it has no name or the name of the longer one (merge_features.compare_names, which allows
+    small misspellings).
+
+    The runs are looked at from the longest to the shortest, and each is compared only with
+    longer runs that are not themselves duplicates. Of two equally long runs the first in the
+    table counts as the longer.
 
     Args:
-        df: The runs to compare: osm_key, group_id and length_m.
+        df: The runs to compare: osm_key, group_id, name and length_m.
         geoms: The run lines in EPSG:4326, by osm_key.
 
     Returns:
-        For each duplicate, the osm_key of the longest run it lies along, with the index of df.
-        Other runs are left out.
+        A (longer, duplicate) tuple of two columns with the index of df. longer is the osm_key
+        of the run that this one lies along, NaN if there is none; of several, the longest one
+        that it duplicates, or else the longest. duplicate is True if it is that run mapped
+        twice.
     """
-    found = [pd.Series(dtype="str")]
+    longer = pd.Series(np.nan, index=df.index, dtype="str")
+    duplicate = pd.Series(False, index=df.index)
     for _, runs in df.groupby("group_id"):
         runs = runs.sort_values("length_m", ascending=False, kind="stable")
         lines = geoms.loc[runs["osm_key"]]
@@ -150,16 +161,25 @@ def find_duplicates(df: pd.DataFrame, geoms: gpd.GeoSeries) -> pd.Series:
         run, other = run[other < run], other[other < run]           # the longer run comes first
         beside = shapely.length(shapely.intersection(lines[run], shapely.buffer(lines[other], reach[run])))
         along = beside >= mc.DUPLICATE_OVERLAP_SHARE * length[run]
-        longest = pd.Series(other[along]).groupby(run[along]).min()
-        found.append(pd.Series(runs["osm_key"].to_numpy()[longest], index=runs.index[longest.index]))
-    return pd.concat(found)
+        names = [name_key(name) for name in runs["name"]]           # None for a run without a name
+        dropped = set()
+        for i, others in pd.Series(other[along]).groupby(run[along]):       # i goes from the longest run to the shortest
+            kept = sorted(set(others) - dropped)
+            same = [j for j in kept if names[i] is None or (names[j] and compare_names(names[i], names[j])[0])]
+            if same:
+                dropped.add(i)
+            if kept:
+                longer[runs.index[i]] = runs["osm_key"].iloc[(same or kept)[0]]
+                duplicate[runs.index[i]] = bool(same)
+    return longer, duplicate
 
 
 def apply_rules(df: pd.DataFrame, geoms: gpd.GeoSeries) -> tuple[pd.DataFrame, list[dict]]:
     """Give every run its status, target and flags, and repair what can be repaired.
 
     The rules are those of RULES, in that order. Drop rules also apply to runs without a usable
-    rating. Flags describe the run, so dropped runs have them too.
+    rating. Flags describe the run, so dropped runs have them too, except overlaps_longer_run,
+    which marks the runs that rule R11 keeps.
 
     Args:
         df: The dataset of build_dataset.py, with a unique index.
@@ -169,9 +189,9 @@ def apply_rules(df: pd.DataFrame, geoms: gpd.GeoSeries) -> tuple[pd.DataFrame, l
         A (runs, review) tuple. runs is df with the added columns status, drop_rule, y, y6 and
         FLAGS, and with neutral aspect values where there were none. review has one dict per
         run and rule for the rules that drop, repair or re-route a run or keep one of several
-        ratings: rule, action, before and after (what the rule looked at and what became of
-        it), osm_key, osm_link, member_links (the OSM objects a merged run was made from),
-        map_link, name, resort and difficulty_raw.
+        ratings, and for the runs that R11 keeps: rule, action, before and after (what the rule
+        looked at and what became of it), osm_key, osm_link, member_links (the OSM objects a
+        merged run was made from), map_link, name, resort and difficulty_raw.
     """
     raw = df["difficulty_raw"]
     label, reading = (pd.Series(values, index=df.index, dtype="str")
@@ -185,12 +205,12 @@ def apply_rules(df: pd.DataFrame, geoms: gpd.GeoSeries) -> tuple[pd.DataFrame, l
         """Whether elevation.py gave the run any of these flags."""
         return pd.Series([not flags.isdisjoint(names) for flags in pipeline_flags], index=df.index)
 
-    def note(rule: str, where: pd.Series, before: pd.Series | str, after: pd.Series | str) -> None:
-        """Add a review row for every run where `where` is True."""
+    def note(rule: str, where: pd.Series, before: pd.Series | str, after: pd.Series | str, action: str | None = None) -> None:
+        """Add a review row for every run where `where` is True; action is that of the rule unless given."""
         before, after = (pd.Series(value, index=df.index)[where] for value in (before, after))
         for run, was, now in zip(df[where].to_dict("records"), before, after):
             members = (text(run["merged_ids"]) or "").split(";")
-            review.append({"rule": rule, "action": RULES[rule][0], "before": was, "after": now, "osm_key": run["osm_key"],
+            review.append({"rule": rule, "action": action or RULES[rule][0], "before": was, "after": now, "osm_key": run["osm_key"],
                            "osm_link": osm_page(run["osm_key"]),
                            "member_links": " ".join(osm_page(key) for key in members if key), "map_link": run["map_link"],
                            **{c: text(run[c]) or "" for c in ("name", "resort", "difficulty_raw")}})
@@ -214,9 +234,14 @@ def apply_rules(df: pd.DataFrame, geoms: gpd.GeoSeries) -> tuple[pd.DataFrame, l
     drop("R09", flagged("mixed_datum"), df["vertical_datum"])
     drop("R10", df["slope_p50_deg"] > mc.MAX_MEDIAN_SLOPE_DEG,
          [f"median slope {slope:.1f} degrees" for slope in df["slope_p50_deg"]])
-    longer = find_duplicates(out[out["status"] != "dropped"], geoms).reindex(df.index)
-    drop("R11", longer.notna(), "along " + longer,
-         longer.map(lambda key: f"dropped; kept {osm_page(key)}", na_action="ignore"))
+    longer, duplicate = find_overlaps(out[out["status"] != "dropped"], geoms)
+    longer, duplicate = longer.reindex(df.index), duplicate.reindex(df.index, fill_value=False)
+    overlaps = longer.notna() & ~duplicate
+    names = dict(zip(df["osm_key"], df["name"]))
+    along = ["" if pd.isna(key) else f"along {key} ({text(names[key]) or 'no name'})" for key in longer]
+    page = pd.Series(["" if pd.isna(key) else osm_page(key) for key in longer], index=df.index, dtype="str")
+    drop("R11", duplicate, along, "dropped; kept " + page)
+    note("R11", overlaps, along, "kept, its name differs from that of " + page, "kept; flagged")
     conflict, level = df["label_conflict_values"].notna(), df["aspect_main_deg"].isna()
     note("R16", conflict, df["label_conflict_values"], label.fillna(""))
     note("R20", level, "no main direction", "northness 0, eastness 0, aspect_spread 1")
@@ -224,7 +249,7 @@ def apply_rules(df: pd.DataFrame, geoms: gpd.GeoSeries) -> tuple[pd.DataFrame, l
     length = df["length_m"]
     flags = {
         "very_short": length < mc.VERY_SHORT_M, "flat": df["vertical_m"] < mc.FLAT_VERTICAL_M,
-        "drawn_uphill": flagged("uphill") | (df["drop_m"] <= 0), "steep_flag": flagged("steep"),
+        "overlaps_longer_run": overlaps, "drawn_uphill": flagged("uphill") | (df["drop_m"] <= 0), "steep_flag": flagged("steep"),
         "dem_coarse": flagged("coarse"), "mixed_sources": flagged("mixed_sources"), "label_conflict": conflict,
         "short": (length >= mc.VERY_SHORT_M) & (length < mc.SHORT_M), "very_long": length > mc.VERY_LONG_M,
         "closed_loop": df["sinuosity"].isna(), "aspect_missing": level}     # is_road is in the dataset already
@@ -382,7 +407,7 @@ def summarize(df: pd.DataFrame, review: list[dict]) -> dict:
         (runs it applied to; for a drop rule, runs it dropped), n_by_class (the same per class,
         with freeride, unlabelled and unknown beside the four target classes) and n_left (runs
         with a rating on the scale that no rule so far has dropped); status_counts;
-        dropped_share_by_class (0 to 1); flag_counts.
+        dropped_share_by_class (0 to 1); flag_counts (among them the runs that R11 keeps).
     """
     label = [name or reading for name, reading in map(mc.normalize_label, df["difficulty_raw"])]
     kind = pd.Series([mc.CLASS_NAMES[mc.TARGET_MAP[name]] if name in mc.TARGET_MAP else name for name in label], index=df["osm_key"])
@@ -391,6 +416,7 @@ def summarize(df: pd.DataFrame, review: list[dict]) -> dict:
         matched[row["rule"]].add(row["osm_key"])
     for flag, rule in FLAGS.items():
         matched[rule].update(df.loc[df[flag] == 1, "osm_key"])
+    matched["R11"] = set(df.loc[df["drop_rule"] == "R11", "osm_key"])       # it also lists and flags runs that it keeps
     funnel, out = [], set()
     for rule, (action, what) in RULES.items():
         if action in ("score_only", "drop"):
@@ -511,15 +537,19 @@ def write_review(csv_path: Path, html_path: Path, rows: list[dict], meta: str) -
 
 # ---------------------------------------------------------------- main
 
-def print_summary(summary: dict) -> None:
-    """Print the runs per rule as a table, then the other counts."""
+def print_rules(summary: dict) -> None:
+    """Print the runs per rule as a table, then the runs per status and flag (summary is that of summarize)."""
     print(f"{summary['rows']:,} runs in the dataset")
     table = pd.DataFrame(summary["funnel"])[["rule", "action", "n", "n_left", "what"]]
     print(table.to_string(index=False, formatters={"n": "{:,}".format, "n_left": "{:,}".format}))
     for name in ("status_counts", "dropped_share_by_class", "flag_counts"):
         print(f"{name}: {json.dumps(summary[name])}")
+
+
+def print_splits(splits: dict) -> None:
+    """Print the sizes and seeds of the splits (splits is the summary of assign_splits)."""
     for name in ("rows_by_split", "seeds", "fold_sizes", "largest_groups"):
-        print(f"{name}: {json.dumps(summary['splits'][name])}")
+        print(f"{name}: {json.dumps(splits[name])}")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -548,6 +578,8 @@ def main(argv: list[str] | None = None) -> None:
     inputs = {f.stem: file_signature(f) for f in (src, merged)}
     if built is None or built["inputs"].get(merged.stem) != inputs[merged.stem]:
         sys.exit(f"{src.name} was not built from {merged.name} as it is now. Run difficulty_model/build_dataset.py first.")
+    if built.get("rules_hash") != build_dataset.rules_hash():
+        sys.exit(f"{src.name} was built with other settings or code. Run difficulty_model/build_dataset.py first.")
     rh = rules_hash()
     previous = read_json(manifest_path) or {}
     if (not (args.force or args.report) and all(f.exists() for f in (dst, *review_files))
@@ -561,8 +593,9 @@ def main(argv: list[str] | None = None) -> None:
     df, review = apply_rules(dataset, ways[ways["layer"] == "lines"].set_index("osm_key").geometry)
     df = df.join(run_groups.context_features(df[df["status"] != "dropped"]))
     summary = summarize(df, review)
+    print_rules(summary)        # before the splits: these counts help to see why there is no split when that fails
     df, summary["splits"] = assign_splits(df)
-    print_summary(summary)
+    print_splits(summary["splits"])
     failures = self_checks(df, len(dataset))
     for f in failures:
         print("SELF-CHECK FAILED:", f)
