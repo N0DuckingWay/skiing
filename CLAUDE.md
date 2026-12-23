@@ -51,7 +51,8 @@ osm_data/                      OSM data pipeline
 difficulty_model/              run difficulty model (roadmap stage 2), being built
   README.md                    user docs: purpose, run order (keep in sync)
   model_config.py              every setting: seeds, target classes, predictor lists, limits, config_hash()
-  tests/                       pytest suite (model_config)
+  sample_features.py           per-run steepness figures from its way_samples, weighted by length (no file access)
+  tests/                       pytest suite (model_config, sample_features)
 scripts/check_claude_md.sh     Stop-hook helper (CLAUDE.md freshness reminder)
 .github/workflows/             ci.yml, claude.yml, claude-code-review.yml
 .claude/settings.json          project hooks (Stop hook for CLAUDE.md freshness)
@@ -187,7 +188,7 @@ Project copy of GDAL's OSM config: more closed-way polygon keys, ski and land-co
 - Scripts are re-runnable and idempotent: skip when output is newer than input; write via `tmp_` file then rename; clean intermediates.
 - Docs live next to code: update `osm_data/README.md` whenever behavior, flags or outputs change.
 - Never commit data (`*.osm.pbf`, `osm_data/data/`, indexes) or credentials (`proxyinfo.txt`).
-- Tests: `python -m pytest osm_data/tests difficulty_model/tests`. `osm_data/tests` (merge_features, download_dem, elevation, feature_ids matching, run_features inside/near on synthetic shapes; the elevation tests use synthetic tilted-plane GeoTIFFs from `tests/dem_fixtures.py`, no network); `difficulty_model/tests` (label clean-up, predictor allowlist, config hash; no real data, no database). `check_outputs.py` validates the filter outputs; cleaning steps and id changes are checked by hand through their review files. The database loading itself has no automated tests.
+- Tests: `python -m pytest osm_data/tests difficulty_model/tests`. `osm_data/tests` (merge_features, download_dem, elevation, feature_ids matching, run_features inside/near on synthetic shapes; the elevation tests use synthetic tilted-plane GeoTIFFs from `tests/dem_fixtures.py`, no network); `difficulty_model/tests` (label clean-up, predictor allowlist, config hash, per-run steepness figures on synthetic samples; no real data, no database). `check_outputs.py` validates the filter outputs; cleaning steps and id changes are checked by hand through their review files. The database loading itself has no automated tests.
 
 ## CI and GitHub
 - Default branch on GitHub (`N0DuckingWay/skiing`): `main`; open PRs against it. The repo setting "Automatically delete head branches" is on, so a PR's source branch is deleted on GitHub when it merges (local branches and worktrees are not touched). `ci.yml` runs on pushes to `main` and on PRs, with a size gate for PRs (PRs touching one file and 50 or fewer changed lines, clean merges of `main`, and workflow-only PRs skip).

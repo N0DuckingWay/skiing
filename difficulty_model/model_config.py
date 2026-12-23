@@ -49,6 +49,22 @@ IN_RESORT_SHARE = 0.15      # share of the trails outside the out-of-resort test
 GROUP_LINK_M = 2000         # runs with a start, middle or end point this close belong to one group
 MIN_GROUP_RUNS = 8          # groups with fewer runs get no local-context values (block G), only ctx_missing
 
+# ---------------------------------------------------------------- figures from the slope samples
+
+# Used by sample_features.py. The first six name the columns they fill, which block C lists too.
+SLOPE_PERCENTILES = (50, 75, 95, 99)    # slope_p<N>_deg: percentiles of the ground slope (elevation.py writes p90)
+ALONG_PERCENTILES = (50, 90)            # along_p<N>_deg: percentiles of the slope along the run
+STEEPEST_WINDOWS_M = (50, 100, 200)     # steepest_<W>m_deg: mean slope of the steepest stretch this long
+STEEPEST_ALONG_WINDOWS_M = (100,)       # steepest_<W>m_along_deg: the same for the slope along the run
+LONGEST_OVER_DEG = (25, 30)             # longest_over_<X>_m: longest stretch at least this steep
+LENGTH_OVER_DEG = (30,)                 # len_over_<X>_m: total length at least this steep
+WINDOW_MAX_SPACING_M = {50: 10}         # window -> widest sample spacing it is measured on; windows not here: any
+BRIDGE_M = 5                            # a gentler dip shorter than this does not end a steep stretch
+FLAT_SLOPE_DEG = 5                      # flat_pct: ground slope under this
+UPHILL_ALONG_DEG = -2                   # uphill_pct: slope along the run under this (negative = climbing)
+TRAVERSE_SLOPE_DEG = 15                 # traverse_pct: ground at least this steep ...
+TRAVERSE_ALONG_DEG = 5                  # ... crossed with a slope along the run under this, up or down
+
 # ---------------------------------------------------------------- predictors
 
 RANGE_BAND_COLUMNS = [f"{kind}_{band}_pct" for kind in ("slope", "along")   # share of length in each steepness band
