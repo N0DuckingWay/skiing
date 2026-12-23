@@ -184,9 +184,26 @@ COMPLEXITY: dict[str, dict[str, int]] = {
     "F6": {"hidden_layer_sizes": 1, "alpha": -1, "max_iter": 1},
 }
 
+# Used by ordinal_models.py.
+BASELINE_COLUMNS = {"B1": "slope_p90_deg", "B2": "slope_p90_grp_rank"}  # the one predictor of each one-variable baseline
+FAMILY_LISTS = {"F1": "linear", "F2": "linear_full", "F3": "tree", "F4": "tree", "F5": "tree",
+                "F6": "tree"}   # the predictor list of feature_spec.json each family uses
+FAMILY_PARAMS = {  # settings a family is built with unless others are given; for the rest the library's defaults hold
+    "F2": {"max_iter": 5000},           # enough for the solver to settle at every C that is tried
+    "F3": {"n_estimators": 500},
+    "F4": {"n_estimators": 800, "early_stopping_rounds": 50, "learning_rate": 0.1},
+    "F5": {"n_estimators": 800, "early_stopping_rounds": 50, "learning_rate": 0.1},
+}
+LOGIT_MAX_ITER = 500        # steps the ordered logit may take to find its coefficients
+CLIP_PERCENTILES = (0.5, 99.5)  # linear models: values beyond these percentiles of the training runs are moved to them
+SPLINE_SETTINGS = {"n_knots": 4, "degree": 3, "include_bias": False}    # curve of a spline predictor: 5 columns
+EARLY_STOP_SHARE = 0.15     # share of the training groups that decides when boosting stops
+TEMPERATURE_RANGE = (0.05, 20)  # temperatures tried when probabilities are recalibrated; 1 changes nothing
+PO_LIMIT_SE = 2             # slopes of two thresholds further apart than this many standard errors are not proportional
+
 # ---------------------------------------------------------------- metrics
 
-# Used by model_metrics.py.
+# Used by model_metrics.py; LOGIT_CLIP also by ordinal_models.py.
 QUANTILE_BINS = 10          # bins of about equal size behind the calibration error and the PSI
 PSI_FLOOR = 1e-4            # share an empty bin counts as in the PSI, which takes the logarithm of the shares
 LOGIT_CLIP = 1e-6           # probabilities this close to 0 or 1 are moved to this distance before a logit is taken
