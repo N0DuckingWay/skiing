@@ -40,6 +40,24 @@ SCORE_ONLY_LABELS = ("freeride",)       # real labels off the scale: runs are sc
 LABEL_KEY_PATTERN = r"difficulty|colou?r|symbol"  # tag keys that give the rating away; never a predictor
 LIFECYCLE_PREFIXES = ("abandoned", "disused", "proposed", "razed", "removed")  # tag prefixes of runs that aren't in use
 
+# ---------------------------------------------------------------- OSM tags, shape and place
+
+# Used by build_dataset.py.
+NO_VALUES = ("no", "false", "0")        # tag values that mean the tag does not apply
+GROOMING_TYPES = ("classic", "mogul", "backcountry")    # piste:grooming values grooming_cat keeps; any other is "other"
+CLOSED_LOOP_GAP_M = 20      # a run whose ends are closer than this ...
+CLOSED_LOOP_RATIO = 2       # ... and which is at least this many times longer than that is a loop: no sinuosity
+CANADA_DATUM = "CGVD2013"   # height datum used in Canada only
+CANADA_MIN_LAT = 49.01      # a run north of this and ...
+CANADA_MIN_LON = -128       # ... east of this (so not in Alaska) is in Canada, whatever its datum
+
+# ---------------------------------------------------------------- checks of the built dataset
+
+SHARE_SLACK_PCT = 0.15      # a share may pass 0 or 100 by this much: forest_total_pct adds two rounded shares
+BAND_GAP_MEDIAN_PCT = 0.05  # the bands worked out from the samples must match the pipeline's: median gap under this ...
+BAND_GAP_PCT = 2            # ... and a gap of more points than this ...
+BAND_GAP_SHARE = 0.01       # ... in less than this share of the runs
+
 # ---------------------------------------------------------------- run rules
 
 VERY_SHORT_M = 50           # runs shorter than this are flagged very_short (kept)
