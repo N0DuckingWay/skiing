@@ -7,7 +7,9 @@ changed) and writes, under <data-dir>/out/:
     ski_elevation.gpkg     layer way_elevation: one row per ski way (no geometry), keyed
                            by layer + osm_key ("w123" / "r456", like merged_ids), with
                            start/end/min/max elevation, drop, ascent, descent, 2D and 3D
-                           length, grades, which DEM was used, and flags.
+                           length, grades, which DEM was used, flags, and for runs, run
+                           routes and lifts a summary of the terrain's slope and aspect,
+                           with the share of their length in each steepness band.
                            layer way_profiles: every line ski way as a 3D line (EPSG:4326
                            + height in metres), sampled at the DEM's pixel size.
                            layer way_samples: one point per profile sample of every
@@ -27,7 +29,12 @@ How it measures (details in osm_data/README.md):
               taken from heights 5 m east, west, north and south of it (or one pixel
               away on coarser DEMs): slope (steepest angle), aspect (compass direction
               the ground faces, from true north), the way's heading going downhill, and
-              the slope along and across that heading.
+              the slope along and across that heading. Downhill is decided for each part
+              of a way on its own, because the parts of a merged way can be in any order.
+    bands     the share of a way's length on ground of 10-20, 20-30, 30-40, 40-50 and 50-90
+              degrees, and of 20, 30 and 40 degrees or more: once for the ground's own slope
+              (slope_*_pct) and once for the slope along the way's downhill heading
+              (along_*_pct, where stretches that climb are in no band).
     polygons  min, max and mean height of the area (exactextract, partial pixels
               weighted), each part of the area measured on the best source covering it.
     flags     uphill (a downhill run whose end is 5 m or more above its start; runs are
@@ -117,12 +124,22 @@ SLOPE_BAND_COLUMNS = (                                    # from slope_deg: the 
     + [f"slope_over_{deg:.0f}_pct" for deg in SLOPE_OVER_DEG])
 ALONG_BAND_COLUMNS = [c.replace("slope", "along", 1) for c in SLOPE_BAND_COLUMNS]   # from along_deg: along the run
 BAND_COLUMNS = SLOPE_BAND_COLUMNS + ALONG_BAND_COLUMNS    # all sixteen, in output order
+BAND_TOLERANCE_PCT = 0.01   # self-check: shares may miss their sum or limit by this much (they are stored rounded)
+# Columns of way_elevation after layer, osm_key, kind, name and resort, in output order.
+ELEVATION_TABLE_COLUMNS = [
+    "ele_start", "ele_end", "ele_min", "ele_max", "ele_mean", "drop_m", "ascent_m", "descent_m",
+    "length_2d_m", "length_3d_m", "area_m2", "avg_grade_pct", "max_grade_pct", "p90_grade_pct",
+    "covered_share", "dem_source", "dem_sources", "dem_res_m", "share_1m", "vertical_datum",
+    "spacing_m", "n_samples", "nodata_samples", "flags",
+    "slope_max_deg", "slope_p90_deg", "slope_mean_deg", "cross_p90_deg", "aspect_main_deg",
+    "aspect_main", "aspect_spread", "heading_reversed", *BAND_COLUMNS]
 
 
 def rules() -> dict:
     """Every setting that changes the output, plus this script's md5 (any edit rebuilds)."""
     return {
         "sample_kinds": sorted(SAMPLE_KINDS), "slope_half_m": SLOPE_HALF_M, "flat_deg": FLAT_DEG,
+        "slope_band_edges": list(SLOPE_BAND_EDGES), "slope_over_deg": list(SLOPE_OVER_DEG),
         "uphill_m": UPHILL_M, "lift_reversed_m": LIFT_REVERSED_M, "steep_pct": STEEP_PCT,
         "grade_window_m": GRADE_WINDOW_M, "hysteresis_m": HYSTERESIS_M, "ascent_step_m": ASCENT_STEP_M,
         "coarse_res_m": COARSE_RES_M, "fine_res_m": FINE_RES_M, "spacing_m": [MIN_SPACING_M, MAX_SPACING_M],
@@ -491,17 +508,23 @@ def slope_bands(values: np.ndarray, weight: np.ndarray, prefix: str = "slope") -
     return dict(zip(names, bands + over))
 
 
-def terrain_summary(slope: np.ndarray, aspect: np.ndarray, cross: np.ndarray, reversed_: bool) -> dict:
+def terrain_summary(slope: np.ndarray, aspect: np.ndarray, cross: np.ndarray, reversed_: bool,
+                    weight: np.ndarray | None = None, along: np.ndarray | None = None) -> dict:
     """Per-way summary of its samples' terrain angles (way_elevation columns).
 
     Args:
         slope, aspect, cross: The way's samples' slope_deg, aspect_deg and cross_deg.
-        reversed_: The downhill heading runs against the drawn direction.
+        reversed_: The way as a whole is drawn uphill (it ends higher than it starts).
+        weight: Length each sample stands for (sample_weights). None leaves out the bands.
+        along: The samples' along_deg. None leaves out the bands.
 
     Returns:
         slope_max_deg, slope_p90_deg, slope_mean_deg, cross_p90_deg (absolute),
         aspect_main_deg (circular mean), aspect_main (8-point compass), aspect_spread
-        (0 = all one direction, 1 = no main direction) and heading_reversed (0/1).
+        (0 = all one direction, 1 = no main direction), heading_reversed (0/1) and, given
+        weight and along, the BAND_COLUMNS. Only the bands are weighted by length; the
+        other figures count every sample once. Figures without any finite sample are left
+        out.
     """
     out = {"heading_reversed": int(reversed_)}
     s = slope[np.isfinite(slope)]
@@ -517,6 +540,8 @@ def terrain_summary(slope: np.ndarray, aspect: np.ndarray, cross: np.ndarray, re
         main = math.degrees(math.atan2(e, n)) % 360
         out |= {"aspect_main_deg": main, "aspect_main": COMPASS[int((main + 22.5) // 45) % 8],
                 "aspect_spread": 1 - math.hypot(e, n)}
+    if weight is not None and along is not None:
+        out |= slope_bands(slope, weight) | slope_bands(along, weight, prefix="along")
     return out
 
 
@@ -636,19 +661,23 @@ def measure_lines(ways: gpd.GeoDataFrame, dem: Dem, sink=None) -> tuple[list[dic
             profiles[w] = shapely.MultiLineString([shapely.LineString(p) for p in prof]) if prof else None
             if kinds[w] not in SAMPLE_KINDS:
                 continue
-            # Downhill: the drawn direction unless the way ends higher than it starts.
+            # The way as a whole is drawn uphill (heading_reversed) when it ends higher than it starts.
             reversed_ = m.get("drop_m") is not None and m["drop_m"] < 0
             utm_length = sum(float(d[-1]) for _, _, d in spans)
             scale = lengths[w] / utm_length if utm_length > 0 else 1.0
-            way_cols = []
+            way_cols, weights = [], []
             for p, (start, n, d) in enumerate(spans):
                 sl = slice(start, start + n)
-                heading = grid_headings(np.column_stack([x[sl], y[sl]])) + (180.0 if reversed_ else 0.0)
+                # The parts of a merged way can be in any order, so whether the way as a whole
+                # ends higher says nothing about one part. For a way of one part it is the same.
+                heights = z[sl][np.isfinite(z[sl])]
+                part_reversed = len(heights) > 0 and heights[-1] > heights[0]
+                heading = grid_headings(np.column_stack([x[sl], y[sl]])) + (180.0 if part_reversed else 0.0)
                 ang = terrain_angles(gx[sl], gy[sl], north[sl], heading)
                 keep = terrain[sl]
                 h = np.maximum(SLOPE_HALF_M, dem.res[np.maximum(cell[sl], 0)])
                 fine = keep & (dem.res[np.maximum(cell[sl], 0)] < FINE_RES_M)
-                drawn_along = -ang["along_deg"] if reversed_ else ang["along_deg"]
+                drawn_along = -ang["along_deg"] if part_reversed else ang["along_deg"]
                 gap = np.abs(profile_along(d, z[sl], h) - drawn_along)[fine][::CHECK_EVERY]
                 gaps.append(gap[np.isfinite(gap)])
                 way_cols.append({"way": np.full(keep.sum(), w), "part": np.full(keep.sum(), p),
@@ -656,9 +685,12 @@ def measure_lines(ways: gpd.GeoDataFrame, dem: Dem, sink=None) -> tuple[list[dic
                                  "lon": lon[sl][keep], "lat": lat[sl][keep], "z": z[sl][keep],
                                  **{c: v[keep] for c, v in ang.items()},
                                  "dem_source": dem.source[cell[sl][keep]]})
+                # Kept apart from way_cols, whose arrays all end up in way_samples.
+                weights.append((sample_weights(d) * scale)[keep])
             if way_cols:
                 cols = {c: np.concatenate([wc[c] for wc in way_cols]) for c in way_cols[0]}
-                rows[w] |= terrain_summary(cols["slope_deg"], cols["aspect_deg"], cols["cross_deg"], reversed_)
+                rows[w] |= terrain_summary(cols["slope_deg"], cols["aspect_deg"], cols["cross_deg"], reversed_,
+                                           weight=np.concatenate(weights), along=cols["along_deg"])
                 out.append(cols)
         if sink is not None and out:
             sink({c: np.concatenate([o[c] for o in out]) for c in out[0]})
@@ -965,11 +997,43 @@ def write_review(out: Path, rows: list[dict], meta: str) -> None:
 
 # ---------------------------------------------------------------- checks and output
 
+def band_checks(table: pd.DataFrame) -> list[str]:
+    """Check the steepness-band shares of the table (part of self_checks).
+
+    Args:
+        table: The way_elevation table, with slope_max_deg and all BAND_COLUMNS.
+
+    Returns:
+        Failure messages: shares outside 0..100, "over" shares that are not the sum of their
+        bands, bands missing where there is a slope (or present where there is none), and
+        more steep ground along the run than the ground itself has.
+    """
+    fails = []
+
+    def fail(bad: pd.Series, what: str) -> None:
+        if bad.any():
+            fails.append(f"{bad.sum():,} ways with {what}, e.g. {table[bad].iloc[0]['osm_key']}")
+
+    bands = table[BAND_COLUMNS].astype(float).round(3)      # as stored
+    fail(((bands < 0) | (bands > 100)).any(axis=1), "band shares outside 0..100")
+    fail(bands.isna().ne(table["slope_max_deg"].isna(), axis=0).any(axis=1),
+         "band shares missing where slope_max_deg is not, or the reverse")
+    for deg in SLOPE_OVER_DEG:
+        slope_over, along_over = f"slope_over_{deg:.0f}_pct", f"along_over_{deg:.0f}_pct"
+        for over, columns in ((slope_over, SLOPE_BAND_COLUMNS), (along_over, ALONG_BAND_COLUMNS)):
+            parts = [c for lo, c in zip(SLOPE_BAND_EDGES[:-1], columns) if lo >= deg]
+            fail((bands[over] - bands[parts].sum(axis=1)).abs() > BAND_TOLERANCE_PCT,
+                 f"{over} different from the sum of its bands")
+        fail(bands[along_over] - bands[slope_over] > BAND_TOLERANCE_PCT, f"{along_over} above {slope_over}")
+    return fails
+
+
 def self_checks(table: pd.DataFrame, n_ways: int, along: dict | None = None) -> list[str]:
     """Check the table before anything is written.
 
     Args:
-        table: The way_elevation table.
+        table: The way_elevation table. Its steepness bands are checked (band_checks) only
+            when it has them.
         n_ways: Number of ski ways read.
         along: The along-slope check from measure_lines (None skips it). The along-way
             slope from the terrain gradient must agree with the profile's own grade, or
@@ -994,6 +1058,8 @@ def self_checks(table: pd.DataFrame, n_ways: int, along: dict | None = None) -> 
     bad = (table["ele_min"] < lo) | (table["ele_max"] > hi)
     if bad.any():
         fails.append(f"{bad.sum():,} ways with heights outside {lo:g}..{hi:g} m, e.g. {table[bad].iloc[0]['osm_key']}")
+    if set(BAND_COLUMNS) <= set(table.columns):
+        fails += band_checks(table)
     return fails
 
 
@@ -1091,12 +1157,7 @@ def main() -> None:
     head = ["layer", "osm_key", "kind", "name", "resort"]
     table = pd.concat([pd.concat([line_ways[head], pd.DataFrame(line_rows)], axis=1),
                        pd.concat([area_ways[head], pd.DataFrame(area_rows)], axis=1)], ignore_index=True)
-    columns = head + ["ele_start", "ele_end", "ele_min", "ele_max", "ele_mean", "drop_m", "ascent_m", "descent_m",
-                      "length_2d_m", "length_3d_m", "area_m2", "avg_grade_pct", "max_grade_pct", "p90_grade_pct",
-                      "covered_share", "dem_source", "dem_sources", "dem_res_m", "share_1m", "vertical_datum",
-                      "spacing_m", "n_samples", "nodata_samples", "flags",
-                      "slope_max_deg", "slope_p90_deg", "slope_mean_deg", "cross_p90_deg", "aspect_main_deg",
-                      "aspect_main", "aspect_spread", "heading_reversed"]
+    columns = head + ELEVATION_TABLE_COLUMNS
     for c in columns:
         if c not in table:
             table[c] = None
@@ -1111,12 +1172,15 @@ def main() -> None:
     failures = self_checks(table, len(ways), along)
     flag_counts = Counter(f for v in table["flags"].dropna() for f in v.split(";"))
     flag_counts["ele_tag_mismatch"] = len(ele_rows)
+    runs = table[table["kind"] == "run"]
     summary = {"ways": len(table), "by_kind": table["kind"].value_counts().to_dict(),
                "with_heights": int(table["ele_min"].notna().sum()),
                "line_km_by_source": (table.groupby("dem_source")["length_2d_m"].sum() / 1000).round(1).to_dict(),
                "flags": dict(flag_counts.most_common()), "ele_tags": ele_stats,
                "terrain_samples": writer.rows if writer else None, "along_slope_check": along,
-               "aspect_main_runs": table.loc[table["kind"] == "run", "aspect_main"].value_counts().to_dict()}
+               "aspect_main_runs": runs["aspect_main"].value_counts().to_dict(),
+               "slope_band_mean_pct_runs": runs[SLOPE_BAND_COLUMNS].mean().round(2).to_dict(),
+               "along_band_mean_pct_runs": runs[ALONG_BAND_COLUMNS].mean().round(2).to_dict()}
     print(json.dumps(summary, indent=2))
     for f in failures:
         print("SELF-CHECK FAILED:", f)

@@ -321,6 +321,97 @@ def test_along_bands_count_uphill_and_gentle_stretches_in_no_band():
     assert el.slope_bands(np.array([-30.0, -12.0]), np.ones(2), prefix="along")["along_over_20_pct"] == 0
 
 
+def steep_plane(tmp_path, name="s.tif", **kwargs) -> Path:
+    """Write a plane of 35 degrees that rises to the east, so its fall line runs west."""
+    return write_plane(tmp_path / name, a=np.tan(np.radians(35)), b=0.0, **kwargs)
+
+
+def multi(*parts):
+    """A MultiLineString of (xs, ys) parts, in the order given."""
+    return shapely.MultiLineString([line(xs, ys) for xs, ys in parts])
+
+
+def runs(*geoms) -> gpd.GeoDataFrame:
+    """Downhill runs with these geometries."""
+    return gpd.GeoDataFrame({"kind": ["run"] * len(geoms)}, geometry=list(geoms), crs=4326)
+
+
+def test_bands_on_planes(tmp_path):
+    # Default plane: 19.83 degrees everywhere, so the whole run is in the 10-20 band.
+    dem = make_dem(tmp_path, [(write_plane(tmp_path / "a.tif"), "usgs-1m", 2, "NAVD88")])
+    run = line([X0 + 500, X0 + 100], [Y0 + 300, Y0 + 300])
+    (r,), samples, _ = collect(runs(run), dem)
+    assert r["slope_10_20_pct"] == pytest.approx(100) and r["slope_over_20_pct"] == 0
+    assert "weight" not in samples                        # way_samples gets no weight column
+    # A 35 degree plane: all in 30-40.
+    dem = make_dem(tmp_path, [(steep_plane(tmp_path), "usgs-1m", 2, "NAVD88")])
+    (r,), _, _ = collect(runs(run), dem)
+    assert r["slope_30_40_pct"] == pytest.approx(100) and r["slope_over_20_pct"] == pytest.approx(100)
+    assert r["slope_over_30_pct"] == pytest.approx(100) and r["slope_over_40_pct"] == 0
+
+
+def test_along_bands_follow_the_run_not_the_face(tmp_path):
+    # Three 200 m runs on one 35 degree plane: straight down the fall line, at 45 degrees to
+    # it, and straight across it.
+    dem = make_dem(tmp_path, [(steep_plane(tmp_path), "usgs-1m", 2, "NAVD88")])
+    leg = 200 * np.sqrt(0.5)
+    (down, diag, across), _, _ = collect(runs(
+        line([X0 + 400, X0 + 200], [Y0 + 300, Y0 + 300]),
+        line([X0 + 400, X0 + 400 - leg], [Y0 + 400, Y0 + 400 - leg]),
+        line([X0 + 300, X0 + 300], [Y0 + 200, Y0 + 400])), dem)
+    assert down["along_30_40_pct"] == pytest.approx(100) and down["slope_30_40_pct"] == pytest.approx(100)
+    # atan(tan 35 * cos 45) = 26.3 degrees
+    assert diag["along_20_30_pct"] == pytest.approx(100) and diag["along_over_30_pct"] == 0
+    assert diag["slope_30_40_pct"] == pytest.approx(100)
+    assert across["slope_30_40_pct"] == pytest.approx(100)
+    assert all(across[c] == 0 for c in el.ALONG_BAND_COLUMNS)
+
+
+def test_along_bands_do_not_depend_on_part_order(tmp_path):
+    dem = make_dem(tmp_path, [(steep_plane(tmp_path), "usgs-1m", 2, "NAVD88")])
+    y = [Y0 + 300, Y0 + 300]
+    # Both parts are drawn downhill, the lower one first, so the way as a whole ends higher
+    # than it starts and the way-level flag would turn both parts round.
+    (r,), s, check = collect(runs(multi(([X0 + 200, X0 + 100], y), ([X0 + 500, X0 + 300], y))), dem)
+    assert r["along_over_30_pct"] == pytest.approx(100) and r["slope_30_40_pct"] == pytest.approx(100)
+    assert r["heading_reversed"] == 1                     # the way-level flag is unchanged
+    west = true_bearing(X0 + 300, Y0 + 300, -1, 0)
+    assert np.allclose(s["heading_deg"], west, atol=0.05)
+    assert check["n"] > 0 and check["median_gap_deg"] < 0.05
+    # The upper part drawn downhill, the lower one uphill: only the lower one is turned round.
+    (r,), s, check = collect(runs(multi(([X0 + 500, X0 + 300], y), ([X0 + 100, X0 + 200], y))), dem)
+    assert r["along_over_30_pct"] == pytest.approx(100) and r["heading_reversed"] == 0
+    assert np.allclose(s["heading_deg"], west, atol=0.05)
+    assert check["n"] > 0 and check["median_gap_deg"] < 0.05
+
+
+def test_bands_are_shares_of_length_across_parts(tmp_path):
+    # Raster A: 15 degrees. Raster B, 2 km east: 35 degrees. 100 m of the run is on A, 300 m on B.
+    dem = make_dem(tmp_path, [
+        (write_plane(tmp_path / "a.tif", a=np.tan(np.radians(15)), b=0.0), "usgs-1m", 2, "NAVD88"),
+        (steep_plane(tmp_path, "b.tif", x0=X0 + 2000), "usgs-1m", 2, "NAVD88")])
+    y = [Y0 + 300, Y0 + 300]
+    (r,), _, _ = collect(runs(multi(([X0 + 300, X0 + 200], y), ([X0 + 2400, X0 + 2100], y))), dem)
+    assert r["slope_10_20_pct"] == pytest.approx(25.0, abs=0.02)      # unweighted would give 25.12
+    assert r["slope_30_40_pct"] == pytest.approx(75.0, abs=0.02)
+
+
+def test_ways_without_slope_have_no_bands(tmp_path):
+    # As in test_missing_neighbour_heights_leave_slope_empty; the second run has its neighbours.
+    dem = make_dem(tmp_path, [(write_plane(tmp_path / "a.tif", nan_box=(0, 0, 300, 600)), "usgs-1m", 2, "NAVD88")])
+    rows, _, _ = collect(runs(line([X0 + 301, X0 + 301], [Y0 + 500, Y0 + 100]),
+                              line([X0 + 450, X0 + 450], [Y0 + 500, Y0 + 100])), dem)
+    assert all(rows[0].get(c) is None for c in el.BAND_COLUMNS)
+    assert all(rows[1].get(c) is not None for c in el.BAND_COLUMNS)
+
+
+def test_band_columns_are_registered():
+    assert len(el.BAND_COLUMNS) == 16
+    assert el.ELEVATION_TABLE_COLUMNS[-17:] == ["heading_reversed", *el.BAND_COLUMNS]
+    assert el.rules()["slope_band_edges"] == list(el.SLOPE_BAND_EDGES)
+    assert el.rules()["slope_over_deg"] == list(el.SLOPE_OVER_DEG)
+
+
 def test_measure_areas_mean_is_the_plane_at_the_centroid(tmp_path):
     pytest.importorskip("exactextract")
     dem = make_dem(tmp_path, [(write_plane(tmp_path / "a.tif"), "usgs-1m", 2, "NAVD88")])
@@ -341,3 +432,34 @@ def test_self_checks():
                       "ele_max": [None, 7000.0], "flags": [None, None]})
     fails = el.self_checks(t, 3)
     assert len(fails) == 4
+
+
+def band_table(**changes):
+    """A one-run way_elevation table that passes self_checks, with some columns changed."""
+    import pandas as pd
+    row = {"layer": "lines", "osm_key": "w1", "ele_min": 2000.0, "ele_max": 2100.0, "flags": None,
+           "slope_max_deg": 38.0} | dict.fromkeys(el.BAND_COLUMNS, 0.0)
+    row |= {"slope_10_20_pct": 45.0, "slope_20_30_pct": 30.0, "slope_30_40_pct": 25.0,
+            "slope_over_20_pct": 55.0, "slope_over_30_pct": 25.0,
+            "along_10_20_pct": 40.0, "along_20_30_pct": 30.0, "along_over_20_pct": 30.0}
+    return pd.DataFrame([row | changes])
+
+
+def test_band_self_check():
+    assert el.self_checks(band_table(), 1) == []
+    assert el.self_checks(band_table(slope_over_20_pct=55.004), 1) == []       # rounding is not a failure
+    fails = el.self_checks(band_table(slope_over_20_pct=60.0), 1)              # its four bands add up to 55
+    assert len(fails) == 1 and "slope_over_20_pct" in fails[0]
+    # Along-the-run shares that add up, but with more over 30 degrees than the ground has.
+    fails = el.self_checks(band_table(along_20_30_pct=0.0, along_30_40_pct=40.0, along_over_20_pct=40.0,
+                                      along_over_30_pct=40.0), 1)
+    assert len(fails) == 1 and "along_over_30_pct" in fails[0]
+    fails = el.self_checks(band_table(slope_10_20_pct=-5.0), 1)
+    assert len(fails) == 1 and "0..100" in fails[0]
+
+
+def test_band_self_check_needs_bands_exactly_where_there_is_slope():
+    none = dict.fromkeys(el.BAND_COLUMNS)
+    assert el.self_checks(band_table(slope_max_deg=None, **none), 1) == []     # a run area, for one
+    for table in (band_table(slope_max_deg=None), band_table(**none), band_table(along_10_20_pct=None)):
+        assert any("slope_max_deg" in f for f in el.self_checks(table, 1))
