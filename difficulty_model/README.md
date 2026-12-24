@@ -217,20 +217,22 @@ The page is a single file that opens in any browser without a network, in a ligh
 
 | Section | What it shows |
 |---|---|
-| 1. Summary | A card per candidate and baseline with the main metrics on both sets of test runs, the recommended model and why, and what to keep in mind. Warnings come first: a smoke test, a repeated test, replaced candidates, failed checks, or test results of other candidates than the present ones |
+| 1. Summary | A card per candidate and baseline with the main metrics on both sets of test runs, the recommended model and why, what to keep in mind, and how often each model gives the official rating. Warnings come first: a smoke test, a repeated test, replaced candidates, failed checks, or test results of other candidates than the present ones |
 | 2. Data and target | What the cleaning did, which rating becomes which class, the splits, and the groups of runs |
 | 3. Steepness bands (Part A) | How much of a run lies in each band of steepness, by rating, for the slope of the ground and along the run, and what the bands add to the older slope figures |
 | 4. Variable analysis | Every candidate predictor with what it says about the rating and why it was kept or dropped, a chart for each of them, which ones say the same, what each block of predictors is worth, and whether other runs would give the same choice |
 | 5. Transformation and normalization | What is done to each predictor before a model sees it, and why |
-| 6. Model development | The kinds of model and their settings, the comparison in cross-validation, learning curves, and how the candidates were chosen |
+| 6. Model development | The kinds of model and their settings, the comparison in cross-validation, learning curves, how the candidates were chosen, and how often each model gives the official rating of development runs |
 | 7. Candidate specifications | Per candidate: its settings and predictors, the importance of the predictors, and how the score changes with them; for candidate 1, the benchmark, also its coefficients |
-| 8. Test results | All metrics with intervals, both test sets side by side, confusion matrices, ROC and CAP curves, and the spread of the scores |
+| 8. Test results | All metrics with intervals, both test sets side by side, how often each model gives the official rating, a harder or an easier one, confusion matrices, ROC and CAP curves, and the spread of the scores |
 | 9. Calibration | Whether a probability of 70% comes true in 70% of the cases, predicted and rated class shares, and the temperature |
 | 10. Model comparison | The differences between the candidates with intervals and p values, how often they agree, and how far the results fall from the runs fitted on to the test runs |
 | 11. Stability and segments | Results by kind of run and by resort, known against new resorts, drift (PSI), the effect of the largest group, and the refits |
-| 12. Errors | The 50 largest misses with links to OpenStreetMap, whether runs are called too easy or too hard, which resorts rate harder than their terrain, and doubtful ratings |
+| 12. Errors | The 50 largest misses with links to OpenStreetMap, how often runs of each official rating are rated easier or harder, which resorts rate harder than their terrain, and doubtful ratings |
 | 13. Unlabelled and freeride runs | What the models call the runs without a rating, and whether those are like the rated ones |
 | 14. Limits, definitions and provenance | What the numbers do not show, the formula of every metric, and the data, settings, seeds and library versions behind the page |
+
+"The official rating" on the page is the rating in OpenStreetMap, in the four classes (novice counts as easy, extreme as expert). A model gives a run its most probable class, and five shares compare the two: "Same rating", "Rated harder" and "Rated easier" add up to 100%; "Within 1" and "Within 2" are at most one or two classes off, the same rating included. "Within 2" says almost nothing, because it fails only when an easy run is called expert or the reverse. Development runs are counted from `oof_predictions.csv` and always shown apart from the test runs; their shares are slightly optimistic.
 
 Before step 4 has run, the page shows the development and says "not available" or "not evaluated yet" where the test results will be. The same happens to results of an older `evaluate_models.py` that lack something the page needs: it names what is missing and asks you to run that script again. A group of runs without a resort name appears as "unnamed area near" its latitude and longitude, because the group ids are new with every build of the dataset. The page never shows where the files lie on your computer; the review files are links that work as long as the page stays in its folder. It is built again when a file it reads, the settings or the code changed. `--force` builds it anyway, `--report` prints the main results without writing, and `--quick` shows the smoke test of the other scripts (in `model/quick/`), whose results mean nothing. The quick page takes only the dataset files from `model/`; results that are missing in `model/quick/` are "not available", even when the full run has them. A page of more than 12 MB is not written.
 

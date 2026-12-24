@@ -27,9 +27,12 @@ SECTIONS = ("summary", "data", "bands", "variables", "transforms", "development"
 MODELS = ["candidate_1", "candidate_2", "candidate_3", "B0", "B1", "B2"]    # the models of every test result
 CANDIDATES = MODELS[:3]                                                     # those that are no baseline
 DATASET_FILES = ["difficulty_cleaning.json", "difficulty_dataset.json", "difficulty_model_data.csv"]    # shared by all runs
-RESULT_FILES = ["candidates.json", "development.json", "cv_results.csv", "metrics.json", "test_predictions.csv",
-                "variable_analysis.csv", "binning.json", "binning_base.json", "correlation.csv", "selection_log.csv",
-                "feature_spec.json", "segments.csv", "sensitivity.csv", "difficulty_model_errors.csv"]    # of one run
+RESULT_FILES = ["candidates.json", "development.json", "cv_results.csv", "oof_predictions.csv", "metrics.json",
+                "test_predictions.csv", "variable_analysis.csv", "binning.json", "binning_base.json", "correlation.csv",
+                "selection_log.csv", "feature_spec.json", "segments.csv", "sensitivity.csv",
+                "difficulty_model_errors.csv"]                              # of one run
+SHARES = {"Same rating": "same", "Rated harder": "harder", "Rated easier": "easier", "Within 1": "within_one",
+          "Within 2": "within_two", "Runs": "n"}        # column of the tables of the shares -> its key in match_rows
 
 
 def page(quick_model_dir):
@@ -923,6 +926,235 @@ def test_notes_of_the_results_are_shown(art):
     assert "scores slightly under 0" in shown(art, "test_results")
 
 
+# ---------------------------------------------------------------- the official rating: same, harder, easier
+
+def test_match_rows_equal_the_stored_metrics(art):
+    rows = md.match_rows(art)
+    assert [(r["model"], r["runs"]) for r in rows] == [(m, s) for m in MODELS for s in ("out", "in", "dev")]
+    for row in rows:
+        assert row["same"] + row["harder"] + row["easier"] == pytest.approx(1)
+        assert row["same"] <= row["within_one"] <= row["within_two"] <= 1
+        if row["runs"] != "dev":
+            stored = art["metrics"]["overall"][row["runs"]][row["model"]]
+            assert [row[k] for k in SHARES.values()] == pytest.approx(
+                [stored[k] for k in ("accuracy", "over_rate", "under_rate", "within_one", "within_two", "n")])
+            intervals = art["metrics"]["intervals"][row["runs"]][row["model"]]
+            assert (row["same_interval"], row["within_one_interval"]) == (intervals["accuracy"], intervals["within_one"])
+        else:
+            assert row["same_interval"] is None and row["within_one_interval"] is None
+
+
+def test_development_shares_are_out_of_fold(art):
+    own = art["oof"][art["oof"]["model"] == "candidate_3"]
+    row = next(r for r in md.match_rows(art) if (r["model"], r["runs"]) == ("candidate_3", "dev"))
+    assert row["n"] == len(own)
+    assert row["same"] == pytest.approx((own[["p0", "p1", "p2", "p3"]].to_numpy().argmax(axis=1) == own["y"]).mean())
+
+
+def test_figures_of_the_runs_a_model_was_fitted_on_are_never_shown(art):
+    other = changed(art, "development", train_metrics={model: dict.fromkeys(mm.METRIC_KEYS, 0.12345) for model in MODELS})
+    names, meta = ("summary", "development", "test_results"), md.page_meta(art)      # one meta: it holds the minute of building
+    before, after = (visible(md.render([section(one, name) for name in names], meta)) for one in (art, other))
+    assert after == before
+
+
+def test_before_the_final_test_only_development_shares_are_shown(art):
+    closed = art | {"metrics": None}
+    assert {r["runs"] for r in md.match_rows(closed)} == {r["runs"] for r in md.match_by_class(closed)} == {"dev"}
+    for name, title in (("summary", "How often the models give the official rating"),
+                        ("test_results", "Same, harder and easier")):
+        html = shown(closed, name)
+        assert html.count("not available") == 1 and title not in [t["title"] for t in section(closed, name)["tables"]]
+    assert table(section(closed, "development"), "Development runs")["rows"]
+    assert {r["runs"] for r in md.match_rows(art | {"oof": None})} == {"out", "in"}
+
+
+def test_results_of_other_candidates_are_not_counted(art):
+    old = changed(art, "metrics", candidates_md5="other")
+    problem = md.results_problem(old["candidates"], old["metrics"])
+    assert problem and problem in shown(old, "summary") and problem in shown(old, "test_results")
+    assert {r["runs"] for r in md.match_rows(old)} == {"dev"} and md.results_problem(art["candidates"], art["metrics"]) == ""
+    assert md.results_problem(None, art["metrics"]) == md.results_problem(art["candidates"], None) == ""
+
+
+def test_other_candidates_leave_a_gap_where_the_shares_would_be(art):
+    old = changed(art, "metrics", candidates_md5="other")
+    gaps = {name: [item["gap"] for part in section(old, name)["parts"] for item in part["items"]
+                   if isinstance(item, dict) and "gap" in item] for name in ("summary", "test_results")}
+    problem = md.results_problem(old["candidates"], old["metrics"])
+    assert gaps == {"summary": [problem], "test_results": [problem]}
+    assert "On resorts it never saw" not in shown(old, "summary")
+    for test_set in ("out", "in"):
+        direction = table(section(old, "errors"), "Rated easier or harder", test_set)
+        assert set(texts(direction, "Within 1") + texts(direction, "Within 2")) == {md.DASH}
+        assert problem in direction["note"] and "%" not in direction["note"]
+
+
+def test_shares_by_class_respect_the_ends_of_the_scale(art):
+    rows = md.match_by_class(art)
+    assert all(r["easier"] == 0 for r in rows if r["class"] == 0 and r["n"])
+    assert all(r["harder"] == 0 for r in rows if r["class"] == 3 and r["n"])
+
+
+def test_shares_by_class_are_those_of_the_confusion_matrix(art):
+    rows, stored = md.match_by_class(art), art["metrics"]["confusion"]
+    assert [(r["model"], r["runs"], r["class"]) for r in rows] == [
+        (m, s, k) for m in MODELS for s in ("out", "in", "dev") for k in range(4)]
+    for test_set in ("out", "in"):
+        for row in (r for r in rows if r["runs"] == test_set):
+            own = stored[test_set][row["model"]][row["class"]]
+            assert row["n"] == sum(own) and row["same"] == pytest.approx(own[row["class"]] / sum(own))
+        direction = table(section(art, "errors"), "Rated easier or harder", test_set)
+        by_class = [row["cells"] for row in direction["rows"] if row["cells"][1]["text"] != "All ratings"]
+        assert [[c["sort"] for c in cells[3:]] for cells in by_class] == [
+            pytest.approx([r[k] for k in ("easier", "same", "harder", "within_one", "within_two")])
+            for r in rows if r["runs"] == test_set]
+
+
+def test_a_class_without_runs_has_dashes_and_no_shares(art):
+    confusion = copy.deepcopy(art["metrics"]["confusion"])
+    confusion["out"]["candidate_1"][3] = [0, 0, 0, 0]
+    direction = table(section(changed(art, "metrics", confusion=confusion), "errors"), "Rated easier or harder", "out")
+    [cells] = [row["cells"] for row in direction["rows"]
+               if row["cells"][0]["text"] == md.model_name(art, "candidate_1") and row["cells"][1]["text"] == "Expert"]
+    assert [cell["text"] for cell in cells[2:]] == ["0"] + [md.DASH] * 5
+
+
+@pytest.mark.parametrize("name, title, runs, test_set", [
+    ("summary", "How often the models give the official rating", ("out", "in"), None),
+    ("development", "Development runs", ("dev",), None),
+    ("test_results", "Same, harder and easier", ("out",), "out"), ("test_results", "Same, harder and easier", ("in",), "in")])
+def test_every_cell_of_the_tables_is_what_was_counted(art, name, title, runs, test_set):
+    answer = table(section(art, name), title, test_set)
+    rows = [r for r in md.match_rows(art) if r["runs"] in runs]
+    assert [cell["text"] for cell in column(answer, "Model")] == [md.model_name(art, r["model"]) for r in rows]
+    for label, key in SHARES.items():
+        assert [cell["sort"] for cell in column(answer, label)] == pytest.approx([r[key] for r in rows]), label
+        assert all(cell["text"].endswith("%") for cell in column(answer, label)) == (key != "n")
+    off = [round(r["n"] * (1 - r["within_two"])) for r in rows]
+    assert [cell["detail"] for cell in column(answer, "Within 2")] == [f"3 classes off: {n}" for n in off]
+
+
+def test_the_summary_names_the_test_runs_of_each_line(art):
+    answer = table(section(art, "summary"), "How often the models give the official rating")
+    assert [c["label"] for c in answer["columns"]] == ["Model", "Test runs", *SHARES]
+    assert texts(answer, "Test runs") == ["Out-of-resort", "In-resort"] * len(MODELS)
+
+
+def test_only_same_and_within_one_have_intervals(art):
+    for test_set in ("out", "in"):
+        answer = table(section(art, "test_results"), "Same, harder and easier", test_set)
+        for label, metric in (("Same rating", "accuracy"), ("Within 1", "within_one")):
+            stored = [art["metrics"]["intervals"][test_set][m][metric] for m in MODELS]
+            assert [cell["detail"] for cell in column(answer, label)] == [
+                "" if ends["low"] is None else f"{ends['low']:.1%} to {ends['high']:.1%}" for ends in stored]
+        assert not [cell for label in ("Rated harder", "Rated easier") for cell in column(answer, label) if cell.get("detail")]
+    answer = table(section(art, "development"), "Development runs")
+    assert not [cell for label in ("Same rating", "Within 1") for cell in column(answer, label) if cell.get("detail")]
+    for name, words in (("test_results", "The other columns have none"), ("development", "Development runs have no intervals")):
+        assert words in shown(art, name)
+
+
+@pytest.mark.parametrize("name", ["summary", "development", "test_results"])
+def test_each_section_answers_in_plain_words(art, name):
+    html = shown(art, name)
+    assert all(words in html for words in SHARES) and md.MATCH_NOTE in html
+    assert "rating in OpenStreetMap" in html and "novice counts as easy" in html and "extreme as expert" in html
+
+
+def test_the_summary_answers_with_one_sentence_per_candidate(art):
+    html = shown(art, "summary")
+    for slot, model in enumerate(CANDIDATES, start=1):
+        row = pick(md.match_rows(art), model=model, runs="out")
+        assert (f"On resorts it never saw, candidate {slot} gives {row['same']:.0%} of runs their official rating, "
+                f"{row['harder']:.0%} a harder one and {row['easier']:.0%} an easier one.") in html
+
+
+def test_shares_of_development_runs_are_called_optimistic(art):
+    assert ("Development runs, predicted by models that did not see their resort (out-of-fold). Slightly optimistic; only the "
+            "test results are quoted as performance.") in shown(art, "development")
+
+
+@pytest.mark.parametrize("quick, words", [
+    (False, "all held-out runs of repeat 2 together, so they can differ slightly from the leaderboard, whose figures are a mean "
+            "of 10 folds, repeats 2 and 3."),
+    (True, "all held-out runs of repeat 1 together, so they can differ slightly from the leaderboard, whose figures are a mean "
+           "of 4 folds, repeat 1.")])
+def test_shares_of_development_runs_name_their_folds(art, quick, words):
+    assert words in step(section(art | {"quick": quick}, "development"), "The official rating in development")["text"]
+
+
+def test_the_test_results_point_to_the_shares_by_class(art):
+    assert "section 12" in step(section(art, "test_results"), "The official rating")["text"]
+
+
+def test_within_two_is_judged_by_the_baseline(art):
+    """B0 shows how little it takes to be within 2; its number comes from the results."""
+    share = {runs: f"{pick(md.match_rows(art), model='B0', runs=runs)['within_two']:.0%}" for runs in ("out", "in", "dev")}
+    results = section(art, "test_results")
+    for test_set in ("out", "in"):
+        note = table(results, "Same, harder and easier", test_set)["note"]
+        assert f"Even B0, which gives every run the same class, is within 2 for {share[test_set]} of these runs." in note
+        assert note in (table(section(art, "errors"), "Rated easier or harder", test_set)["note"])
+    assert f"is within 2 for {share['dev']} of these runs" in table(section(art, "development"), "Development runs")["note"]
+    note = table(section(art, "summary"), "How often the models")["note"]
+    assert f"{share['out']} of the out-of-resort runs and {share['in']} of the in-resort runs" in note
+    confusion = copy.deepcopy(art["metrics"]["confusion"])
+    confusion["out"]["B0"] = [[60, 0, 0, 0], [20, 0, 0, 0], [10, 0, 0, 0], [10, 0, 0, 0]]
+    other = table(section(changed(art, "metrics", confusion=confusion), "test_results"), "Same, harder and easier", "out")
+    assert "is within 2 for 90% of these runs" in other["note"]
+
+
+def test_a_baseline_of_several_folds_is_not_said_to_give_one_class(art):
+    """Out of fold B0 is five models, whose class can differ."""
+    oof = art["oof"].copy()
+    first = oof.index[oof["model"] == "B0"][:2]
+    oof.loc[first, ["p0", "p1", "p2", "p3"]] = [[1.0, 0, 0, 0], [0, 1.0, 0, 0]]
+    note = table(section(art | {"oof": oof}, "development"), "Development runs")["note"]
+    assert "which gives every run of a fold the same class" in note
+
+
+@pytest.mark.parametrize("name, runs, test_set", [("test_results", "out", "out"), ("test_results", "in", "in"),
+                                                  ("development", "dev", None)])
+def test_bars_are_centred_on_the_runs_rated_the_same(art, name, runs, test_set):
+    fig = figure(section(art, name), "The models beside the official rating", test_set)
+    rows = [row for row in md.match_rows(art) if row["runs"] == runs]
+    easier, same, harder = fig.data
+    half = pytest.approx([row["same"] / 2 for row in rows], abs=1e-3)
+    assert list(same.x) == pytest.approx([row["same"] for row in rows], abs=1e-3)
+    assert [-start for start in same.base] == half and [-start for start in easier.base] == half and list(harder.base) == half
+    assert [-x for x in easier.x] == pytest.approx([row["easier"] for row in rows], abs=1e-3)
+    assert list(harder.x) == pytest.approx([row["harder"] for row in rows], abs=1e-3)
+    assert [trace.marker.color for trace in fig.data] == [md.DIFFERENCE_COLORS[key] for key in ("easier1", "same", "harder1")]
+    assert [trace.name for trace in fig.data] == ["Rated easier", "Same rating", "Rated harder"]
+    for trace, key in zip(fig.data, ("easier", "same", "harder")):
+        assert list(trace.y) == [md.model_name(art, model) for model in MODELS]
+        assert list(trace.text) == [f"{key} {row[key]:.0%}" for row in rows]
+    assert fig.layout.xaxis.visible is False                                # no numbers on the axis
+
+
+def test_no_model_has_its_colour_where_the_colours_mean_easier_and_harder(art):
+    """Violet and orange are close to the colours of candidates 1 and 2."""
+    results, development, errors = (section(art, name) for name in ("test_results", "development", "errors"))
+    charts = [figure(results, "The models beside", s) for s in ("out", "in")] + [figure(development, "The models beside")]
+    charts += [figure(errors, "Rated easier or harder", s) for s in ("out", "in")]
+    assert not [color for fig in charts for color in list(md.MODEL_COLORS.values())[:3] if color in fig.to_json()]
+    tables = [table(results, "Same, harder and easier", s) for s in ("out", "in")]
+    tables += [table(errors, "Rated easier or harder", s) for s in ("out", "in")]
+    tables += [table(development, "Development runs"), table(section(art, "summary"), "How often the models")]
+    assert not [cell for one in tables for cell in column(one, "Model") if cell.get("model")]
+
+
+def test_harder_means_the_same_on_the_whole_page(art):
+    html = shown(art, *SECTIONS)
+    assert not re.search(r"called (easier|harder)|right class<|rated (easier|harder) than (predicted|the model)", html, re.I)
+    chart = figure(section(art, "errors"), "Rated easier or harder", "out")
+    assert {trace.name: trace.marker.color for trace in chart.data} == {
+        "Rated easier": md.DIFFERENCE_COLORS["easier1"], "Rated harder": md.DIFFERENCE_COLORS["harder1"]}
+    assert ("an easy run cannot be rated easier, an expert run cannot be rated harder"
+            in step(section(art, "errors"), "Too easy or too hard")["text"])
+
+
 # ---------------------------------------------------------------- steepness bands
 
 def test_bands_describe_the_development_runs_only(art):
@@ -1461,11 +1693,13 @@ def test_bias_of_resorts_is_the_rating_less_the_score(art):
 @pytest.mark.parametrize("test_set", ["out", "in"])
 def test_direction_of_the_misses_and_conflicting_labels(art, test_set):
     errors = section(art, "errors")
-    direction = table(errors, "Called easier or harder", test_set)
+    direction = table(errors, "Rated easier or harder", test_set)
     whole = [row["cells"] for row in direction["rows"] if row["cells"][1]["text"] == "All ratings"]
     overall = art["metrics"]["overall"][test_set]
-    assert [[c["sort"] for c in cells[3:]] for cells in whole] == [
+    assert [[c["sort"] for c in cells[3:6]] for cells in whole] == [
         pytest.approx([overall[m]["under_rate"], overall[m]["accuracy"], overall[m]["over_rate"]]) for m in MODELS]
+    assert [[c["sort"] for c in cells[6:]] for cells in whole] == [
+        pytest.approx([overall[m]["within_one"], overall[m]["within_two"]]) for m in MODELS]
     conflict = table(errors, "Runs whose pieces disagree", test_set)
     stored = art["segments"].query("test_set == @test_set and segment == 'label_conflict'")
     assert [c["sort"] for c in column(conflict, "Runs")] == stored["n"].tolist()

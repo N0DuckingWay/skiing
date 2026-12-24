@@ -83,6 +83,7 @@ DASH = "–"                  # shown where there is no value
 
 TRAINING_FILES = {  # name in the sections -> file that train_models.py writes
     "candidates": "candidates.json", "development": "development.json", "cv_results": "cv_results.csv",
+    "oof": "oof_predictions.csv",
     "feature_spec": "feature_spec.json", "variable_analysis": "variable_analysis.csv", "binning": "binning.json",
     "binning_base": "binning_base.json", "correlation": "correlation.csv", "selection_log": "selection_log.csv"}
 EVALUATION_FILES = {  # the same for evaluate_models.py
@@ -156,6 +157,14 @@ DIFFERENCE_RULE = ("Under one standard error no difference can be told; from one
                    "could give.")       # how difference_text words a difference, for the charts and tables of such differences
 AREA_NOTE = ("A group of runs without a resort name goes by the middle of its runs, as latitude and longitude. Its id is new "
              "with every build of the dataset.")        # below the tables that name resorts (area_names)
+MATCH_COLUMNS = [           # the shares of match_rows: (heading, key, format) of their columns
+    ("Same rating", "same", "share"), ("Rated harder", "harder", "share"), ("Rated easier", "easier", "share"),
+    ("Within 1", "within_one", "share"), ("Within 2", "within_two", "share"), ("Runs", "n", "count")]
+MATCH_NOTE = ("Harder (higher) = the most probable class of the model is above the official rating; easier (lower) = below it. "
+              "Within 1 and within 2 include the runs rated the same. Runs without an official rating, freeride runs and "
+              "left-out runs are not counted.")     # below every table of the shares; without a character that HTML escapes
+RATING_NOTE = ("The official rating is the rating in OpenStreetMap, in four classes: novice counts as easy, extreme as "
+               "expert.")                   # above the same tables
 DIRECTIONS = {1: "harder", -1: "easier", 0: "none"}     # sign of an effect -> what more of the predictor means for a run
 
 METRICS = {  # metric -> (name, format of its values, whether a higher or lower value is better; "" if neither)
@@ -172,8 +181,8 @@ METRICS = {  # metric -> (name, format of its values, whether a higher or lower 
     "f1_macro": ("F1, mean over classes", "number", "higher"),
     "f1_weighted": ("F1, weighted by runs", "number", "higher"),
     "gross_error": ("More than one class off", "share", "lower"),
-    "under_rate": ("Called easier than rated", "share", ""),
-    "over_rate": ("Called harder than rated", "share", ""),
+    "under_rate": ("Rated easier", "share", ""),
+    "over_rate": ("Rated harder", "share", ""),
     "lwk": ("Weighted kappa, linear weights", "number", "higher"),
     "mcc": ("Matthews correlation", "number", "higher"),
     "kendall_tau": ("Kendall's tau", "number", "higher"),
@@ -280,7 +289,7 @@ SEGMENT_CHARTS = {  # figure of segments.csv -> (its name, format of its values,
     "rps": ("RPS", "score", "The error of the probabilities; the stronger the colour, the worse."),
     "ar": ("Accuracy ratio", "number", "How well the score ranks the runs; the stronger the colour, the better."),
     "rmse_score": ("RMSE", "number", "The typical error in classes; the stronger the colour, the worse."),
-    "bias": ("Bias", "change", "The mean score less rating: red kinds are called harder than they are rated, blue ones easier.")}
+    "bias": ("Bias", "change", "The mean score less rating: red kinds score above their official rating, blue ones below it.")}
 CHECKS = {  # check of sensitivity.csv -> the runs it is about
     "fine_dem_only": "Without coarse heights (10 m or more)", "no_label_conflict": "Pieces agree on the rating",
     "no_short_flat": "Neither very short nor flat",
@@ -304,7 +313,7 @@ MODEL_COLORS = {"candidate_1": "#6a4ce2", "candidate_2": "#f47230", "candidate_3
 MODEL_DASHES = {"B0": "dot", "B1": "dash", "B2": "dashdot"}     # line style of the baselines; candidates have solid lines
 SHADES = ("#cce3fd", "#6aabf1", "#257de0", "#1757ac", "#0e3d7e")    # low to high; from the middle on, text on them is light
 DIVERGING = ("#1757ac", "#6aabf1", "#efefef", "#ed847d", "#a12528")     # below 0, 0 and above it; both arms equally light
-SIDES = ("#257de0", ACCENT)                                 # bars to the left of 0 and to the right of it
+SIDES = ("#257de0", ACCENT)                                 # resorts that rate easier (left of 0) and harder than the model
 DIFFERENCE_COLORS = {  # the model's class beside the official one: easier or harder by one class (1), or by two or more (2)
     "easier2": "#4a2fb0", "easier1": "#7a5fe0", "same": "#7d7a74", "harder1": "#c44a08", "harder2": "#7a2c02",
     "none": "#5c5953"}                                      # none: there are no two classes to compare
@@ -962,6 +971,163 @@ def difference_text(diff: float, se: float, subject: str, claim: str) -> str:
     return f"{subject} {claim}"
 
 
+# ---------------------------------------------------------------- the official rating: same, harder, easier
+
+def match_counts(art: dict) -> dict[tuple[str, str], np.ndarray]:
+    """Count the runs of every model by their official and their most probable class.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses metrics (confusion), candidates and oof; any of them may be None.
+
+    Returns:
+        A dict from (model, set of runs) to the counts, as model_metrics.confusion returns them. The sets of a model stand
+        together: "out" and "in" are the test sets, left out while there are no results or those of other candidates
+        (results_problem); "dev" are the development runs, each predicted by a model that was not fitted on its resort, left
+        out without oof.
+    """
+    tested = art["metrics"] is not None and not results_problem(art["candidates"], art["metrics"])
+    found = {}
+    for model in tm.MODEL_NAMES:
+        if tested:
+            found |= {(model, test_set): np.array(art["metrics"]["confusion"][test_set][model]) for test_set in TEST_SETS}
+        if art["oof"] is not None:
+            own = art["oof"][art["oof"]["model"] == model]
+            found[model, "dev"] = mm.confusion(own["y"].to_numpy(), own[ev.PROBA].to_numpy())
+    return found
+
+
+def match_rows(art: dict) -> list[dict]:
+    """Work out how often each model gives the official rating, and to which side it misses.
+
+    Args:
+        art: The artifacts (load_artifacts), as match_counts uses them, and the intervals of metrics.
+
+    Returns:
+        One dict per model and set of runs, in the order of match_counts: model, runs ("out", "in" or "dev"), the keys of
+        model_metrics.match_shares (n, same, harder, easier, within_one, within_two), and same_interval and
+        within_one_interval: a dict with low and high, or None for the development runs, which have no intervals.
+    """
+    def interval(model: str, runs: str, metric: str) -> dict | None:
+        """The 95% interval of a metric, if these runs have any."""
+        return None if runs == "dev" else art["metrics"]["intervals"][runs][model][metric]
+
+    return [{"model": model, "runs": runs} | mm.match_shares(counts) | {
+        "same_interval": interval(model, runs, "accuracy"), "within_one_interval": interval(model, runs, "within_one")}
+        for (model, runs), counts in match_counts(art).items()]
+
+
+def match_by_class(art: dict) -> list[dict]:
+    """Work out the shares of match_rows for the runs of each official class.
+
+    Args:
+        art: The artifacts (load_artifacts), as match_counts uses them.
+
+    Returns:
+        One dict per model, set of runs and class: as in match_rows, with class (0 to 3) and without intervals. The shares of
+        a class without runs are NaN.
+    """
+    classes = np.arange(len(mc.CLASS_NAMES))
+    return [{"model": model, "runs": runs, "class": k} | mm.match_shares(np.where(classes[:, None] == k, counts, 0))
+            for (model, runs), counts in match_counts(art).items() for k in range(len(classes))]
+
+
+def plain_model_cell(art: dict, model: str) -> dict:
+    """A cell that names a model without its colour, because violet and orange mean easier and harder in the chart beside it."""
+    return model_cell(art, model) | {"model": None}
+
+
+def within_two_cell(row: dict) -> dict:
+    """Write the share within 2 for a table, with the number of runs that are not.
+
+    Args:
+        row: A dict of match_rows or match_by_class.
+
+    Returns:
+        A cell (cell). Its detail counts the runs that are three classes off; it has none when there are no runs.
+    """
+    if not row["n"]:
+        return cell(None)
+    off = round(row["n"] * (1 - row["within_two"]))
+    return cell(row["within_two"], "share") | {"detail": f"{len(mc.CLASS_NAMES) - 1} classes off: {off:,}"}
+
+
+def within_two_text(art: dict, runs: tuple[str, ...]) -> str:
+    """Say how little it takes to be within 2, with the figure of the baseline that looks at no run.
+
+    Args:
+        art: The artifacts (load_artifacts), as match_counts uses them.
+        runs: The sets of runs the table is about ("out", "in", "dev").
+
+    Returns:
+        Two sentences, or "" when none of these sets has results.
+    """
+    counts = {name: own for (model, name), own in match_counts(art).items() if model == "B0" and name in runs}
+    if not counts:
+        return ""
+    several = any(np.count_nonzero(own.sum(axis=0)) > 1 for own in counts.values())     # out of fold, B0 is one model per fold
+    shares = [f"{mm.match_shares(own)['within_two']:.0%} of " + (
+        "these runs" if len(runs) == 1 else f"the {TEST_SETS[name].lower()} runs") for name, own in counts.items()]
+    return ("Within 2 says almost nothing: it fails only when an easy run is called expert or the reverse. Even B0, which gives "
+            f"every run{' of a fold' if several else ''} the same class, is within 2 for {listed(shares)}.")
+
+
+def match_table(art: dict, title: str, how: str, runs: tuple[str, ...]) -> dict:
+    """List how often the models give the official rating, and to which side they miss.
+
+    Args:
+        art: The artifacts (load_artifacts), as match_rows uses them.
+        title: The heading of the table.
+        how: One line that says how to read it.
+        runs: The sets of runs to list ("out", "in", "dev"). One alone is shown with the intervals it has; with several, a
+            column names the test runs of each line and there are no intervals.
+
+    Returns:
+        A table (make_table) with one line per model and set of runs. It has a test_set when it is about one test set alone.
+    """
+    alone = len(runs) == 1
+    records = [row | {"who": plain_model_cell(art, row["model"]), "where": TEST_SETS.get(row["runs"]),
+                      "within_two": within_two_cell(row)}
+               | {key: interval_cell(row[key], row[f"{key}_interval"], "share") for key in ("same", "within_one") if alone}
+               for row in match_rows(art) if row["runs"] in runs]
+    columns = [("Model", "who", "text"), *([] if alone else [("Test runs", "where", "text")]), *MATCH_COLUMNS]
+    return make_table(title, how, columns, records,
+                      runs[0] if alone and runs[0] in TEST_SETS else None, f"{MATCH_NOTE} {within_two_text(art, runs)}")
+
+
+def match_chart(art: dict, runs: str) -> go.Figure:
+    """Draw how often the models give the official rating, and to which side they miss.
+
+    Args:
+        art: The artifacts (load_artifacts), as match_rows uses them.
+        runs: The set of runs: "out", "in" or "dev".
+
+    Returns:
+        A figure with one bar per model. The runs rated the same are centred on 0, from minus half to plus half of their
+        share; those rated easier follow to the left and those rated harder to the right.
+    """
+    rows = [row for row in match_rows(art) if row["runs"] == runs]
+    fig = go.Figure()
+    for key, name, color, start, sign in (("easier", "Rated easier", "easier1", -1, -1), ("same", "Same rating", "same", -1, 1),
+                                          ("harder", "Rated harder", "harder1", 1, 1)):
+        middle = key == "same"
+        fig.add_trace(go.Bar(
+            x=tidy(sign * row[key] for row in rows), base=tidy(start * row["same"] / 2 for row in rows),
+            y=[model_name(art, row["model"]) for row in rows], orientation="h", name=name, width=0.6,
+            marker={"color": DIFFERENCE_COLORS[color], "line": {"color": SURFACE, "width": 2}},
+            text=[f"{key} {row[key]:.0%}" for row in rows], textposition="inside" if middle else "outside", textangle=0,
+            insidetextanchor="middle", textfont={"color": SURFACE if middle else INK}, cliponaxis=False,
+            customdata=tidy(row[key] for row in rows), hovertemplate="%{y}: %{customdata:.1%}<extra>" + name + "</extra>"))
+    left, right = (max(row["same"] / 2 + row[key] for row in rows) for key in ("easier", "harder"))
+    room = 0.22 * (left + right)                                # for the words beside the bars, also when the page is narrow
+    return describe(
+        fig, "The models beside the official rating" + ("" if runs in TEST_SETS else ", development runs"),
+        "Each bar holds all runs and is centred on those rated the same. The further it reaches to the left, the more runs the "
+        "model rates easier than the official rating; the further to the right, the more it rates harder.", 70 + 34 * len(rows),
+        runs if runs in TEST_SETS else None, barmode="overlay", margin={"t": 40, "b": 8},
+        xaxis={"visible": False, "range": [-left - room, right + room]},
+        yaxis={"autorange": "reversed", "showgrid": False, "showline": False})
+
+
 # ---------------------------------------------------------------- section 1: summary
 
 def banners(art: dict) -> list[dict]:
@@ -1064,6 +1230,28 @@ def model_cards(art: dict) -> list[dict]:
             for model in (*families, *tm.BASELINES)]
 
 
+def match_answer(art: dict) -> dict:
+    """Answer at a glance how often the models give the official rating.
+
+    Args:
+        art: The artifacts (load_artifacts), with metrics. Uses candidates for the names of the models.
+
+    Returns:
+        A part (part) with a sentence per candidate about the resorts it never saw, and a table of all models on both test
+        sets. Only a gap when the results are those of other candidates.
+    """
+    heading, problem = "Do the models give the official rating?", results_problem(art["candidates"], art["metrics"])
+    if problem:
+        return part(heading, {"gap": problem})
+    answers = [f"On resorts it never saw, candidate {row['model'].split('_')[1]} gives {row['same']:.0%} of runs their official "
+               f"rating, {row['harder']:.0%} a harder one and {row['easier']:.0%} an easier one."
+               for row in match_rows(art) if row["runs"] == "out" and row["model"] in ev.CANDIDATES]
+    return part(heading, match_table(
+        art, "How often the models give the official rating", "Two lines per model, one for each set of test runs. Same, harder "
+        "and easier add up to 100%. Section 8 has the intervals.", tuple(TEST_SETS)),
+        text=RATING_NOTE, points=answers)
+
+
 def section_summary(art: dict) -> dict:
     """Section 1: the candidates and their test results at a glance, with all that limits what they mean.
 
@@ -1072,9 +1260,9 @@ def section_summary(art: dict) -> dict:
             None.
 
     Returns:
-        A section (make_section) without figures or tables. Its one part, if any, says which files are
-        missing. Only the summary also has: banners (the warnings of banners), cards (model_cards), cards_how
-        (how to read them), recommendation (a text) and caveats (a list of texts).
+        A section (make_section) with the part of match_answer, and before it one that says which files are
+        missing, if any are. Only the summary also has: banners (the warnings of banners), cards (model_cards),
+        cards_how (how to read them), recommendation (a text) and caveats (a list of texts).
     """
     caveats = [
         "The ratings are not one scale. Every resort rates its runs by its own convention, so part of the disagreement between "
@@ -1089,8 +1277,9 @@ def section_summary(art: dict) -> dict:
     return make_section(
         1, "How hard is a downhill run? The models below learn it from the terrain of the run, with the difficulty ratings of "
            "OpenStreetMap as their examples: easy, intermediate, advanced or expert.",
-        [part("", *missing)] if missing else [], banners=banners(art), cards=model_cards(art) if art["candidates"] else [],
-        cards_how=how, recommendation=recommendation(art) if art["candidates"] else "", caveats=caveats)
+        [*([part("", *missing)] if missing else []), *([match_answer(art)] if art["metrics"] is not None else [])],
+        banners=banners(art), cards=model_cards(art) if art["candidates"] else [], cards_how=how,
+        recommendation=recommendation(art) if art["candidates"] else "", caveats=caveats)
 
 
 # ---------------------------------------------------------------- section 2: data and target
@@ -2423,22 +2612,45 @@ def choice_part(art: dict) -> dict:
              "four probabilities and counts a miss by two classes more than a miss by one.", points=rule)
 
 
+def match_development_part(art: dict) -> dict:
+    """Show how often the models give the official rating of development runs.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses oof, quick, and candidates for the names of the models.
+
+    Returns:
+        A part (part) with a chart and a table. Only a gap without oof.
+    """
+    heading = "The official rating in development"
+    if art["oof"] is None:
+        return part(heading, gap(art, "oof", "How often the models give the official rating of development runs"))
+    return part(
+        heading, match_chart(art, "dev"),
+        match_table(art, "Development runs: same, harder and easier", "One line per model. Same, harder and easier add up to "
+                    "100%.", ("dev",)),
+        text="Development runs, predicted by models that did not see their resort (out-of-fold). Slightly optimistic; only the "
+             f"test results are quoted as performance. The shares count all held-out runs of repeat {scored_repeats(art)[0]} "
+             f"together, so they can differ slightly from the leaderboard, whose figures are a {folds_text(art)}. {RATING_NOTE} "
+             "Development runs have no intervals: the bootstrap is about the test runs only.")
+
+
 def section_development(art: dict) -> dict:
     """Section 6: how the models were tuned, compared and chosen, all on development runs.
 
     Args:
-        art: The artifacts (load_artifacts). Uses development, candidates and cv_results.
+        art: The artifacts (load_artifacts). Uses development, candidates, cv_results and oof.
 
     Returns:
         A section (make_section) with the parts of families_part, leaderboard_part, pairs_part, search_part,
-        learning_part and choice_part. Without development only the first, and a gap.
+        learning_part, choice_part and match_development_part. Without development only the first, a gap and the last.
     """
     intro = ("How the settings and the three candidates were chosen. Everything here uses development runs only; no test run was "
              "looked at.")
     if art["development"] is None:
-        return make_section(6, intro, [families_part(art), part("", gap(art, "development", "The comparison of the families"))])
+        return make_section(6, intro, [families_part(art), part("", gap(art, "development", "The comparison of the families")),
+                                       match_development_part(art)])
     return make_section(6, intro, [families_part(art), leaderboard_part(art), pairs_part(art), search_part(art),
-                                   learning_part(art), choice_part(art)])
+                                   learning_part(art), choice_part(art), match_development_part(art)])
 
 
 # ---------------------------------------------------------------- section 7: candidate specifications
@@ -3074,6 +3286,26 @@ def decile_rows(art: dict, test_set: str) -> dict:
         note=f"The mean rated class never falls for: {', '.join(rising) or 'no model'}.")
 
 
+def match_test_part(art: dict) -> dict:
+    """Show how often the models give the official rating of the test runs.
+
+    Args:
+        art: The artifacts (load_artifacts), with metrics. Uses candidates for the names of the models.
+
+    Returns:
+        A part (part) with a chart and a table for each test set. Only a gap when the results are those of other candidates.
+    """
+    heading, problem = "The official rating: same, harder or easier", results_problem(art["candidates"], art["metrics"])
+    if problem:
+        return part(heading, {"gap": problem})
+    tables = [match_table(art, "Same, harder and easier", "One line per model, with the 95% interval below the value where there "
+                          "is one. Same, harder and easier add up to 100%.", (test_set,)) for test_set in TEST_SETS]
+    return part(heading, *for_both(match_chart, art), *tables, text=(
+        f"{RATING_NOTE} \"Same rating\" is the accuracy, and \"Within 1\" the metric \"{METRICS['within_one'][0]}\". The "
+        "bootstrap gives intervals for these two only. The other columns have none. The shares by official class are in section "
+        "12."))
+
+
 def section_test_results(art: dict) -> dict:
     """Section 8: how the frozen candidates and the baselines do on the runs that were set aside.
 
@@ -3097,6 +3329,7 @@ def section_test_results(art: dict) -> dict:
              *for_both(score_table, art),
              text=f"The 95% intervals come from {bootstrap['draws']:,} bootstrap draws of whole groups of runs. "
                   f"{resort_note(art)}"),
+        match_test_part(art),
         part("Predicted and rated classes", *for_both(confusion_chart, art), *for_both(confusion_table, art),
              *for_both(class_chart, art), *for_both(class_table, art)),
         part("Ranking the runs", *for_both(curve_chart, art), *for_both(curve_table, art)),
@@ -3893,7 +4126,7 @@ def misses_part(art: dict) -> dict:
     return part(
         heading, make_table(
             f"The {len(shown)} largest misses", "Follow a link to see the run on openstreetmap.org. Rating less score: above 0, "
-            "the run is rated harder than the model expects from its terrain.",
+            "the official rating is harder than the model expects from the terrain.",
             [("Run", "run", "text"), ("On the map", "map", "text"), ("Resort", "resort", "text"),
              ("Rating in OSM", "rating", "text"),
              ("Rated class", "rated", "text"), ("Predicted class", "predicted", "text"), ("Score", "score", "number"),
@@ -3903,10 +4136,11 @@ def misses_part(art: dict) -> dict:
              ("Steepness, 90th percentile, degrees", "slope_p90_deg", "number"),
              ("Steepest 100 m, degrees", "steepest_100m_deg", "number"), ("Merged from", "members", "text")], shown),
         text=f"These are the runs on which {model_name(art, recommended_model(art))}, the recommended model, is furthest off; "
-             f"each was predicted by a model that was not fitted on it. Of the {len(rows)} in the file, {harder} are rated "
-             f"harder than predicted and {len(rows) - harder} easier. A miss can be the model's fault, but also a wrong rating "
-             "or a wrong line on the map, so the list is also a check of the ratings; nothing was changed because of it. The "
-             "whole list: " + file_link(f"{ev.ERRORS_NAME}.html") + f" and {ev.ERRORS_NAME}.csv beside it.")
+             f"each was predicted by a model that was not fitted on it. Of the {len(rows)} in the file, {harder} have a "
+             f"harder official rating than predicted and {len(rows) - harder} an easier one. A miss can be the model's fault, "
+             "but also a wrong rating or a wrong line on the map, so the list is also a check of the ratings; nothing was "
+             "changed because of it. The whole list: " + file_link(f"{ev.ERRORS_NAME}.html") +
+             f" and {ev.ERRORS_NAME}.csv beside it.")
 
 
 def direction_rows(art: dict, test_set: str) -> list[dict]:
@@ -3932,7 +4166,7 @@ def direction_rows(art: dict, test_set: str) -> list[dict]:
 
 
 def direction_chart(art: dict, test_set: str) -> go.Figure:
-    """Draw how often the candidates call the runs of each rating easier or harder than they are rated.
+    """Draw how often the candidates rate the runs of each official rating easier or harder.
 
     Args:
         art: The artifacts (load_artifacts). Needs metrics (confusion).
@@ -3945,8 +4179,8 @@ def direction_chart(art: dict, test_set: str) -> go.Figure:
     fig = panels([model_name(art, model) for model in ev.CANDIDATES], shared_yaxes=True, horizontal_spacing=0.03)
     for column, model in enumerate(ev.CANDIDATES, start=1):
         own = [row for row in rows if row["model"] == model]
-        for key, name, sign, color in (("easier", "Called easier", -1, SIDES[0]),
-                                       ("harder", "Called harder", 1, SIDES[1])):
+        for key, name, sign, color in (("easier", "Rated easier", -1, DIFFERENCE_COLORS["easier1"]),
+                                       ("harder", "Rated harder", 1, DIFFERENCE_COLORS["harder1"])):
             fig.add_trace(go.Bar(
                 x=tidy(None if row[key] is None else sign * row[key] for row in own), y=[rating_name(row["k"]) for row in own],
                 orientation="h", name=name, legendgroup=key, showlegend=column == 1, width=0.6,
@@ -3957,9 +4191,9 @@ def direction_chart(art: dict, test_set: str) -> go.Figure:
     fig.update_xaxes(range=[-1.05 * largest or -1, 1.05 * largest or 1], tickvals=ticks,
                      ticktext=[f"{abs(tick):.0%}" for tick in ticks], zeroline=True, zerolinecolor=INK_2, zerolinewidth=1)
     fig.update_yaxes(autorange="reversed", showgrid=False)
-    return describe(fig, "Called easier or harder than rated", "The share of the runs of each rating that a model puts too low "
-                    "(left) or too high (right). Easy runs can only be called harder and expert runs only easier; calling a hard "
-                    "run easy is the more dangerous mistake.", 300, test_set, barmode="overlay", margin={"t": 72})
+    return describe(fig, "Rated easier or harder than the official rating", "The share of the runs of each official rating that "
+                    "a model puts too low (left) or too high (right). Calling a hard run easy is the more dangerous mistake.",
+                    300, test_set, barmode="overlay", margin={"t": 72})
 
 
 def rating_name(k: int) -> str:
@@ -3968,21 +4202,27 @@ def rating_name(k: int) -> str:
 
 
 def direction_table(art: dict, test_set: str) -> dict:
-    """List how often each model calls the runs of a rating easier or harder.
+    """List how often each model rates the runs of an official rating easier or harder, and how far off it is.
 
     Args:
-        art: The artifacts (load_artifacts). Needs metrics (confusion).
+        art: The artifacts (load_artifacts). Needs metrics (confusion); uses candidates.
         test_set: "out" or "in".
 
     Returns:
-        A table (make_table) with one line per model and rating, and one per model for all of them.
+        A table (make_table) with one line per model and rating, and one per model for all of them. The columns within 1 and
+        within 2 hold dashes when the results are those of other candidates, and the note says so.
     """
-    records = [row | {"who": model_cell(art, row["model"]), "rated": {"text": rating_name(row["k"]), "sort": row["k"]}}
-               for row in direction_rows(art, test_set)]
-    return make_table("Called easier or harder than rated, in numbers", "The three shares of a line add up to 100%.",
+    within = {(row["model"], row.get("class", -1)): {"within_one": row["within_one"], "within_two": within_two_cell(row)}
+              for row in (*match_rows(art), *match_by_class(art)) if row["runs"] == test_set}
+    records = [row | {"who": plain_model_cell(art, row["model"]), "rated": {"text": rating_name(row["k"]), "sort": row["k"]}}
+               | within.get((row["model"], row["k"]), {}) for row in direction_rows(art, test_set)]
+    about = within_two_text(art, (test_set,)) or results_problem(art["candidates"], art["metrics"])
+    return make_table("Rated easier or harder than the official rating, in numbers", "Rated easier, same rating and rated harder "
+                      "add up to 100% in each line.",
                       [("Model", "who", "text"), ("Rating", "rated", "text"), ("Runs", "n", "count"),
-                       ("Called easier", "easier", "share"),
-                       ("Right class", "right", "share"), ("Called harder", "harder", "share")], records, test_set)
+                       ("Rated easier", "easier", "share"), ("Same rating", "right", "share"),
+                       ("Rated harder", "harder", "share"), ("Within 1", "within_one", "share"),
+                       ("Within 2", "within_two", "share")], records, test_set, f"{MATCH_NOTE} {about}")
 
 
 def habits_part(art: dict) -> dict:
@@ -4097,7 +4337,9 @@ def section_errors(art: dict) -> dict:
         parts.append(part("Direction of the misses",
                           gap(art, "metrics", "The direction of the misses and the habits of the resorts")))
     else:
-        parts += [part("Too easy or too hard?", *for_both(direction_chart, art), *for_both(direction_table, art)),
+        parts += [part("Too easy or too hard?", *for_both(direction_chart, art), *for_both(direction_table, art), text=(
+            f"{RATING_NOTE} The scale limits the direction of a miss: an easy run cannot be rated easier, an expert run cannot "
+            "be rated harder. So compare the models with each other, not the ratings.")),
                   habits_part(art)]
     doubtful = (for_both(conflict_table, art) if art["segments"] is not None else
                 [gap(art, "segments", "The runs whose pieces disagree")])
