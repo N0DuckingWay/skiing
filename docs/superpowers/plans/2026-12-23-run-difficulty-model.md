@@ -778,7 +778,7 @@ Rules, applied in this order (a run is dropped by the first drop rule that match
 | R09 | `mixed_datum` flag | Drop |
 | R10 | `slope_p50_deg > 55` | Drop |
 | R11 | Lies within 5 m (or a quarter of its own length, if that is less) of a longer run line of the same group for 90% or more of its length | Drop the shorter |
-| R12 | `uphill` flag or `drop_m <= 0` | Flag `drawn_uphill` (ascent and descent were oriented downhill in Task 8) |
+| R12 | A run of one part: `uphill` flag or `drop_m <= 0`. A run of several parts (review of the whole branch, FW1-1): its parts climb more in all than they drop, as drawn, because the parts of a merged run are stored in any order and the first and last point of its line say nothing | Flag `drawn_uphill` (ascent and descent were oriented downhill in Task 8) |
 | R13 | `steep` flag | Flag `steep_flag` |
 | R14 | `coarse` flag | Flag `dem_coarse` |
 | R15 | `mixed_sources` flag | Flag |
@@ -1760,7 +1760,7 @@ The sentences of `dev_unseen`, `test_out`, `test_in`, `unrated` and `freeride` a
 
 `RUN`: `k` osm_key; `n` name or null; `at` [lat, lon] of the dataset, five decimals, for the map link; `kind`; `y` official class 0-3 (a whole number, never 1.0) or null; `raw` rating as mapped or null; `c` the class each candidate gives, `[candidate_1, candidate_2, candidate_3]`, or null; `p` their probabilities, three lists of four whole numbers in thousandths, or null; `f` the figures, in the order of the index's `figures`, null where missing; `w` codes of `WARNINGS`; `seen` whether the resort's group has development runs; `drop` the rule or null; `also` `label_conflict_values` or null; `m` the merged ids when there are several, else null; `l` the parts, each a flat list `x,y,z,x,y,z,...` running downhill.
 
-**For a `held_back` run `y`, `raw`, `also`, `c` and `p` are null and `w` never holds `mixed_rating`.** A hidden value in a `.js` file is still readable, so the builder leaves it out, not the page. **The same holds for a run dropped as mapped twice (R11) in a group with held-back runs**, before the opening and in quick mode: it is the same trail drawn a second time, so its rating gives the other one away (all 7 such runs lie in groups with held-back runs).
+**For a `held_back` run `y`, `raw`, `also`, `c` and `p` are null and `w` never holds `mixed_rating`.** A hidden value in a `.js` file is still readable, so the builder leaves it out, not the page. **The same holds for every dropped run in a group with held-back runs** (review of the whole branch, FW3-1; first written for R11 only), before the opening and in quick mode: a dropped run may be the same trail drawn a second time, so its rating gives the other one away, and `drop_rule` names only the first rule that matched (R05, R07, R09 and R10 come before R11), nor is it stored which run it repeats. Where Task 26 below says "R11" for this rule, read "dropped".
 
 **`resorts/index.js`:** `{"built", "snapshot", "quick", "opened", "part", "candidates_md5", "frozen_at", "credits": [text], "classes": [4 names], "models": [{"name", "title", "recommended"} x 3], "kinds": {code: {"evidence", "badge", "text"}}, "warnings": {code: text}, "drops": {rule: text}, "figures": [{"column", "label", "unit", "digits"}], "ranges": {column: [[p10, p90] x 4 classes]}, "trust": [per candidate: [{"from", "to", "n", "same"}]], "resorts": [ENTRY, ...]}`. `ENTRY`: `key`, `label` (unique text of the resort box), `name`, `region`, `named`, `lat`, `lon`, `step` (of its terrain), `n` (runs), `nearby` (how many of them have no resort name of their own), `areas`, `dev`, `test` (rated runs per evidence), `same` (`{"dev": [3 counts], "test": [3 counts]}`, 0 where there are none), `others` (the labels of the other resorts of its `group_id`, which the model compares its runs with), `runs` (the osm_keys of its runs and areas, separated by spaces). The sentence `freeze_line` is not in the index but in the page: `model_dashboard.py` words it, and a change of that module builds only the page again, not the data.
 
@@ -2823,7 +2823,7 @@ CHECKED: dict[str, str]                       # script -> md5 of the file when t
   - `rules_hash` against the md5 of the module's `rules()`: `merge_features`, `elevation`, `run_features`, `build_dataset`, `clean_dataset`; against `train_models.rules_hash()` for `development.json` (it covers `variable_analysis`, `ordinal_models` and `model_metrics` too) and `evaluate_models.rules_hash()` for `metrics.json`;
   - `settings.script_md5` for `download_dem`; `data_rules_hash` against `resort_viewer.data_rules_hash(manifest["quick"])` for `resorts/manifest.json`.
 
-  If they differ: "this script changed after the data was made". Everything else says "not compared": `clean_features` (its hash needs the input), the scripts that record none, and records that are missing. A step without scripts has no such line.
+  If they differ: "this script changed after the data was made". Everything else says "not compared": `clean_features` (its hash needs the input), the scripts that record none, and records that are missing. A step without scripts of its own (`splits`, `transforms`, `candidates`, `calibration`, `analyses`) names in `compared` the record that holds the hash of the scripts behind its page, and words the line as "the scripts behind this page changed after the data was made" (review of the whole branch, FW4-8; first written as: such a step has no line).
 - **`stale_texts`**: the scripts whose md5 is not the one in `CHECKED`. Their pages show "this script changed since this text was last checked". Write the md5 of a script into `CHECKED` only after reading its text against the script. `CHECKED` leaves out `process_text.py` itself.
 - `constant_notes` reads a module's source with `tokenize` and returns constant -> its trailing comment (or the comment block above it). Tried on `model_config.py`: all 133 constants had one. In the pipeline scripts some have none; then the meaning stays empty.
 - **A missing manifest** gives "No record of this step was found (<path>)." on its page, and the build goes on. A fact or a `{path}` that the manifest does not have shows "not recorded", and the build warns with step and path, as it does for stale texts.
@@ -3376,6 +3376,24 @@ def test_pages_say_when_the_3d_page_shows_other_models(quick_model_dir, tmp_path
 
 ---
 
+## Amendments from the review of the whole branch (2026-12-24)
+
+The review of the whole branch (range `213a48c..690dd43`) and its one wave of fixes changed these rules of the plan. The code, `CLAUDE.md` and `difficulty_model/README.md` are what holds; this list says where the text above is no longer the rule.
+
+- **`avg_grade_pct` and `drawn_uphill` for runs of several parts (Tasks 8 and 9).** The stored `avg_grade_pct` of `run_features` compares the first point of the drawn line with the last, which means nothing when the parts of a merged run are stored in any order. The dataset keeps it as `avg_grade_drawn_pct`; the predictor `avg_grade_pct` is, for a run of several parts, what all parts drop less what they climb in skiing direction, over their length, and the stored value for a run of one part. R12 flags a run of several parts when its parts climb more in all than they drop, as drawn. `model_config.NEVER_COLUMNS` holds the columns that depend on the drawing direction or the order of the parts: `avg_grade_drawn_pct`, `descent_drawn_m`, `elevation_flags` and `drawn_uphill` joined it.
+- **A merged run with a piece tagged `freeride` (Task 9, R03)** counts as freeride and is only scored, unless a piece is `extreme`. The plan's table did not say it; the code always did.
+- **A stop before the test sets are opened (Task 16).** `evaluate_models.py --final-test` also stops, before it opens anything, when a module in `code_md5` of `train_models.rules()` was edited since the training and there are no stored predictions yet, and when `oof_predictions.csv` is not the file of the training (`oof_md5` in `development.json`).
+- **More in the test results (Tasks 16 and 17).** `metrics.json` has `vs_baselines` (each candidate less B1 and B2, with intervals from the same draws, outside Holm's correction) and `started`; `sensitivity.csv` has the column `fit`, with the frozen candidate measured on the same runs (`frozen`) beside every refit (`refit`). Neither needs another look at the test sets.
+- **Results of other candidates are no results (Task 18).** The dashboard no longer shows them below a banner: `load_artifacts` sets every file of an evaluation that is about other candidates to None, and those of another training likewise, and every gap gives the reason. The process pages keep the figures of another training below their banner.
+- **The dashboard's self-check for a NaN (Task 18)** walks the values of every figure; a None is a gap and a word in a name is never a NaN.
+- **More warnings on the dashboard and the process pages (Tasks 18, 29 to 31):** a `development.json` of another training, settings that changed since the freeze, a dataset that is not the one of the results, and a 3D page built before the final test.
+- **Every dropped run in a group with held-back runs loses its rating in the 3D data (Part F and Task 26)**, whatever rule dropped it; the plan said R11 only.
+- **`resort_viewer.py` stops before it reads the map (Task 26)** when the map or the heights are not the files recorded in `difficulty_dataset.json`, or when `difficulty_model_data.csv` was not made from the present dataset.
+- **Keys of the 3D page (Tasks 27 and 28).** In both fields Return takes the marked row, else the item whose id or whole label was typed, else the first row; an item whose name is exactly the text stands first.
+- **The process pages of a quick run (Tasks 29 to 31)** show the commands of a quick run, without `--final-test`; the quoted docstrings stay as written, with a sentence above them.
+- **The notes "this script changed after the data was made" (Task 29)** also stand on the pages without scripts of their own, see the amended sentence there.
+- **The limit "The run beside its resort" (Tasks 19 and 31)** is worded as a condition that holds for any training, in place of the wording ruled in Task 19.
+
 ## Run times and resources (estimates unless marked measured)
 
 | Step | Time | Notes |
@@ -3388,7 +3406,7 @@ def test_pages_say_when_the_3d_page_shows_other_models(quick_model_dir, tmp_path
 | `train_models.py` | 25-35 min on an idle machine | the forest search dominates; `--quick` a few minutes |
 | `evaluate_models.py` | 8-10 min | bootstrap and sensitivity refits |
 | `model_dashboard.py` | under 1 min | page about 6-8 MB |
-| `resort_viewer.py` | 8-10 min; under 1 min when only the page changed | about 970 files, 80-130 MB in all, the largest about 1 MB; one process. Replace with the measured values of Task 32 Step 5 |
+| `resort_viewer.py` | 8-10 min without `--quick` (estimate); 3 min 9 s to 3 min 13 s with `--quick` (measured in Task 32); under 1 min when only the page changed | measured with `--quick`: 971 files, 90.1 MB in all, the largest 1.2 MB, 3.1 to 3.3 GB of memory; one process |
 | `process_pages.py` | under 1 min | page under 1 MB |
 | Test suite | 8 min 42 s (measured in Task 32 Step 3: 1,500 tests) | no real data, no database; one quick train, evaluate, dashboard and process pages run on 600 synthetic rows; the tests of the 3D page's scripts need the JavaScript engine of macOS and are skipped elsewhere |
 
