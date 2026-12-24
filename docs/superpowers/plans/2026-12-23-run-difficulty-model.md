@@ -3390,7 +3390,7 @@ def test_pages_say_when_the_3d_page_shows_other_models(quick_model_dir, tmp_path
 | `model_dashboard.py` | under 1 min | page about 6-8 MB |
 | `resort_viewer.py` | 8-10 min; under 1 min when only the page changed | about 970 files, 80-130 MB in all, the largest about 1 MB; one process. Replace with the measured values of Task 32 Step 5 |
 | `process_pages.py` | under 1 min | page under 1 MB |
-| Test suite | about 6-7 min (measured after Tasks 17 and 18); more with Part F | Replace with the value measured in Task 32 Step 3; no real data, no database; one quick train, evaluate, dashboard and process pages run on 600 synthetic rows; the tests of the 3D page's scripts need the JavaScript engine of macOS and are skipped elsewhere |
+| Test suite | 8 min 42 s (measured in Task 32 Step 3: 1,500 tests) | no real data, no database; one quick train, evaluate, dashboard and process pages run on 600 synthetic rows; the tests of the 3D page's scripts need the JavaScript engine of macOS and are skipped elsewhere |
 
 ## Self-review
 
