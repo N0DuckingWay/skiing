@@ -2,7 +2,7 @@
 
 Learns how hard a downhill run is from its terrain. The training labels are the difficulty ratings mappers gave runs in OpenStreetMap; the predictors come from the files the OSM pipeline writes (slope, size, surroundings, tags). The result is three candidate models, tested on runs they never saw, and one dashboard page with every result.
 
-**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from each run's slope samples (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), a 3D page of every resort with its runs (`resort_viewer.py`, with the shapes in `resort_shapes.py` and the text of the page in `resort_page.py`), the pages that say how it was all made (`process_pages.py`, with their words in `process_text.py`; so far they cover the steps from the download of the map to the frozen candidates), and their tests. The final run on the real data is still to come.
+**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from each run's slope samples (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), a 3D page of every resort with its runs (`resort_viewer.py`, with the shapes in `resort_shapes.py` and the text of the page in `resort_page.py`), the pages that say how it was all made (`process_pages.py`, with their words in `process_text.py`), and their tests. The final run on the real data is still to come.
 
 ## Requirements
 Everything is in the `coding-projects` conda env: pandas, numpy, scipy, geopandas, scikit-learn, xgboost, statsmodels, joblib, plotly, jinja2 and pytest.
@@ -238,13 +238,22 @@ The page is a single file that opens in any browser without a network, in a ligh
 Before step 4 has run, the page shows the development and says "not available" or "not evaluated yet" where the test results will be. The same happens to results of an older `evaluate_models.py` that lack something the page needs: it names what is missing and asks you to run that script again. Runs without a resort name appear under the resort that most runs of their group carry ("Snow Valley, runs without a resort name"), or as "unnamed area near" their latitude and longitude when no run of the group has one, because the group ids are new with every build of the dataset. The page never shows where the files lie on your computer; the review files are links that work as long as the page stays in its folder. It is built again when a file it reads, the settings or the code changed. `--force` builds it anyway, `--report` prints the main results without writing, and `--quick` shows the smoke test of the other scripts (in `model/quick/`), whose results mean nothing. The quick page takes only the dataset files from `model/`; results that are missing in `model/quick/` are "not available", even when the full run has them. A page of more than 12 MB is not written.
 
 ## Step 6: how it was made (`process_pages.py`)
-Writes `difficulty_model_process.html`, which documents how the data was made, one page per step. It reads what the other scripts recorded and changes nothing, so it can be run at any time.
+Writes `difficulty_model_process.html`, which documents how the data and the results were made, one page per step. It reads what the other scripts recorded and changes nothing, so it can be run at any time.
 
 ```bash
 python difficulty_model/process_pages.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 ```
 
-So far there are eighteen pages: an overview, the steps of the OSM pipeline from the download of the map to the database, and those of steps 1 to 3 above: the dataset with a definition of every predictor, its cleaning, the test runs, the choice of the predictors, their preparation, the models, the training, the candidates, and the correction of their probabilities. The pages on the test and its results are still to come. Every page says what its step does and why, which files it reads and writes, its settings, the counts of the last run, what is checked, where the review files are and how to run it. Pick a step in the list at the side, or add its name to the address (`#merge`). Without JavaScript all pages stand one below the other.
+There are twenty-five pages:
+
+- an overview and the steps of the OSM pipeline, from the download of the map to the database;
+- steps 1 to 3 above: the dataset with a definition of every predictor, its cleaning, the test runs, the choice of the predictors, their preparation, the models, the training, the candidates, and the correction of their probabilities;
+- the results: the test, the further analyses, the agreement with the official rating with an example to count along, and the 3D map;
+- about everything: what the numbers do not show, where all of it comes from (state of the map, every setting, seeds, hashes, versions, run times, and all commands in order), and what each measure means and how it is worked out.
+
+The pages on the test, the further analyses and the agreement say how far the final test is. Until it is finished for the present candidates they explain the method and show no result.
+
+Every page of a step says what its step does and why, which files it reads and writes, its settings, the counts of the last run, what is checked, where the review files are and how to run it. Pick a step in the list at the side, or add its name to the address (`#merge`). Without JavaScript all pages stand one below the other.
 
 No setting, count or other number in the sentences is typed by hand. (What a setting means is quoted from the comment beside it in the code, and such a comment may hold a number.)
 

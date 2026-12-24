@@ -16,8 +16,9 @@ Digits in a name are fine (R01, MRDEM-30, file names). Anything else with a numb
 the page shows as code: `1/3 arc-second`. In WORDS some texts also have slots such as {time}, which the code
 fills in; they have no dot.
 
-PREDICTORS defines every predictor. Texts that belong to a setting, such as those of the steepness bands, are made
-from the setting, so that they can't disagree with it.
+PREDICTORS defines every predictor and METRICS every measure of the results. Texts that belong to a setting, such as
+those of the steepness bands, are made from the setting, so that they can't disagree with it. The formulas are those
+of model_dashboard.py.
 
 CHECKED holds, for every script, the md5 of the file whose text was last compared with it. After a change of a
 script, read its text here against it, then write the new md5 (process_pages.py --report prints it).
@@ -32,6 +33,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "osm_data"))
 
 import model_config as mc  # noqa: E402
+import model_dashboard as md  # noqa: E402
 from elevation import SLOPE_BAND_EDGES, SLOPE_OVER_DEG  # noqa: E402
 
 
@@ -94,7 +96,8 @@ STEPS: tuple[Step, ...] = (
         key="overview", title="Overview", scripts=("common.py",),
         what="These pages show how the data and the results were made: one page per step, in the order in which the steps are "
              "run. Each says what a step does and why, what it reads and writes, its settings, the counts of this run, and what "
-             "was checked.",
+             "was checked. The last pages are about all steps together: what the numbers do not show, the settings and commands, "
+             "and what every measure means.",
         why="A rating is only worth as much as the data behind it. Whoever wants to rely on a number, or doubts it, can follow "
             "it back to the map from here.",
         reads=(), writes=(),
@@ -859,6 +862,360 @@ STEPS: tuple[Step, ...] = (
              "a run really has a low probability. The RPS is explained on the page about the training. For all of them lower is "
              "better."),
         )),
+    Step(
+        key="test", title="The test", scripts=("evaluate_models.py",),
+        what="Scores the frozen candidates and the baselines on the runs that were set aside for it. There are two test sets: "
+             "whole groups that no model has seen (out-of-resort), and new trails of groups of which the models know others "
+             "(in-resort). It also says how much each result could change by chance.",
+        why="The figures of the development are slightly too good, because every choice was made on the runs they come from. "
+            "The test runs played no part in any choice, so they show how good a model really is. That holds for the first "
+            "look only. Whoever changes a model after seeing the results has chosen by the test.",
+        reads=(("model/candidates.json", "the frozen candidates"),
+               ("model/models/*.joblib", "the candidates and baselines, as the training fitted them"),
+               ("model/feature_spec.json", "the predictors each model uses"),
+               ("model/development.json", "the fingerprints of the model files"),
+               ("model/oof_predictions.csv", "the predictions for the development runs, to compare with"),
+               ("model/difficulty_model_data.csv", "the cleaned table, with the test runs")),
+        writes=(("model/test_predictions.csv", "the probabilities that every candidate and baseline gives each test run, "
+                 "before and after the temperature"),
+                ("model/predictions_all_runs.csv", "the predictions of the candidates for every run that was not dropped: "
+                 "those of the development runs by models that did not see them, all others by the final models"),
+                ("model/bootstrap.csv", "the main measures in every draw of the bootstrap"),
+                ("model/segments.csv", "the results by kind of run and by resort"),
+                ("model/sensitivity.csv", "the results of the candidates after they were fitted again on other runs"),
+                ("model/difficulty_model_errors.csv", "the runs whose rating is furthest from the prediction, with links to OSM"),
+                ("model/difficulty_model_errors.html", "the same runs as a page"),
+                ("model/metrics.json", "the record: all other results"),
+                ("model/candidates.json", "a note of every look at the test runs, which the script adds to the file")),
+        manifest="model/metrics.json", compared="model/metrics.json",
+        settings=(Setting("TEST_SETS", "model_config"), Setting("BOOTSTRAP_DRAWS", "model_config"),
+                  Setting("BOOTSTRAP_SEEDS", "model_config"), Setting("INTERVAL_PERCENTILES", "model_config"),
+                  Setting("QUICK_BOOTSTRAP_DRAWS", "model_config")),
+        facts=(("Draws of the bootstrap", "bootstrap.draws"),),
+        checks=("Before the test runs are opened: the modelled runs are those of the freeze, the settings have not changed "
+                "since, and the candidates, the lists of predictors and the model files come from one training. The "
+                "fingerprint of every model file is compared.",
+                "Before the predictions are saved: every model has exactly one prediction for each test run, together with the "
+                "rating that the dataset has, and its probabilities add up to one.",
+                "Before any result is worked out: the saved predictions are those that the models give the test runs now.",
+                "If one of these fails, the script stops and says what to do."),
+        review=("model/difficulty_model_errors.html", "model/difficulty_model_errors.csv"),
+        more=(
+            ("The lock", "The script notes the opening of the test sets in `candidates.json` before it scores the first test "
+             "run. One opening covers both sets. When the predictions are saved, it notes that as well, and only then it works "
+             "out results. If it stops before, the next start goes on under the same opening. Once the predictions are saved, "
+             "later starts, for example after a change of an analysis, work on from the file and open nothing. And from the "
+             "first opening on the training refuses to train again, unless it is forced. A forced training keeps the list of "
+             "all looks."),
+            ("Run it once", "Only the option `--final-test` opens the test runs. Without it the script says whether the "
+             "results are up to date and what it would do. Finish every change of the settings and of the models before."),
+            ("How much a result could change by chance", "The test runs are only a sample of all resorts. With other resorts "
+             "in it every figure would be a little different. The bootstrap imitates this: each draw takes as many groups as "
+             "there are, some of them several times and some not at all, and works out the main measures again from all runs "
+             "of these groups. Whole groups are drawn, not single runs, because the runs of a resort are alike; drawn one by "
+             "one, they would make the results look surer than they are. There are {model_config.BOOTSTRAP_DRAWS} draws, or "
+             "{model_config.QUICK_BOOTSTRAP_DRAWS} in a quick run. The interval of a result covers the middle of them: it "
+             "starts and ends at the percentiles {model_config.INTERVAL_PERCENTILES}."),
+            ("Comparing two candidates", "A draw with difficult resorts makes all models look worse. So the difference between "
+             "two candidates is taken within each draw, where both have the same runs. When the interval of the difference "
+             "leaves out zero, the two count as distinguishable. The p-value is twice the share of the draws in which the "
+             "difference is zero or has the rarer sign. One more such draw is added to them, so that it is never zero. Every "
+             "two candidates are compared, and with several comparisons one can look like a real difference by chance. Holm's "
+             "correction makes the p-values larger to allow for this. It is made within each measure and test set, because the "
+             "models were chosen by the RPS: its comparisons are the ones that count, and those of the other measures only "
+             "describe. Whether two candidates count as distinguishable goes by the interval, which is not corrected."),
+            ("McNemar's test", "It asks whether one of two candidates gets more runs right. Runs that both get right or both "
+             "get wrong say nothing about that. Of the others, about half should fall to each side if the two are equally "
+             "good. The test takes the runs as independent, but the runs of a resort are not, so its p-values are too small. "
+             "The comparison by whole groups is the one to go by."),
+            ("New trails against new resorts", "The two test sets have no group in common, and their draws start from "
+             "different seeds. So their difference can be taken draw by draw as well. It shows how much easier it is to rate a "
+             "new trail when the model knows the resort."),
+        )),
+    Step(
+        key="analyses", title="A closer look at the results", scripts=(),
+        what="Looks at where the models do well and where they do not, what they go by, and what the results depend on. The "
+             "script of the test does this as well, after the main results.",
+        why="A mean over all test runs can hide that a model fails on one kind of run, or that a single large resort decides "
+            "the result. And a model whose reasons make no sense cannot be trusted at a new resort, however good its figures "
+            "are.",
+        reads=(("model/test_predictions.csv", "the predictions for the test runs"),
+               ("model/oof_predictions.csv", "those for the development runs, by models that did not see them"),
+               ("model/difficulty_model_data.csv", "what is known about each run")),
+        writes=(("model/segments.csv", "the results by kind of run and by resort"),
+                ("model/sensitivity.csv", "the results of the candidates after they were fitted again on other runs"),
+                ("model/difficulty_model_errors.csv", "the runs whose rating is furthest from the prediction, with links to OSM"),
+                ("model/difficulty_model_errors.html", "the same runs as a page")),
+        manifest="model/metrics.json",
+        settings=(Setting("MIN_SEGMENT_RUNS", "model_config"), Setting("MIN_RESORT_RUNS", "model_config"),
+                  Setting("SEGMENT_BANDS", "model_config"), Setting("PARTIAL_DEPENDENCE_PREDICTORS", "model_config"),
+                  Setting("PARTIAL_DEPENDENCE_POINTS", "model_config"), Setting("PARTIAL_DEPENDENCE_PERCENTILES", "model_config"),
+                  Setting("SENSITIVITY_MIN_LENGTH_M", "model_config"), Setting("TOP_ERRORS", "model_config")),
+        checks=("A fit on other runs that fails because the runs allow none is shown without figures and with a note. One that "
+                "fails because of a mistake in the settings stops the script before the results are written.",),
+        review=("model/difficulty_model_errors.html", "model/difficulty_model_errors.csv"),
+        more=(
+            ("Kinds of runs", "Are the models as good on every kind of run? The test runs are split up by country, length, "
+             "quality of the heights, size of their group, flags of the cleaning and more, and by resort. A kind needs at "
+             "least {model_config.MIN_SEGMENT_RUNS} test runs to get figures, and a single resort "
+             "{model_config.MIN_RESORT_RUNS}. The fewer runs there are, the rougher the figures, so only large gaps say "
+             "something. The bias is the mean of the score less the rating: above zero, the model finds these runs harder than "
+             "they are rated. Usually every run counts the same. One line lets every group count the same instead, which shows "
+             "whether the large resorts carry the result."),
+            ("As good as in the development?", "The main measures are set side by side for the runs that a model was fitted "
+             "on, for the development runs when it did not see them, and for both test sets. The first are always too good. "
+             "What counts is the step from the second to the test: a large fall would mean that the development promised too "
+             "much."),
+            ("The same kind of runs?", "A model is on safe ground when the new runs look like those it learned from. The "
+             "population stability index (PSI) checks this. It sorts the expected scores of the development runs into "
+             "{model_config.QUANTILE_BINS} bins of about equal size and compares the share of the other runs in each bin. Zero "
+             "means no difference; the note on `stability` in the table above says from which value on runs count as shifted. "
+             "The scores of the test runs, the unrated and the freeride runs are compared in this way, and within the "
+             "development runs those of the two countries, and of fine and coarse heights. The same is done for every "
+             "predictor. A shift does not make a model wrong, but it is a reason to look closer."),
+            ("What a model relies on", "The values of one predictor are shuffled among the test runs, so that they say nothing "
+             "any more. The rise of the RPS shows how much the model relied on them. This is done "
+             "{model_config.PERMUTATION_REPEATS} times for each predictor, and the mean counts. Predictors that say nearly the "
+             "same stand in for each other, so each of them looks less important than it is."),
+            ("The effect of one predictor", "How does the prediction change with a predictor? Every test run is given the same "
+             "value of it and keeps all its others, and the mean of the expected scores is noted. Then comes the next value, "
+             "up to {model_config.PARTIAL_DEPENDENCE_POINTS} of them. A rising curve means that more of it makes a run harder "
+             "for the model. This partial dependence is worked out for the {model_config.PARTIAL_DEPENDENCE_PREDICTORS} most "
+             "important predictors of each candidate. It also mixes values that never occur together, such as a flat mean and "
+             "a steep steepest part, so the ends of a curve are less certain than its middle."),
+            ("Contributions", "How far does each predictor move the prediction for a run? For the candidates made with XGBoost "
+             "(F4 and F5) the output of the model is divided fairly among the predictors; these are the SHAP values. Shown is "
+             "their mean size over the test runs, without a direction, for each class of F4 and for each step of the scale of "
+             "F5. They are measured before the output becomes a probability, so they can only be compared with each other."),
+            ("The weights of the benchmark", "The first candidate is a weighted sum, so its weights can be read. When it is "
+             "F1, each weight has a standard error that allows for the runs of a group being alike, and an odds ratio: by what "
+             "factor the odds of being harder than a class grow when the predictor rises by one standard deviation. When it is "
+             "F2, there is a weight per class, and one alone says little. Read the mean effect instead: how much the expected "
+             "class rises, on average over the test runs, for a small rise of the predictor. It has no standard error."),
+            ("Habits of the resorts", "Do some resorts rate harder than others? For each resort the mean of the rating less "
+             "the score is worked out. Above zero, the resort rates its runs harder than the model does. That is the reverse "
+             "of the bias above. The intraclass correlation says which share of the misses of a model is such a habit of the "
+             "resort. About zero means none, and one would mean that a model misses all runs of a resort by the same amount."),
+            ("Fitted again on other runs", "How much do the results depend on which runs were used? Each candidate keeps its "
+             "frozen settings and is fitted again on a part of the development runs only, then tested on the test runs of the "
+             "same kind. No setting is chosen again. If the figures stay close to those of the test, doubtful runs did not "
+             "decide the result. In the check with all ratings of OSM as classes the scale is longer, so its figures cannot be "
+             "compared with the others. The last check fits on test runs as well, which is why it comes after their "
+             "predictions were saved. A predictor that is the same for all runs of a part is left out of the fit."),
+            ("Ratings that share a class", "The class easy holds `novice` and `easy`, and expert holds `expert` and `extreme`. "
+             "Does the model see a difference that it was never told of? The AUC says how often the score is higher for the "
+             "harder one of two such runs. One half is chance. Well above it, the class does hide a difference."),
+            ("The largest group", "Does one large resort decide the result? The main measures are worked out with and without "
+             "the largest group of the out-of-resort test set. If they hardly differ, it does not."),
+            ("Runs without a rating", "Unrated and freeride runs get a prediction that nobody can check. `covariate_shift_auc` "
+             "says how well a model can tell unrated runs from rated ones by their predictors: at one half not at all, and the "
+             "closer to one, the more the models have to guess outside of what they learned. The share of each predicted class "
+             "and the mean score are set beside those of the development runs."),
+            ("The largest errors", "Of all rated runs, also those of the development, the {model_config.TOP_ERRORS} whose "
+             "rating is furthest from the expected score of the recommended candidate are listed, with links to look them up "
+             "in OSM. Some are mistakes of the model and some are mistakes on the map. The list changes nothing: no rating is "
+             "corrected because a model disagrees."),
+        )),
+    Step(
+        key="match", title="Agreement with the official rating", scripts=("model_metrics.py", "model_dashboard.py"),
+        what="Counts how often a model gives a run its official rating, a harder or an easier one, and how often it is at most "
+             "one or two classes off. The dashboard shows these shares together with all other results.",
+        why="These shares need no statistics to be understood. They also show to which side a model errs, which matters more "
+            "to a skier than an error as such: a run that is harder than announced can be dangerous.",
+        reads=(("model/metrics.json", "the results of the test, with a count of the runs by official and predicted class"),
+               ("model/oof_predictions.csv", "the predictions for the development runs, for their shares on the dashboard"),
+               ("model/difficulty_dataset.json", "the record of the dataset, for the dashboard"),
+               ("model/difficulty_cleaning.json", "the record of the cleaning, for the dashboard"),
+               ("model/*.json", "the records and lists of the training, for the dashboard"),
+               ("model/*.csv", "the other tables of the training and the test, for the dashboard")),
+        writes=(("model/difficulty_model_dashboard.html", "the dashboard: all results on one page"),),
+        manifest="model/metrics.json", compared="model/metrics.json",
+        checks=("The dashboard is not written when it would have more than {model_dashboard.MAX_PAGE_MB} MB, when a line of a "
+                "chart has more than {model_dashboard.MAX_POINTS} points or a value that is no number, or when a chart or "
+                "table does not say how to read it.",),
+        more=(
+            ("What is compared", "The official rating is the one in OSM, in the classes of the model. A model gives every "
+             "class a probability, and only the most probable class counts here. How sure the model was does not show, so a "
+             "miss by a hair counts like a gross one. The other measures look at the probabilities."),
+            ("How to read the shares", "The same, a harder and an easier rating add up to all runs. The shares within one and "
+             "within two classes include the runs that got their official rating. The last of them says next to nothing, "
+             "because it leaves out only the easy runs that are called expert, and the reverse."),
+            ("Compare models, not classes", "The scale limits to which side a model can err. An easy run cannot be called "
+             "easier, and an expert run cannot be called harder. So these shares depend on how many runs of each class there "
+             "are. They compare models on the same runs, but not one class or one resort with another."),
+            ("Development runs and test runs", "The dashboard shows these shares for development runs too, from predictions by "
+             "models that did not see them. They are slightly too good, and they are never added to those of the test."),
+            ("One place for every measure", "All measures are worked out in `model_metrics.py`, from the training to the "
+             "pages, so that a name means the same everywhere. The dashboard reads saved files only. It fits and scores "
+             "nothing."),
+        )),
+    Step(
+        key="viewer", title="The 3D map of the resorts", scripts=("resort_viewer.py", "resort_shapes.py", "resort_page.py"),
+        what="Draws every resort in 3D with its ground, runs, run areas and lifts, and sets the official rating of each run "
+             "beside what the candidates predict.",
+        why="A table cannot show why a run is as hard as it is. On its own ground and among its neighbours one sees at a "
+            "glance whether a prediction makes sense, and whether a rating does.",
+        reads=(("model/difficulty_model_data.csv", "the runs with their figures and ratings"),
+               ("model/candidates.json", "the frozen candidates, and how far their test is"),
+               ("model/feature_spec.json", "the predictors each candidate uses"),
+               ("model/development.json", "the fingerprints of the model files"),
+               ("model/oof_predictions.csv", "the predictions for the development runs"),
+               ("model/predictions_all_runs.csv", "the predictions for all other runs"),
+               ("model/metrics.json", "the results of the test"),
+               ("out/ski_nature_merged.gpkg", "the run areas, the lifts, and names of ski areas and peaks"),
+               ("out/ski_elevation.gpkg", "the lines of the runs and lifts with their heights"),
+               ("out/features_near_runs.gpkg", "the outlines of the states and provinces"),
+               ("dem/dem_index.gpkg", "the elevation models, for the ground")),
+        writes=(("model/difficulty_model_resorts.html", "the page"),
+                ("model/resorts/index.js", "a list of all resorts, and what they share"),
+                ("model/resorts/*.js", "a file per resort with its ground, runs, run areas and lifts"),
+                ("model/resorts/manifest.json", "the record")),
+        manifest="model/resorts/manifest.json",
+        settings=(Setting("JOIN_REACH_M", "resort_shapes"), Setting("NAME_REACH_M", "resort_shapes"),
+                  Setting("PEAK_REACH_M", "resort_shapes"), Setting("AREA_LINE_M", "resort_shapes"),
+                  Setting("LIFT_REACH_M", "resort_shapes"), Setting("MARGIN_M", "resort_shapes"),
+                  Setting("OUTLINE_M", "resort_shapes"), Setting("PROFILE_M", "resort_shapes"),
+                  Setting("MIN_STEP_M", "resort_shapes"), Setting("GRID_CELLS", "resort_shapes"),
+                  Setting("FINE_STEP_M", "resort_shapes"), Setting("MAX_GRID_CELLS", "resort_shapes"),
+                  Setting("RANGE_QUANTILES", "resort_viewer"), Setting("TRUST_EDGES", "resort_viewer")),
+        facts=(("Resorts", "entries"), ("Runs shown", "runs"),
+               ("Runs without a resort name, shown at the nearest resort", "runs_nearby"),
+               ("Runs that are mapped only as an area, shown without a prediction", "areas_shown"),
+               ("Runs that are mapped only as an area and too far from any resort to be shown", "areas_far"),
+               ("Lines of runs and lifts that were left out because they have no heights", "lines_without_heights"),
+               ("Size of the data files", "bytes")),
+        checks=("As long as the final test is not finished, no file may hold the rating of a test run, a prediction for it or "
+                "anything else that gives them away. The same goes for a run that is a test run mapped twice.",
+                "Every run that has heights must be in exactly one file, with a line that can be drawn.",
+                "The shares of agreement counted from the files must be those of the training and of the test.",
+                "In every resort at least a share of {resort_viewer.MIN_GROUND} of the points of its runs must have known "
+                "ground below them. Otherwise the elevation models could not be read properly.",
+                "No two resorts may have the same name on the page, and no file may have more than {resort_viewer.MAX_FILE_MB} "
+                "MB.",
+                "The new files are built in a folder of their own. If a check fails, the old ones stay as they are."),
+        more=(
+            ("Where everything comes from", "The ground is measured on the elevation models. The lines of the runs and lifts, "
+             "with their heights, are those of the elevation step. The predictions were stored before: for a development run "
+             "by a model that was trained without its group, for all others by the final model. This script fits no model and "
+             "predicts nothing."),
+            ("What a resort is", "All runs of one group that carry the same resort name. A run without one joins the resort of "
+             "the nearest named run of its group, if that is within {resort_shapes.JOIN_REACH_M} m, and says so. What is left "
+             "of a group without a name is a resort of its own. It is called after a mapped ski area within "
+             "{resort_shapes.NAME_REACH_M} m of one of its runs, or else after the nearest peak within "
+             "{resort_shapes.PEAK_REACH_M} m, or else after its position."),
+            ("Runs that are only areas", "Some runs are mapped as an area without a line. An area counts as such when it has "
+             "less than {resort_shapes.AREA_LINE_M} m of run line inside. It is drawn at the resort of the nearest run within "
+             "{resort_shapes.JOIN_REACH_M} m, but has no prediction, because the models rate lines only."),
+            ("What is simplified", "The lines have far more points than a picture needs. Each is thinned out twice: as seen "
+             "from above, where it may move by {resort_shapes.OUTLINE_M} m, and as a height profile, where it may move by "
+             "{resort_shapes.PROFILE_M} m. A point stays if one of the two needs it. Between the points that are left the "
+             "height is mostly off by less than a metre, and by a few metres in the worst case. The figures of a run are those "
+             "of the dataset, measured on the full line. Only the profile and the steepness shares below it come from the "
+             "thinned line."),
+            ("How fine the ground is", "The ground is a square grid of heights that reaches {resort_shapes.MARGIN_M} m beyond "
+             "the outermost run or lift. Small resorts have a point every {resort_shapes.MIN_STEP_M} m. The larger a resort, "
+             "the wider the step, up to {resort_shapes.FINE_STEP_M} m. It gets wider still only where one side would otherwise "
+             "need more than {resort_shapes.MAX_GRID_CELLS} cells. Between two points of the grid a short steep pitch can "
+             "vanish from the picture, but not from the figures of the run."),
+            ("What a gap in the ground means", "Heights were fetched only around the ski ways. Where none are known the ground "
+             "has a gap. It is no hole and no cliff. Gaps are not filled, because invented ground would look like measured "
+             "ground."),
+            ("What the page keeps back", "Until the final test of the candidates is finished, the page shows neither the "
+             "rating of a test run nor a prediction for it. They are not in the files either, because whoever has a file can "
+             "read it."),
+        )),
+    Step(
+        key="limits", title="What the numbers do not show", scripts=(),
+        what="Names what to keep in mind before relying on a prediction or a result.",
+        why="Every figure on these pages answers one narrow question. Most mistakes come from reading more into it.",
+        reads=(), writes=(),
+        more=(
+            ("A rating is a convention", "Each resort rates its runs against each other, by its own custom. A model learns the "
+             "average custom. So even a perfect model would disagree with many ratings, and a disagreement is no proof that "
+             "either is wrong."),
+            ("What is not in the data", "Snow, grooming on the day, moguls, ice and crowds. The prediction is about the "
+             "terrain. Tags for glades and grooming come from mappers, and a run without such a tag may still be gladed or "
+             "groomed."),
+            ("Runs that get no prediction", "Runs that are mapped only as an area get none, because the models rate lines. "
+             "Neither do runs that the cleaning dropped: those with too few measured points, out of use, with heights from "
+             "different zero levels, too steep to be true, mapped twice, or with a rating that nobody knows. The page about "
+             "the cleaning counts them."),
+            ("Figures of the development", "They are slightly too good. The predictors were chosen on all development runs, "
+             "and the last choice between settings and between candidates was made on the folds that also give their scores. "
+             "Only the results on the test runs say how good a model is."),
+            ("Steepness bands", "The {len(elevation.BAND_COLUMNS)} columns with the share of a run in each steepness band are "
+             "strong one by one, but they add no measurable accuracy once `p90_grade_pct`, the steepness of the steepest "
+             "parts, is in the model: they say the same thing again. They are good for describing a run. The figures are in "
+             "the ablation of block B."),
+            ("One figure at a time", "Only the cumulative boosted model (F5) guarantees that more steepness never lowers the "
+             "expected difficulty, as long as one of the steepness figures the rule covers grows and the others stay, and "
+             "before a temperature. The most probable class can still change to an easier one. F2 and F4 give no such "
+             "guarantee. F2 is explained by average effects on the expected class, not by its coefficients per class."),
+            ("The run beside its resort", "The figures of block G compare a run with the other runs of its resort. So the "
+             "whole resort must be mapped first, and a prediction can change when runs are added. Groups under "
+             "{model_config.MIN_GROUP_RUNS} runs get no such figures (`ctx_missing`). Some of them are the same for all runs "
+             "of a resort, so part of the better results at known resorts is the model recognising a resort it has seen."),
+            ("The check of proportional odds", "The rows of one curve or one category belong together and cannot be read one "
+             "by one. A row that could not be estimated says \"not estimable\" and never \"passes\"."),
+            ("Stability of the choice", "How often a predictor was chosen again is counted on the lists as they are before the "
+             "tree list is pruned and before the backward elimination."),
+            ("Runs without a rating", "All predictions for runs without a rating are extrapolation: these runs differ from the "
+             "rated ones. `covariate_shift_auc` says how much."),
+            ("Two names for one thing", "`p90_grade_pct` and `along_p90_deg` are nearly identical. Which of them leads a list "
+             "is close to a coin toss; read both as \"steepness along the run\"."),
+            ("Files of the models", "The files of B1 and B2 hold the ratings of the development runs they were fitted on. Do "
+             "not hand them on as they are."),
+        )),
+    Step(
+        key="provenance", title="Data, settings and commands", scripts=("model_config.py", "process_text.py", "process_pages.py"),
+        what="Lists what it takes to make the results again: the state of the map, all settings of the model, the seeds, the "
+             "versions of the libraries, and the commands in their order.",
+        why="A result that nobody can make again cannot be checked. And when two results differ, this page shows whether the "
+            "data, the settings or the code was another.",
+        reads=(("raw/manifest.json", "the record of the download"), ("out/*.json", "the records of the steps on the map"),
+               ("dem/manifest.json", "the record of the elevation models"),
+               ("model/difficulty_dataset.json", "the record of the dataset"),
+               ("model/difficulty_cleaning.json", "the record of the cleaning"),
+               ("model/*.json", "the records of the training and the test"),
+               ("model/*.csv", "some tables of the training"),
+               ("model/resorts/manifest.json", "the record of the 3D map")),
+        writes=(("model/difficulty_model_process.html", "these pages"),),
+        manifest="model/candidates.json",
+        settings=tuple(Setting(name, "model_config") for name in vars(mc) if name.isupper()),
+        facts=(("Candidates frozen", "frozen_at"), ("Version of the code in git at the freeze", "git_commit"),
+               ("Fingerprint of the candidates", "candidates_md5"), ("Fingerprint of the modelled runs", "data_signature"),
+               ("Hash of the settings at the freeze", "config_hash")),
+        checks=("The pages are not written when a number in a text could not be filled in, when a link leads to a page that "
+                "does not exist, or when the file would have more than {process_pages.MAX_PAGE_MB} MB.",),
+        more=(
+            ("How a change is noticed", "Most scripts store a hash of their settings and their code beside their data, and the "
+             "size and time of the files they read. When such a script is started again and all of this is the same, it does "
+             "nothing. All settings of the model are in one file, so any change there counts for every step from the dataset "
+             "on: build and clean the dataset again before the next training."),
+            ("Why seeds", "Whatever is drawn at random, such as the test groups, the folds, the settings to try and the draws "
+             "of the bootstrap, starts from a seed. The same seed gives the same draw. With the same files, settings and "
+             "versions the results come out the same again."),
+            ("How these pages stay true", "The words are written by hand and the numbers are not. For every script the pages "
+             "know the fingerprint of the file that its text was last compared with. When the script has changed since, its "
+             "page says so."),
+        )),
+    Step(
+        key="glossary", title="Every measure explained", scripts=(),
+        what="Says of every measure in the results what it means, whether higher or lower is better, and how it is worked out.",
+        why="Each measure answers a question of its own, and none of them tells everything.",
+        reads=(), writes=(),
+        more=(
+            ("Which ones count", "The models were chosen by the RPS. The main measures, which have an interval in the results "
+             "of the test, are {model_metrics.HEADLINE_METRICS}, by their names in the files."),
+            ("AUC and accuracy ratio", "The AUC is about a question with yes or no, such as whether a run is harder than easy. "
+             "Of all pairs of a run with yes and a run with no, it is the share in which the first has the higher value; ties "
+             "count one half. One half is chance and one is perfect. The accuracy ratio stretches this scale so that chance is "
+             "zero and perfect is one; below zero the order is more often wrong than right."),
+            ("The class and the score", "The class is the most probable one. The score is the mean of the classes, each "
+             "counted by its probability, so it can lie between two of them. A model that wavers between two classes has a "
+             "score between them, but still has to name one class. That is why the measures of the class and of the score can "
+             "disagree."),
+        )),
 )
 
 
@@ -1002,6 +1359,70 @@ PREDICTORS: dict[str, str] = {  # every predictor of model_config.BLOCKS -> what
        for name, words in mc.NAME_KEYWORDS.items()},
 }
 
+
+def metric_texts() -> dict[str, tuple[str, str]]:
+    """Explain every measure of the results.
+
+    Returns:
+        Key of model_metrics.METRIC_KEYS, or psi, se or match -> (what it says, in one sentence; how it is worked out). The
+        formulas are those of the dashboard, with its symbols (WORDS["symbols"]).
+    """
+    cuts = list(enumerate(mc.CLASS_NAMES[:-1]))             # the questions "harder than ..?"
+    says = {
+        "n": "How many runs the other figures are about.",
+        "accuracy": "How often the most probable class is the official rating.",
+        "within_one": "How often the most probable class is the official rating or a class next to it.",
+        "within_two": "How often it is at most two classes off, which fails only when an easy run is called expert or the "
+                      "reverse.",
+        "over_rate": "How often the model rates a run harder than it is officially rated.",
+        "under_rate": "How often the model rates a run easier than it is officially rated.",
+        "gross_error": "How often the model is more than one class off.",
+        "balanced_accuracy": "The accuracy if every class counted the same, however many runs it has.",
+        "f1_macro": "How well the classes are found and how rarely they are given wrongly, in one figure, where every class "
+                    "counts the same.",
+        "f1_weighted": "The same, but a class with more runs counts for more.",
+        "rps": "How far the probabilities are from the official class, where a class further away counts as a larger miss; the "
+               "models were chosen by it.",
+        "rps_skill": "Which part of the RPS a model saves compared with giving every run the class shares of these very runs.",
+        "log_loss": "How little the model expected the official classes: it is high when they had low probabilities.",
+        "brier": "How far the probabilities are from the official class when the order of the classes is ignored.",
+        "ar": "How well the score puts the runs in the order of their ratings: 0 is chance, 1 is perfect.",
+        **{f"ar_threshold_{k}": f"The same for a single question: is a run harder than {name}?" for k, name in cuts},
+        "auc_ovr_macro": "How well each class is told from all others by its own probability, as a mean over the classes.",
+        **{f"ks_{k}": f"How far apart the model keeps the runs that are harder than {name} and the others, at the probability "
+                      "that parts them best." for k, name in cuts},
+        "kendall_tau": "How much more often the score puts two runs in the order of their ratings than in the reverse.",
+        "mse_score": "The mean squared distance between the official class and the score, so that one large miss weighs more "
+                     "than many small ones.",
+        "rmse_score": "The typical distance between the official class and the score, in classes.",
+        "mae_score": "The mean distance between the official class and the score, in classes.",
+        "r2_score": "Which part of the differences between the ratings the score explains; at 0 the model is no better than "
+                    "the mean rating.",
+        "mse_class": "As the MSE, with the most probable class in place of the score.",
+        "rmse_class": "As the RMSE, with the most probable class in place of the score.",
+        "mae_class": "As the MAE, with the most probable class in place of the score.",
+        "qwk": "How much better the classes agree than chance would have it, where a miss by two classes counts twice as much "
+               "as two misses by one.",
+        "lwk": "The same, where a miss by two classes counts as much as two misses by one.",
+        "mcc": "How closely the predicted and the official classes go together when the order of the classes is ignored.",
+        **{f"ece_{k}": f"How far the probability of being harder than {name} is from the share of runs for which it comes true."
+           for k, name in cuts},
+        "psi": "How differently a figure is spread in two sets of runs: at 0 there is no difference.",
+        "se": "How much a figure from the folds, such as the difference between two models, could be off by chance.",
+        "match": "How often a model gives the official rating, a harder or an easier one, and how often it is at most one or "
+                 "two classes off."}
+    shares = [(name, MATCH_METRICS[key]) for name, key, _ in md.MATCH_COLUMNS if key in MATCH_METRICS]
+    formulas = md.FORMULAS | {
+        "psi": md.MEASURES["Population stability index (PSI)"], "se": md.MEASURES["Standard error in cross-validation"],
+        "match": "; ".join(f"{name}: {md.FORMULAS[metric]}" for name, metric in shares)}
+    return {key: (words, formulas[key]) for key, words in says.items()}
+
+
+# the shares of agreement by their name in model_metrics.match_shares -> their key among the metrics
+MATCH_METRICS = {"same": "accuracy", "harder": "over_rate", "easier": "under_rate", "within_one": "within_one",
+                 "within_two": "within_two"}
+METRICS: dict[str, tuple[str, str]] = metric_texts()        # measure -> (what it says, its formula)
+
 WORDS: dict[str, str] = {
     # the page as a whole
     "page_title": "How it was made",
@@ -1035,6 +1456,7 @@ WORDS: dict[str, str] = {
     "command": 'python {folder}/{script} --data-dir "<data folder>"',
     "command_elevation.py": 'PROJ_NETWORK=ON python {folder}/{script} --data-dir "<data folder>"',
     "command_feature_ids.py": 'python {folder}/{script} --data-dir "<data folder>" --report',
+    "command_evaluate_models.py": 'python {folder}/{script} --data-dir "<data folder>" --final-test',
     # what is said about a record, a value or a script
     "not_recorded": "not recorded",
     "no_record": "No record of this step was found ({path}).",
@@ -1059,6 +1481,10 @@ WORDS: dict[str, str] = {
     "from_hash": "the code, whose settings have not changed since",
     "settings_changed": "Settings changed since the candidates were frozen; the values below are today's.",
     "settings_changed_data": "Settings changed since this data was made; the values below are today's.",
+    "opening_unknown": "How far the final test is, is not recorded.",
+    "setting:MONOTONE_UP": "steepness predictors with a rule in F5: when one of them grows and the others stay, the expected "
+                           "difficulty never falls (before a temperature); the most probable class can still become an easier "
+                           "one",
     # heads of the columns
     "col_file": "File",
     "col_holds": "What it holds",
@@ -1180,6 +1606,34 @@ WORDS: dict[str, str] = {
     "col_measure": "Error",
     "col_error_before": "Before",
     "col_error_after": "After",
+    "col_opened": "Opened",
+    "col_saved": "Predictions saved",
+    "col_present": "Of the present candidates",
+    "col_key": "Name in the files",
+    "col_about": "About",
+    "col_note": "What to know",
+    "col_kind": "Kind",
+    "col_badge": "What the page calls it",
+    "col_check": "Check",
+    "col_which": "Runs",
+    "col_formula": "How it is worked out",
+    "col_better": "Better",
+    "col_measure_name": "Measure",
+    "col_test_set": "Test set",
+    "col_official": "Official rating",
+    "col_where": "Where they are in the table above",
+    "col_warning": "Warning",
+    "col_resort": "Resort",
+    "col_grid_step": "Step of the grid, in metres",
+    "col_record": "Record",
+    "col_steps_of": "Pages about it",
+    "col_took": "Time it took",
+    "col_finished": "Finished",
+    "col_what": "What",
+    "col_hash": "Hash of its scripts",
+    "col_same_today": "The same today",
+    "col_library": "Library",
+    "col_version": "Version",
     # titles of the tables, and how to read them
     "chain_title": "The steps, from the map to the result",
     "chain_note": "What a step writes, a later one reads. Pick a step to see its page.",
@@ -1290,6 +1744,94 @@ WORDS: dict[str, str] = {
     "errors_note": "Out-of-fold predictions of the development runs: {together}. So the RPS can differ slightly from that on the "
                    "page about the candidates, which is a {folds}. After means after the correction, also where it was not used "
                    "in the end because it did not help or was not needed.",
+    "openings_title": "Every look at the test runs",
+    "openings_note": "Only the first look was blind. What was changed after it may have been changed because of what it showed.",
+    "results_title": "What is in metrics.json",
+    "results_note": "Most of it is there once per test set: `out` is the out-of-resort test set and `in` the in-resort one.",
+    "notes_title": "What to know about some of the figures",
+    "notes_note": "As the evaluation wrote it into its record.",
+    "notes_from_code": "From today's code, because there is no record.",
+    "kinds_title": "The kinds of runs",
+    "kinds_note": "The results of each are in `segments.csv` and on the dashboard. Where a kind is a yes or no, both sides get "
+                  "figures.",
+    "checks_title": "The runs on which the candidates are fitted again",
+    "shares_title": "The shares",
+    "shares_note": "y is the official class and h the most probable class of the model, both as numbers: {classes}.",
+    "example_title": "An example to count along",
+    "example_note": "{model}, on the out-of-resort test set, {n} runs. Each line holds the runs of an official rating, and "
+                    "each column those that the model gave a class.",
+    "counted_title": "How the shares come from this table",
+    "every_share_title": "The shares of all candidates",
+    "where:same": "on the diagonal, where line and column are the same class",
+    "where:harder": "to the right of the diagonal",
+    "where:easier": "to the left of the diagonal",
+    "where:within_one": "on the diagonal and right beside it, on both sides",
+    "where:within_two": "everywhere but in the corners top right and bottom left",
+    "run_kinds_title": "The kinds of run",
+    "run_kinds_note": "What the page says about each run, so that a reader knows what a comparison with its rating is worth.",
+    "kind_dropped": "Left out of the modeling. The page names the rule of the cleaning that dropped the run.",
+    "warnings_title": "What the page warns about",
+    "warnings_note": "These notes stand beside a run to which they apply.",
+    "coarse_ground_title": "Resorts whose ground is coarser than usual",
+    "coarse_ground_note": "They are so large that the usual step would need too many cells.",
+    "facts_title": "The data, the hashes and the seeds",
+    "map_of": "The map as it was at",
+    "hash_now": "Hash of the settings today",
+    "seed_base": "Base seed",
+    "seed_bootstrap": "Draws of the bootstrap, {test_set} test set",
+    "hashes_title": "Are the scripts still the same?",
+    "hashes_note": "The hash that each record holds of the scripts and settings that made it, set beside that of today.",
+    "versions_title": "Versions of the libraries",
+    "versions_note": "The models were trained with these. Load the saved models with the same ones.",
+    "times_title": "How long each step took",
+    "all_commands_title": "All commands, in order",
+    "all_commands_note": "Each needs the results of those before it. The command with `--final-test` is meant to be run once: "
+                         "it opens the test runs, and only the first look is blind. All others can be repeated at any time.",
+    "measures_title": "The measures",
+    "symbols": "The symbols in the formulas: y is the official class as a number ({classes}), p_k the predicted probability of "
+               "class k, s = Σ k·p_k the expected score, and h the class with the highest probability. P(y > k) is the sum of "
+               "the probabilities of all classes harder than k. Means are over the runs.",
+    "other_measures_title": "Other measures",
+    "other_measures_note": "As the dashboard defines them; the page that they speak of is the dashboard.",
+    "measure:psi": "PSI",
+    "measure:se": "SE",
+    "measure:match": "Shares of agreement",
+    # the parts of metrics.json
+    "result:overall": "Every measure of every candidate and baseline. The glossary explains each.",
+    "result:intervals": "The interval of every main measure, from the bootstrap.",
+    "result:per_class": "Per class: which part of its runs the model finds, and which part of the runs it puts there belong "
+                        "there.",
+    "result:confusion": "How many runs of each official class every model gave each class.",
+    "result:deciles": "The runs sorted by their score and cut into parts of equal size, with the mean score and the mean "
+                      "rating of each part.",
+    "result:curves": "The points of the ROC and CAP curves, which show how well a model ranks the runs.",
+    "result:paired": "The difference between every two candidates in each main measure, with its interval and p-values.",
+    "result:mcnemar": "How many runs only one of two candidates gets right, and whether that is more than chance.",
+    "result:agreement": "How often two candidates give a run the same class.",
+    "result:calibration": "Whether what a model calls likely happens as often as it says, at every step of the scale.",
+    "result:in_vs_out": "How much better or worse the results on new trails of known resorts are than those at new resorts.",
+    "result:notes": "What to know about some of the figures. They are in the table on this page and on the next one.",
+    "result:stability": "The main measures on the runs a model was fitted on, on the development runs it did not see, and on "
+                        "both test sets.",
+    "result:psi": "How differently the scores and the predictors are spread in other runs than in those of the development.",
+    "result:interpretation": "What the candidates go by: the weights of the first one, the importance of the predictors, the "
+                             "effect of the most important ones, and contributions.",
+    "result:group_bias": "Per resort, how much harder or easier it rates than the model does, and which share of all misses "
+                         "that is.",
+    "result:merge_check": "Whether the score tells the ratings apart that share a class.",
+    "result:largest_group_effect": "The main measures with and without the largest group.",
+    "result:score_only": "What the candidates say about runs without a rating, and how unlike the others these runs are.",
+    "result:bootstrap": "How many draws there were, and the seed for each test set.",
+    "result:candidates_md5": "The fingerprint of the candidates that were tested.",
+    "result:inputs": "Size and time of the files that were read.",
+    "result:config_hash": "The hash of the settings with which the results were worked out.",
+    "result:rules_hash": "The hash of the settings and of the code.",
+    "result:quick": "Whether this was a smoke test.",
+    "result:finished": "When the script finished.",
+    # more names in the tables of the analyses than the dashboard has
+    "segment:resort": "Every resort with enough test runs",
+    "segment:all runs": "All test runs together: once every run counts the same, and once every group does",
+    "check:leave_band_out": "All runs with a rating, but for one band of longitude at a time, on which they are tested",
     # the blocks of predictors
     "block:A": "What the elevation step says about the whole run.",
     "block:B": "How much of the run is how steep, once for the ground and once along the run.",
@@ -1492,4 +2034,12 @@ CHECKED: dict[str, str] = {
     "variable_analysis.py": "351c20a863bb1edec2dbd62852e40079",
     "ordinal_models.py": "384a73e15ebd49e2ac51017ee0ad0d7c",
     "train_models.py": "e19bdd5125d82d546d554330f856a890",
+    "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
+    "evaluate_models.py": "90ea1b171b17a48e8f9d6494eba8f878",
+    "model_dashboard.py": "ee020d9315336daa1689ea7bf8aa0c6a",
+    "resort_viewer.py": "a46457982826be26a583d887b87eec92",
+    "resort_shapes.py": "97efd5ff8e7850a483c9eeca858d1ddc",
+    "resort_page.py": "66a252ef7a6e0e46032376cff513a179",
+    "model_config.py": "80c3ad43a484d4aca99edcc994aa649f",
+    "process_pages.py": "30f54be028d9de6f6b757381943799e3",
 }

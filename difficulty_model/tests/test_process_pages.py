@@ -25,12 +25,14 @@ sys.path.insert(0, str(PACKAGE_DIR))
 
 import build_dataset as bd  # noqa: E402
 import clean_dataset as cd  # noqa: E402
+import evaluate_models as ev  # noqa: E402
 import model_config as mc  # noqa: E402
 import model_dashboard as md  # noqa: E402
 import model_metrics as mm  # noqa: E402
 import ordinal_models as om  # noqa: E402
 import process_pages as pp  # noqa: E402
 import process_text as pt  # noqa: E402
+import resort_shapes as rs  # noqa: E402
 import train_models as tm  # noqa: E402
 
 import download_dem  # noqa: E402
@@ -225,7 +227,7 @@ def test_a_value_that_nobody_has_comes_from_nowhere():
     assert (row["value"], row["source"]) == (10.0, "manifest")
 
 
-MODEL_STEPS = ("selection", "transforms", "models", "tuning", "candidates", "calibration")
+MODEL_STEPS = ("selection", "transforms", "models", "tuning", "candidates", "calibration", "test", "analyses", "provenance")
 
 
 @pytest.mark.parametrize("key", MODEL_STEPS)
@@ -1032,7 +1034,7 @@ def test_figures_of_the_runs_a_model_was_fitted_on_are_never_shown(copy_of_quick
     before = process(quick_model_dir)
     html = rebuilt("development.json", train_metrics={m: dict.fromkeys(mm.METRIC_KEYS, 0.12345) for m in tm.MODEL_NAMES})
     assert all(text_of(html, step.key) == text_of(before, step.key) for step in pt.STEPS if step.key != "provenance")
-    assert "0.123" not in html
+    assert "0.123" not in html and "12.3%" not in text_of(html, "provenance")
 
 
 def test_settings_changed_since_the_freeze_are_announced(copy_of_quick):
@@ -1041,7 +1043,8 @@ def test_settings_changed_since_the_freeze_are_announced(copy_of_quick):
     assert [key for key in STEP if "Settings changed since the candidates were frozen" in text_of(html, key)] == list(MODEL_STEPS)
 
 
-@pytest.mark.parametrize("key, name", [("selection", "development.json"), ("tuning", "development.json")])
+@pytest.mark.parametrize("key, name", [("selection", "development.json"), ("tuning", "development.json"),
+                                       ("test", "metrics.json")])
 def test_a_changed_model_script_is_named(quick_model_dir, key, name):
     records = pp.load_records(quick_model_dir, quick=True)
     assert "changed after the data was made" not in pp.script_state(STEP[key], records)
@@ -1061,3 +1064,242 @@ def test_a_quick_page_never_shows_numbers_of_the_full_training(copy_of_quick, tm
 def test_nested_settings_can_be_told_apart():
     assert pp.format_value({"F2": {"C": 1, "l1": 2}, "F3": {"depth": 3}}) == "F2: C: 1, l1: 2; F3: depth: 3"
     assert pp.format_value({"alpha": ["log", 1], "size": [2]}) == "alpha: log, 1; size: 2"
+
+
+# ---------------------------------------------------------------- the test, the 3D map, the limits and the glossary
+
+def test_every_script_belongs_to_one_page():
+    folders = (Path(pp.__file__).parent, Path(merge_features.__file__).parent)
+    named = [script for step in pt.STEPS for script in step.scripts]
+    assert sorted(named) == sorted(p.name for folder in folders for p in folder.glob("*.py"))
+
+
+def test_every_metric_is_explained():
+    assert set(pt.METRICS) >= {*mm.METRIC_KEYS, "psi", "se", "match"}
+    assert all(words and formula for words, formula in pt.METRICS.values())
+    assert not any(typed_numbers(words, allowed=("0", "1", "2", "95")) for words, _ in pt.METRICS.values())  # only a formula may
+
+
+def test_every_result_of_the_test_is_mentioned(quick_model_dir):
+    html, folder = process(quick_model_dir), quick_model_dir / "model" / "quick"
+    pages = text_of(html, "test") + text_of(html, "analyses") + text_of(html, "match") + text_of(html, "provenance")
+    for name in (*json.loads((folder / "metrics.json").read_text()), *ev.RESULT_NAMES):
+        assert re.search(rf"\b{re.escape(name)}\b", pages), name
+
+
+def test_test_page_says_what_every_result_holds(quick_model_dir):
+    keys = list(json.loads((quick_model_dir / "model" / "quick" / "metrics.json").read_text()))
+    assert set(pp.words_for("result")) == set(keys)
+    rows = {row[0]: row[1] for row in rows_of(text_of(process(quick_model_dir), "test")) if len(row) == 2}
+    assert all(rows[key] for key in keys) and all(rows[f"model/quick/{name}"] for name in ev.RESULT_NAMES)
+    newer = pp.TABLES["test"](STEP["test"], {pp.RESULTS: {"brand_new": 1}})
+    more = {row[0]: row[1] for row in rows_of(newer) if len(row) == 2}
+    assert more["brand_new"] == "" and more["overall"] == rows["overall"]       # a result without words is listed all the same
+
+
+def test_test_page_lists_every_look_at_the_test_runs():
+    def lines(**frozen):
+        rows = rows_of(pp.TABLES["test"](STEP["test"], {pp.CANDIDATES: frozen} if frozen else {}))
+        return [row for row in rows if len(row) == 3 and "UTC" in row[0]]
+
+    looks = [OPENED | {"candidates_md5": "old"}, OPENED | {"candidates_md5": "new", "completed_at": None}]
+    assert lines(candidates_md5="new", openings=looks) == [["2026-12-24 10:00 UTC", "2026-12-24 10:05 UTC", "no"],
+                                                           ["2026-12-24 10:00 UTC", md.DASH, "yes"]]
+    assert lines(candidates_md5="new", openings=[]) == lines() == lines(candidates_md5="new") == []
+
+
+def test_the_notes_of_the_evaluation_are_quoted():
+    def notes(key, records):
+        html = pp.TABLES[key](STEP[key], records)
+        return {row[0]: row[1] for row in rows_of(html[html.rindex(pt.WORDS["notes_title"]):]) if row}
+
+    both = notes("test", {}), notes("analyses", {})
+    assert both[0] | both[1] == ev.NOTES and not set(both[0]) & set(both[1]) and {"paired", "mcnemar"} <= set(both[0])
+    records = {pp.RESULTS: {"notes": ev.NOTES | {"sensitivity": ev.NO_REFITS, "brand_new": "read this"}}}
+    shown = notes("analyses", records)
+    assert shown["sensitivity"] == ev.NO_REFITS and shown["brand_new"] == "read this"            # those of the record come first
+    assert pt.WORDS["notes_from_code"] in words_of(pp.TABLES["analyses"](STEP["analyses"], {}))
+    assert pt.WORDS["notes_from_code"] not in words_of(pp.TABLES["analyses"](STEP["analyses"], records))
+
+
+def test_analyses_page_names_every_kind_of_run_and_every_refit(quick_model_dir):
+    folder, html = quick_model_dir / "model" / "quick", text_of(process(quick_model_dir), "analyses")
+    names = {row[0] for row in rows_of(html) if len(row) == 2 and all(row)}
+    assert set(pd.read_csv(folder / "segments.csv")["segment"]) <= names
+    assert {*md.CHECKS, *pd.read_csv(folder / "sensitivity.csv")["check"], "leave_band_out"} <= names
+
+
+def test_worked_example_is_this_runs(quick_model_dir):
+    stored = json.loads((quick_model_dir / "model" / "quick" / "metrics.json").read_text())["overall"]["out"]
+    text = text_of(process(quick_model_dir), "match")
+    keys = ("accuracy", "over_rate", "under_rate", "within_one", "within_two")
+    assert any(all(f"{100 * by_model[key]:.1f}%" in text for key in keys) for by_model in stored.values())
+
+
+def test_the_example_is_counted_from_the_table_of_the_recommended_candidate():
+    counts = [[50, 5, 2, 1], [6, 40, 4, 0], [0, 3, 30, 7], [1, 0, 2, 49]]
+    other = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+    frozen = {"recommended": 2, "candidates": [{"slot": slot, "family": family} for slot, family in ((1, "F1"), (2, "F5"))]}
+    found = {"confusion": {"out": {"candidate_1": other, "candidate_2": counts}, "in": {"candidate_1": other}}}
+    html = pp.TABLES["match"](STEP["match"], {pp.CANDIDATES: frozen, pp.RESULTS: found})
+    rows = rows_of(html)
+    assert [row for row in rows if len(row) == 5 and row[0] in ("easy", "expert")] == [["easy", "50", "5", "2", "1"],
+                                                                                       ["expert", "1", "0", "2", "49"]]
+    assert {row[0]: row[2:] for row in rows if len(row) == 4} == {
+        "Same rating": ["169", "84.5%"], "Rated harder": ["19", "9.5%"], "Rated easier": ["12", "6.0%"],
+        "Within 1": ["196", "98.0%"], "Within 2": ["198", "99.0%"]}
+    assert "2: F5" in words_of(html) and "200 runs" in words_of(html)
+    every = [row for row in rows if len(row) == 8]
+    assert [row[:2] + row[-1:] for row in every] == [["Out-of-resort", "1: F1 ordered logit", "4"],
+                                                     ["Out-of-resort", every[1][1], "200"],
+                                                     ["In-resort", "1: F1 ordered logit", "4"]]
+    assert every[1][2:7] == ["84.5%", "9.5%", "6.0%", "98.0%", "99.0%"]
+
+
+def test_match_page_without_results_still_defines_the_shares():
+    html = pp.step_html(STEP["match"], {})
+    assert all(name in words_of(html) for name, key, _ in md.MATCH_COLUMNS if key != "n")
+    assert "%" not in words_of(without_docstrings(html)) and unescape(md.FORMULAS["over_rate"]) in unescape(html)
+
+
+SHOWN = {"quick": False, "data_rules_hash": "older", "entries": 812, "runs": 30_716, "runs_nearby": 1234, "areas_shown": 321,
+         "areas_far": 17, "lines_without_heights": 3, "bytes": 96_000_000, "coarse_ground": {"Big Resort, UT": 37.5},
+         "runs_by_kind": {"dev_unseen": 18_745, "test_out": 5502, "dropped": 300, "brand_new": 2}}
+
+
+def test_viewer_page_shows_the_kinds_of_run_and_what_was_left_out():
+    html = pp.step_html(STEP["viewer"], {"model/resorts/manifest.json": SHOWN})
+    rows = [row for row in rows_of(html) if row]
+    facts = {row[0]: row[1] for row in rows if len(row) == 2}
+    assert {"812", "30,716", "1,234", "321", "17", "3"} <= set(facts.values())
+    kinds = {row[0]: row[1:] for row in rows if row[0] in (*rs.KINDS, "brand_new")}
+    assert [*kinds] == [*rs.KINDS, "brand_new"]
+    assert all(kinds[kind][0] == badge and (kind == "dropped" or kinds[kind][1] == words)
+               for kind, (_, badge, words) in rs.KINDS.items())
+    assert kinds["dropped"][1].endswith(".") and kinds["dev_unseen"][-1] == "18,745" and kinds["test_in"][-1] == "not recorded"
+    assert kinds["area"][-1] == "321" and kinds["brand_new"][-1] == "2"             # areas are counted apart from the runs
+    assert all(words in words_of(html) for words in rs.WARNINGS.values())
+    assert ["Big Resort, UT", "37.5"] in rows
+
+
+def test_viewer_page_says_when_a_count_was_not_made():
+    record = SHOWN | {"areas_far": None, "lines_without_heights": None, "coarse_ground": {}, "runs_by_kind": {}}
+    html = pp.step_html(STEP["viewer"], {"model/resorts/manifest.json": record})
+    facts = {row[0]: row[1] for row in rows_of(html) if len(row) == 2}
+    labels = {path: label for label, path in STEP["viewer"].facts}
+    assert facts[labels["areas_far"]] == facts[labels["lines_without_heights"]] == "not recorded"
+    assert pt.WORDS["coarse_ground_title"] not in html
+    assert "<section" in pp.step_html(STEP["viewer"], {"model/resorts/manifest.json": {}})
+
+
+@pytest.mark.parametrize("words", [
+    "add no measurable accuracy", "never lowers the expected difficulty", "most probable class can still change to an easier one",
+    "the whole resort must be mapped first", "cannot be read one by one", "before the tree list is pruned",
+    "predictions for runs without a rating are extrapolation", "close to a coin toss",
+    "hold the ratings of the development runs"])
+def test_every_known_limit_is_named(quick_model_dir, words):
+    assert words in unescape(re.sub(r"<[^>]+>|\s+", " ", text_of(process(quick_model_dir), "limits"))).replace("  ", " ")
+
+
+def test_provenance_holds_every_setting(quick_model_dir):
+    names = {row[0] for row in rows_of(text_of(process(quick_model_dir), "provenance")) if row}
+    assert {name for name in vars(mc) if name.isupper()} <= names
+
+
+def test_no_page_promises_more_of_steeper_runs_than_f5_keeps(quick_model_dir):
+    html = process(quick_model_dir)
+    assert "never lower the predicted difficulty" in pp.constant_notes(mc.__file__)["MONOTONE_UP"]     # looser than what holds
+    assert "never lower the predicted difficulty" not in words_of(html)
+    [meaning] = [row[2] for row in rows_of(text_of(html, "provenance")) if row and row[0] == "MONOTONE_UP"]
+    assert "expected difficulty" in meaning and "most probable class" in meaning
+
+
+def test_provenance_lists_every_command_in_order_and_warns_of_the_test(quick_model_dir):
+    html = text_of(process(quick_model_dir), "provenance")
+    [listed] = [block for block in map(unescape, re.findall(r"<pre>(.*?)</pre>", html, re.S)) if "download_osm.py" in block]
+    scripts = re.findall(r"python \S+/(\w+\.py)", listed)
+    assert scripts == [re.search(r"\w+\.py", command)[0] for step in pt.STEPS for command in pp.commands_of(step)]
+    order = ["download_osm.py", "merge_features.py", "elevation.py", "build_dataset.py", "clean_dataset.py", "train_models.py",
+             "evaluate_models.py", "model_dashboard.py"]
+    assert [script for script in scripts if script in order] == order and "resort_viewer.py" in scripts
+    assert "evaluate_models.py --data-dir \"<data folder>\" --final-test" in listed and listed.count("--final-test") == 1
+    assert "The command with --final-test is meant to be run once" in words_of(html)
+
+
+def test_provenance_says_from_what_the_results_were_made(quick_model_dir):
+    records = pp.load_records(quick_model_dir, quick=True)
+    html = text_of(process(quick_model_dir), "provenance")
+    rows, frozen, training = [row for row in rows_of(html) if row], records[pp.CANDIDATES], records[pp.TRAINING]
+    values = {row[0]: row[1] for row in rows if len(row) == 2}
+    assert pp.format_time(records["model/difficulty_dataset.json"]["input_snapshot"]) in values.values()
+    assert {frozen["candidates_md5"], frozen["data_signature"], frozen["config_hash"], mc.config_hash()} <= set(values.values())
+    assert {name: values[name] for name in training["versions"]} == training["versions"]
+    seeds = records["model/difficulty_cleaning.json"]["splits"]["seeds"]
+    assert {str(mc.SEED), *(str(seed) for seed in seeds.values()),
+            *(str(seed) for seed in records[pp.RESULTS]["bootstrap"]["seeds"].values())} <= set(values.values())
+    hashes = {row[0]: row[1:] for row in rows if len(row) == 3}
+    assert hashes["model/quick/development.json"] == [training["rules_hash"], "yes"]
+    assert hashes["out/ski_elevation.json"] == ["not recorded", md.DASH]                    # the made-up data has no such record
+    times = {row[0]: row[2:] for row in rows if len(row) == 4}
+    assert times["model/quick/development.json"][1] == pp.format_time(training["finished"])
+    assert "The last run took" not in html                     # the candidates' time is that of the training, not of this page
+
+
+def test_provenance_copes_with_missing_records():
+    html = pp.step_html(STEP["provenance"], {})
+    assert "not recorded" in html and mc.config_hash() in html and "/Users/" not in without_docstrings(html)
+
+
+def test_glossary_explains_every_metric_and_symbol(quick_model_dir):
+    html = text_of(process(quick_model_dir), "glossary")
+    rows = {row[1]: row for row in rows_of(html) if len(row) == 5}
+    assert list(rows) == list(pt.METRICS)
+    for key, (words, formula) in pt.METRICS.items():
+        assert rows[key][2] == words and rows[key][4] == formula
+        if key in md.METRICS:
+            assert rows[key][0] == md.METRICS[key][0] and rows[key][3] == (md.METRICS[key][2] or md.DASH)
+            assert formula == md.FORMULAS[key]
+    assert rows["psi"][4] == md.MEASURES["Population stability index (PSI)"]
+    assert rows["se"][4] == md.MEASURES["Standard error in cross-validation"]
+    others = {row[0]: row[1] for row in rows_of(html) if len(row) == 2}
+    assert others == {name: text for name, text in md.MEASURES.items() if text not in (rows["psi"][4], rows["se"][4])}
+    symbols = words_of(html)[:words_of(html).index(rows["n"][2])]                                     # above the table
+    assert all(f" {name} " in symbols for name in ("y", "p_k", "s", "h")) and "0 easy" in symbols and "3 expert" in symbols
+
+
+OPENED = {"opened_at": "2026-12-24T10:00:00+00:00", "completed_at": "2026-12-24T10:05:00+00:00"}
+
+
+@pytest.mark.parametrize("opened, md5_of, state", [
+    (False, None, "have not been opened yet"), (True, "frozen", "were opened on 2026-12-24"),
+    (True, None, "results are not finished"), (True, "other", "results are not finished")])
+def test_the_pages_say_how_far_the_final_test_is(quick_model_dir, tmp_path, opened, md5_of, state):
+    model = tmp_path / "model"                                                   # the quick results in the place of a full run
+    shutil.copytree(quick_model_dir / "model" / "quick", model)
+    for name in ("difficulty_dataset.json", "difficulty_cleaning.json", "difficulty_model_data.csv"):
+        shutil.copy(quick_model_dir / "model" / name, model / name)
+    frozen, metrics = (json.loads((model / name).read_text()) for name in ("candidates.json", "metrics.json"))
+    frozen["openings"] = [OPENED | {"candidates_md5": frozen["candidates_md5"]}] if opened else []
+    (model / "candidates.json").write_text(json.dumps(frozen))
+    (model / "metrics.json").unlink()
+    if md5_of:
+        (model / "metrics.json").write_text(json.dumps(metrics | ({"candidates_md5": "other"} if md5_of == "other" else {})))
+    pp.main(["--data-dir", str(tmp_path)])
+    html, tested = page_of(tmp_path), md5_of == "frozen"
+    assert all(state in text_of(html, key) for key in ("test", "analyses", "match")) and state in html[:html.index("<section")]
+    assert (f"{100 * metrics['overall']['out']['candidate_1']['accuracy']:.1f}%" in text_of(html, "match")) == tested
+    assert html.count("No record of this step was found (model/metrics.json)") == (3 if md5_of is None else 0)
+    others = html.count("The record of this step belongs to other candidates (model/metrics.json)")
+    assert others == (3 if md5_of == "other" else 0)
+    assert ("made for other candidates" in html[:html.index("<section")]) == (md5_of == "other")
+    if not tested:                                                      # the opening words come first, then what is missing
+        assert all(text_of(html, key).index(state) < text_of(html, key).index("(model/metrics.json)")
+                   for key in ("test", "analyses", "match"))
+
+
+def test_opening_words_without_a_freeze_or_with_parts_missing():
+    for key in ("test", "analyses", "match"):
+        assert "No trained models yet." in pp.step_html(STEP[key], {})
+        assert pt.WORDS["opening_unknown"] in pp.step_html(STEP[key], {pp.CANDIDATES: {"candidates_md5": "a"}})
+    assert "Smoke test with pretend test runs" in pp.step_html(STEP["test"], {pp.CANDIDATES: {}, "quick": True})
+    assert "trained models" not in pp.step_html(STEP["viewer"], {})
