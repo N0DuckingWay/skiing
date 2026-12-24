@@ -215,7 +215,8 @@ def test_a_changed_script_is_named():
     records = {"out/ski_nature_merged.json": {"rules": now, "rules_hash": same}}
     assert "changed after the data was made" not in pp.script_state(STEP["merge"], records)
     records["out/ski_nature_merged.json"]["rules_hash"] = "older"
-    assert "changed after the data was made" in pp.step_html(STEP["merge"], records)
+    own = pp.step_html(STEP["merge"], records)
+    assert "changed after the data was made" in own and "describe the script as it is now" in own
     assert "not compared" in pp.script_state(STEP["clean"], {"out/ski_nature.json": {"rules_hash": "any"}})
 
 
@@ -350,8 +351,11 @@ def test_a_page_with_a_mistake_is_not_written(tmp_path, monkeypatch, what, limit
     assert not list((tmp_path / "model").iterdir())
 
 
-@pytest.mark.parametrize("left", ["{merge_features.no_such_name.X}", "{len(elevation.NOTHING)}", "{len(elevation.BAND_COLUMNS}",
-                                  "{NEAR_M}", "{elevation.BAND COLUMNS}"])
+@pytest.mark.parametrize("left", [
+    "{merge_features.no_such_name.X}", "{len(elevation.NOTHING)}", "{len(elevation.BAND_COLUMNS}", "{NEAR_M}",
+    "{elevation.BAND COLUMNS}", "{elevation.UPHILL_M:g}", "{model_config.MAX_ECE:.0%}", "{rules.spacing_m[0]}",
+    "{settings.miles!r}", "{summary.by_kind.lines piste:downhill.groups}", "{elevation.UPHILL_M, elevation.FLAT_DEG}",
+    "{elevation.UPHILL_M", "{}", "}"])
 def test_every_kind_of_wrong_placeholder_is_found(left):
     html = pp.step_html(dataclasses.replace(STEP["merge"], what=f"Up to {left} metres."), {})
     links = "".join(f'<section class="step" id="{step.key}"></section>' for step in pt.STEPS if step.key != "merge")
@@ -538,7 +542,24 @@ def test_merge_page_shows_before_and_after_and_near_misses():
     rows = rows_of(pp.TABLES["merge"](STEP["merge"], {"out/ski_nature_merged.json": record}))
     assert ["lines", "970", "189", "26", "807"] in rows
     near = {row[0]: row[-1] for row in rows if row}
-    assert (near["qualifier differs"], near["a new reason"], near["twin lifts"]) == ("3,107", "5", "0")
+    assert (near["qualifier differs"], near["a new reason"]) == ("3,107", "5")
+
+
+@pytest.mark.parametrize("key, place, module, name, absent", [
+    ("merge", "near_misses", merge_features, "twin lifts", "drawn twice?"),
+    ("elevation", "flags", elevation, "steep", "no_data")])
+def test_a_count_that_the_record_lacks_is_0_only_if_todays_script_made_it(key, place, module, name, absent):
+    def shown(record):
+        rows = rows_of(pp.TABLES[key](STEP[key], {STEP[key].manifest: record}))
+        return [next(row[-1] for row in rows if row and row[0] == wanted) for wanted in (name, absent)]
+
+    today = hashlib.md5(json.dumps(module.rules(), sort_keys=True).encode()).hexdigest()
+    found = {"summary": {place: {name: 6}}}
+    assert shown(found | {"rules_hash": today}) == ["6", "0"]                       # it looked for the other and found none
+    assert shown(found | {"rules_hash": "older"}) == ["6", "not recorded"]          # an older script may not have known it
+    assert shown(found) == ["6", "not recorded"]                                    # nobody can say which script it was
+    assert shown({"summary": {place: {}}, "rules_hash": today}) == ["0", "0"]
+    assert shown({"summary": {}, "rules_hash": today}) == ["not recorded"] * 2      # the whole list is missing
 
 
 def test_dem_page_lists_the_sources_in_order_without_its_long_lists():
@@ -561,7 +582,7 @@ def test_elevation_page_sets_the_ground_beside_the_run():
     rows = rows_of(pp.TABLES["elevation"](STEP["elevation"], {"out/ski_elevation.json": {"summary": summary}}))
     assert ["10 to 20 degrees", "42.9%", "36.5%"] in rows and ["20 degrees or more", "30.0%", md.DASH] in rows
     counts = {row[0]: row[-1] for row in rows if row}
-    assert counts["steep"] == "748" and counts["no_data"] == "0"
+    assert counts["steep"] == "748"
     assert ["N", "30", "75.0%"] in rows and ["usgs-1m", "300", "75.0%"] in rows
 
 

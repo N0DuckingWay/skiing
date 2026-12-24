@@ -10,6 +10,8 @@ it. A text holds a placeholder instead, and process_pages.py fills it in:
     {len(elevation.BAND_COLUMNS)}        how many entries a constant has
     {settings.miles}                     a place in the record (manifest) of the step
 
+Nothing else may stand in the braces, not even a format such as ":g": a page with a brace left on it is not written.
+
 Digits in a name are fine (R01, MRDEM-30, file names). Anything else with a number in it goes in backticks, which
 the page shows as code: `1/3 arc-second`. In WORDS some texts also have slots such as {time}, which the code
 fills in; they have no dot.
@@ -498,7 +500,8 @@ WORDS: dict[str, str] = {
     "same_meaning": "see the line above",
     "script_same": "The scripts of this step are still those that made the data.",
     "script_changed": "Note: this script changed after the data was made. Settings that the record holds are shown as they were "
-                      "then.",
+                      "then. The texts on this page, also those that say what a setting means, describe the script as it is now, "
+                      "so parts of them may not hold for this data.",
     "script_not_compared": "Whether the scripts of this step changed since the data was made is not compared.",
     "stale": "{script}: this script changed since this text was last checked, so the text may be out of date.",
     "took": "The last run took {time} and finished {finished}.",

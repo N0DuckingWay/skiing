@@ -37,7 +37,7 @@ import os
 import re
 import sys
 import tokenize
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -66,7 +66,7 @@ TIMES_FROM = {"model/feature_spec.json": "model/development.json",      # record
               "model/candidates.json": "model/development.json"}
 RULES_MODULES = {"merge_features", "elevation", "run_features"}     # their rules() lists the settings as the record holds them
 PLACEHOLDER = re.compile(r"\{(len\()?([\w-]+(?:\.[\w-]+)*)(\))?\}")     # what fill can fill in
-LEFT_OVER = re.compile(r"\{[\w.() -]+\}")                               # what looks like a placeholder on a finished page
+LEFT_OVER = re.compile(r"\{[^{}<]*\}?|\}")     # any brace on a finished page: a placeholder that fill left, or half of one
 MISSING = object()                      # returned by look_up for a place that a record does not have
 
 
@@ -361,8 +361,8 @@ def fill(text: str, step: pt.Step, records: dict) -> Markup:
     Returns:
         HTML with the numbers filled in and code in <code>. A constant has the value of the record of its own step, or
         else that of the code with a mark; a count of entries and the settings in model_config.py are not marked. A
-        place that the record lacks becomes "not recorded". A constant that does not exist is left as it is, so that
-        page_problems finds it.
+        place that the record lacks becomes "not recorded". A constant that does not exist and a placeholder of another
+        form ("{elevation.UPHILL_M:g}") are left as they are, so that page_problems finds them.
     """
     def constant(counted: bool, name: str) -> Markup | None:
         module, _, label = name.rpartition(".")
@@ -497,6 +497,26 @@ def missing_record(step: pt.Step, records: dict) -> str:
         path=place_of(step.manifest, records.get("quick", False)))
 
 
+def counts_of(step: pt.Step, records: dict, place: str, names: Iterable[str]) -> dict[str, int | str]:
+    """Counts by name, from a list in the record of a step that leaves out whatever did not occur.
+
+    Args:
+        step: The step.
+        records: What load_records read.
+        place: Where the list is in the record, with dots between the names.
+        names: The names that today's script knows.
+
+    Returns:
+        The count of each of these names, then of the others in the record. A name that the record lacks has 0 only when
+        today's scripts made the record. Otherwise it is "not recorded", because an older script may not have looked for it.
+    """
+    found = look_up(records.get(step.manifest, {}), place)
+    if not isinstance(found, dict):
+        return dict.fromkeys(names, pt.WORDS["not_recorded"])
+    same = script_state(step, records) == pt.WORDS["script_same"]
+    return dict.fromkeys(names, 0 if same else pt.WORDS["not_recorded"]) | found
+
+
 # ---------------------------------------------------------------- tables
 
 TEMPLATES = Environment(autoescape=True, trim_blocks=True, lstrip_blocks=True)
@@ -614,9 +634,8 @@ def merge_tables(step: pt.Step, records: dict) -> Markup:
     """What joining did to each layer, and the pairs that were not joined."""
     layers = [(layer, *(counts.get(name) for name in ("before", "replaced", "merged_features", "after")))
               for layer, counts in part_of(step, records, "layers").items()]
-    words, near = words_for("near"), part_of(step, records, "summary.near_misses")
-    reasons = [(reason, words.get(reason, ""), near.get(reason, 0) if near else None)       # the record leaves out a count of 0
-               for reason in dict.fromkeys([*words, *near])]
+    words = words_for("near")
+    reasons = [(reason, words.get(reason, ""), n) for reason, n in counts_of(step, records, "summary.near_misses", words).items()]
     return (table("merged_title", [("col_layer", "text"), ("col_before", "number"), ("col_replaced", "number"),
                                    ("col_merged", "number"), ("col_after", "number")], layers)
             + table("near_title", [("col_reason", "text"), ("col_means", "text"), ("col_pairs", "number")], reasons, "near_note"))
@@ -642,9 +661,9 @@ def elevation_tables(step: pt.Step, records: dict) -> Markup:
         limits = re.findall(r"\d+", name)
         words = pt.WORDS["band_over" if "over" in name else "band"].format(**dict(zip(("low", "high"), limits)))
         bands.append((words, share, along.get(name.replace("slope", "along", 1))))
-    words, flags = words_for("flag"), part_of(step, records, "summary.flags")
-    flagged = [(code(flag), fill(words.get(flag, ""), step, records), flags.get(flag, 0) if flags else None)
-               for flag in dict.fromkeys([*words, *flags])]                  # a flag that did not occur is not in the record
+    words = words_for("flag")
+    flagged = [(code(flag), fill(words.get(flag, ""), step, records), n)
+               for flag, n in counts_of(step, records, "summary.flags", words).items()]
     faces, lengths = part_of(step, records, "summary.aspect_main_runs"), part_of(step, records, "summary.line_km_by_source")
     compass = module_of("elevation").COMPASS
     directions = [(name, faces[name], share_of(faces[name], sum(faces.values()))) for name in compass if name in faces]
@@ -1030,8 +1049,8 @@ def page_problems(html: str) -> list[str]:
         html: The whole file.
 
     Returns:
-        One sentence per mistake: a placeholder that was not filled in (docstrings may hold braces), a link to a step
-        that does not exist, or a file over MAX_PAGE_MB.
+        One sentence per mistake: a brace, which only a placeholder that was not filled in leaves behind (docstrings may
+        hold braces), a link to a step that does not exist, or a file over MAX_PAGE_MB.
     """
     text = re.sub(r'<details class="docstring">.*?</details>|<style>.*?</style>|<script>.*?</script>', "", html, flags=re.S)
     parts = re.split(r'<section class="step" id="([^"]+)"', text)

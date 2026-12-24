@@ -250,9 +250,9 @@ No number on the pages is typed by hand:
 
 - A setting or count is the one that the step recorded beside its data. When the code has another value today, the page shows both.
 - A value that the record does not hold comes from the code as it is now and is marked with †.
-- A step without a record says so, and a value that a record lacks is "not recorded".
+- A step without a record says so, and a value that a record lacks is "not recorded". That is not the same as 0: an older version of a script may not have counted it.
 
-A page also says when its script changed after the data was made, as far as the record allows this to be compared, and when its text was not checked against the script since then. `--report` lists all of this and writes nothing. The page is written again when a record, a review file, a text or any script changed; `--force` writes it anyway. `--quick` documents the smoke test in `model/quick/`. A page with a mistake (a number that was not filled in, a link to a step that does not exist, more than 4 MB) is not written, and the older one stays.
+A page also says when its script changed after the data was made, as far as the record allows this to be compared. Its texts describe the script as it is now, so parts of them may then not hold for the data. And it says when its text was not compared with the script since the script changed. `--report` lists all of this and writes nothing. The page is written again when a record, a review file, a text or any script changed; `--force` writes it anyway. `--quick` documents the smoke test in `model/quick/`. A page with a mistake (a number that was not filled in, a link to a step that does not exist, more than 4 MB) is not written, and the older one stays.
 
 After you change a script, read its text in `process_text.py` against it. Then copy the line that `--report` prints into `CHECKED` in that file, and the note on the page goes away.
 
