@@ -1,4 +1,4 @@
-"""Tests of evaluate_models.py: the test lock, scoring the test runs, and what is worked out from the scores.
+"""Tests of evaluate_models.py: the test lock, scoring the test runs, what is worked out from the scores, and refits.
 
     python -m pytest difficulty_model/tests/test_evaluate_models.py
 """
@@ -12,23 +12,29 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+import xgboost as xgb
 from scipy.special import softmax
-from scipy.stats import binomtest
+from scipy.stats import binomtest, f_oneway
+from sklearn.inspection import permutation_importance
 
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE_DIR))
 
+import clean_dataset as cd  # noqa: E402
 import evaluate_models as ev  # noqa: E402
 import model_config as mc  # noqa: E402
 import model_metrics as mm  # noqa: E402
+import ordinal_models as om  # noqa: E402
 import train_models as tm  # noqa: E402
-from conftest import CANDS, SPEC  # noqa: E402
+from conftest import BASE, CANDS, SPEC  # noqa: E402
 
 MODELS = ["candidate_1", "candidate_2", "candidate_3", "B0", "B1", "B2"]    # the models of every table with one part per model
 PROBA, RAW = [f"p{k}" for k in range(4)], [f"raw_p{k}" for k in range(4)]       # probability columns of the prediction files
 PREDICTION_COLUMNS = ["osm_key", "group_id", "y", "model", "test_set", *PROBA, *RAW]    # columns of test_predictions.csv
 CORE_KEYS = {"overall", "intervals", "per_class", "confusion", "deciles", "curves", "paired", "mcnemar", "agreement",
-             "calibration", "in_vs_out"}                                        # results in metrics.json
+             "calibration", "in_vs_out"}                                        # results of evaluate in metrics.json
+METRICS_KEYS = CORE_KEYS | {"stability", "psi", "interpretation", "group_bias", "merge_check", "score_only",
+                            "largest_group_effect", "rules_hash", "candidates_md5"}     # all the plan asks for
 OUTPUTS = ["test_predictions.csv", "predictions_all_runs.csv", "metrics.json", "bootstrap.csv", "segments.csv", "sensitivity.csv",
            "difficulty_model_errors.csv", "difficulty_model_errors.html"]       # everything evaluate_models.py writes
 
@@ -421,6 +427,470 @@ def test_a_missing_probability_stops_the_evaluation(predictions):
         ev.evaluate(predictions.assign(p0=predictions["p0"].mask(predictions.index == 0)), draws=2, jobs=1)
 
 
+# ---------------------------------------------------------------- the analyses beyond the main results
+
+@pytest.fixture(scope="module")
+def rated(model_frame):
+    """The made-up runs with a rating and probabilities that are right more often than not: a (df, proba) tuple."""
+    df = model_frame[model_frame["status"] == "model"].astype({"y": int, "y6": int}).reset_index(drop=True)
+    guess = df["y"] + np.random.default_rng(3).normal(0, 0.8, len(df))
+    return df, softmax(-(np.arange(4) - guess.to_numpy()[:, None]) ** 2, axis=1)
+
+
+def test_segment_table_handles_small_and_one_class_segments(rated):
+    df, proba = rated
+    country = df["country"].mask(df.index < 10, "tiny").mask(df.index.isin(df.index[df["y"] == 2][-40:]), "one class")
+    t = ev.segment_table(df, {"m": proba}, {"country": country})
+    assert np.isnan(t.query("value == 'tiny'")["ar"].iloc[0]) and np.isfinite(t.query("value == 'US'")["accuracy"].iloc[0])
+    figures = ["accuracy", "ar", "rps", "rmse_score", "bias"]
+    tiny, one_class = (t[t["value"] == value].iloc[0] for value in ("tiny", "one class"))
+    assert tiny[figures].isna().all() and tiny["n"] == 10
+    assert np.isnan(one_class["ar"]) and one_class["n"] == 40
+    assert one_class[["accuracy", "rps", "rmse_score", "bias"]].notna().all()
+
+
+def test_segment_table_measures_each_value_on_its_own_runs(rated):
+    df, proba = rated
+    other = np.tile([0.1, 0.2, 0.3, 0.4], (len(df), 1))
+    shuffled = df["country"].where(df.index != 0)               # a run without a value is in no segment
+    loop = df["closed_loop"].map({0: "no", 1: "yes"})
+    t = ev.segment_table(df, {"m": proba, "flat": other}, {"country": shuffled, "loop": loop})
+    assert list(t) == ["segment", "value", "model", "n", "accuracy", "ar", "rps", "rmse_score", "bias"]
+    assert t[["segment", "value", "model"]].apply(tuple, axis=1).tolist() == [
+        (segment, value, model) for segment, value in [("country", "CA"), ("country", "US"), ("loop", "no"), ("loop", "yes")]
+        for model in ("m", "flat")]
+    own = (shuffled == "US").to_numpy()
+    row, expected = t.query("value == 'US' and model == 'm'").iloc[0], mm.all_metrics(df["y"].to_numpy()[own], proba[own])
+    assert row["n"] == own.sum()
+    assert all(row[name] == pytest.approx(expected[name]) for name in ("accuracy", "ar", "rps", "rmse_score"))
+    assert row["bias"] == pytest.approx((proba[own] @ np.arange(4) - df["y"][own]).mean())  # above 0: rated easier than predicted
+    assert t.query("model == 'flat' and value == 'US'")["bias"].iloc[0] == pytest.approx(2 - df["y"][own].mean())
+
+
+def test_run_segments_name_every_kind_of_run(model_frame):
+    runs = model_frame[model_frame["split"] == "test"]
+    found = ev.run_segments(runs, model_frame["group_id"].value_counts())
+    assert set(found) == {"country", "longitude_band", "dem_class", "in_resort", "group_size", "length_band", "gladed",
+                          "grooming_tagged", "ctx_missing", *cd.FLAGS}
+    assert {"very_short", "flat", "label_conflict"} <= set(found)
+    assert all(values.index.equals(runs.index) and values.notna().all() for values in found.values())
+    for name, column in (("gladed", "gladed"), ("ctx_missing", "ctx_missing"), ("very_short", "very_short")):
+        assert ((found[name] == "yes") == (runs[column] == 1)).all() and set(found[name]) <= {"yes", "no"}
+    assert ((found["in_resort"] == "yes") == runs["resort"].notna()).all()
+    assert ((found["grooming_tagged"] == "no") == (runs["grooming_cat"] == "untagged")).all()
+
+
+def test_run_segments_count_all_runs_of_a_group():
+    """Not only those of the test set, and also where grp_n_runs is missing because the group is small."""
+    runs = pd.DataFrame({"group_id": ["a", "b", "c", "d", "e"], "country": "US", "resort": None, "grooming_cat": "classic",
+                         "lon": [-115.1, -115, -102, -82, -70], "dem_res_m": [0.91, 1.5, 5, 7, 30],
+                         "length_m": [99.9, 100, 999, 1000, 2000], "gladed": 0, "ctx_missing": 0, **dict.fromkeys(cd.FLAGS, 0)})
+    sizes = pd.Series({"e": 900, "d": 57, "c": 56, "b": 12, "a": 11})
+    found = {name: values.tolist() for name, values in ev.run_segments(runs, sizes).items()}
+    assert found["group_size"] == ["under 12 runs", "12-56 runs", "12-56 runs", "over 56 runs", "over 56 runs"]
+    assert found["longitude_band"] == ["west of -115", "-115 to -102", "-102 to -82", "east of -82", "east of -82"]
+    assert found["dem_class"] == ["1 m", "2-5 m", "2-5 m", "10 m and coarser", "10 m and coarser"]
+    assert found["length_band"] == ["under 100 m", "100-300 m", "300-1,000 m", "1,000-2,000 m", "over 2,000 m"]
+
+
+def test_all_segments_add_resorts_and_averages(rated, model_frame):
+    df, proba = rated
+    t = ev.all_segments(df, {"m": proba}, model_frame["group_id"].value_counts())
+    sizes = df["resort"].fillna(df["group_id"]).value_counts()
+    resorts = t[t["segment"] == "resort"].set_index("value")
+    assert set(resorts.index) == set(sizes.index[sizes >= mc.MIN_RESORT_RUNS]) and (sizes < mc.MIN_RESORT_RUNS).any()
+    assert resorts["accuracy"].notna().all() and (resorts["n"] == sizes[resorts.index]).all()
+    assert resorts["n"].min() < mc.MIN_SEGMENT_RUNS
+    whole = t[t["segment"] == "all runs"].set_index("value")
+    assert whole.index.tolist() == ["every run counts the same", "every group counts the same"] and (whole["n"] == len(df)).all()
+    right = pd.Series(proba.argmax(axis=1) == df["y"])
+    assert whole["accuracy"].tolist() == pytest.approx([right.mean(), right.groupby(df["group_id"]).mean().mean()])
+    assert whole["accuracy"].iloc[0] != pytest.approx(whole["accuracy"].iloc[1])
+    # Bands come in their own order, not in that of the alphabet.
+    assert t.loc[t["segment"] == "length_band", "value"].tolist() == list(mc.SEGMENT_BANDS["length_band"])
+
+
+def test_group_bias_uses_resort_names_and_gives_icc():
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame({"resort": ["P"] * 40 + ["Q"] * 40 + [None] * 40, "group_id": ["g1"] * 80 + ["g2"] * 40,
+                       "y": rng.integers(0, 4, 120)})
+    residual = np.repeat([0.5, -0.5, 0], 40) + rng.normal(0, 0.05, 120)
+    b = ev.group_bias(df, df["y"].to_numpy() - residual)
+    assert set(b["unit"]) >= {"P", "Q"} and b.attrs["icc"] > 0.9
+    b = b.set_index("unit")
+    assert set(b.index) == {"P", "Q", "g2"} and (b["n"] == 40).all()
+    assert b["mean_residual"][["P", "Q", "g2"]].tolist() == pytest.approx([0.5, -0.5, 0], abs=0.03)     # P rates harder
+    noise = ev.group_bias(df, df["y"].to_numpy() - rng.normal(0, 0.5, 120))
+    assert noise.attrs["icc"] < 0.1
+
+
+def test_intraclass_correlation_is_that_of_the_analysis_of_variance():
+    values, units = np.array([1.0, 2, 4, 7, 6, 9, 3]), np.array(list("aabbbcc"))
+    f = f_oneway(*(values[units == u] for u in "abc")).statistic
+    typical = (7 - (4 + 9 + 4) / 7) / 2                         # mean size of the units, corrected for their differences
+    assert ev.intraclass_correlation(values, units) == pytest.approx((f - 1) / (f - 1 + typical))
+    assert ev.intraclass_correlation(np.array([1.0, 1, 0, 0]), np.array(list("aabb"))) == 1
+    assert np.isnan(ev.intraclass_correlation(values, np.arange(7))) and np.isnan(ev.intraclass_correlation(values, np.zeros(7)))
+
+
+def test_two_resorts_of_one_name_are_kept_apart():
+    df = pd.DataFrame({"resort": ["Snow", "Snow", "Hill", None], "group_id": ["g1", "g2", "g1", "g1"], "y": 0})
+    assert ev.resort_names(df).tolist() == ["Snow (g1)", "Snow (g2)", "Hill", "g1"]
+
+
+def test_error_rows_are_sorted_and_linked(rated):
+    df, proba = rated
+    rows = ev.error_rows(df, proba, top=5)
+    assert len(rows) == 5 and rows[0]["abs_error"] >= rows[-1]["abs_error"]
+    assert rows[0]["osm_link"].startswith("https://www.openstreetmap.org/way/") and rows[0]["map_link"].startswith("https://")
+    error = df["y"] - proba @ np.arange(4)
+    assert rows[0]["osm_key"] == df.loc[error.abs().idxmax(), "osm_key"] and rows[0]["osm_link"].endswith(rows[0]["osm_key"][1:])
+    by_key = df.set_index("osm_key")
+    for row in rows:
+        i = df.index[df["osm_key"] == row["osm_key"]][0]
+        assert row["error"] == pytest.approx(error[i], abs=1e-3) and row["abs_error"] == pytest.approx(abs(error[i]), abs=1e-3)
+        assert (row["rating"], row["map_link"]) == tuple(by_key.loc[row["osm_key"], ["difficulty_raw", "map_link"]])
+        assert row["rated"] == mc.CLASS_NAMES[df["y"][i]] and row["predicted"] == mc.CLASS_NAMES[proba[i].argmax()]
+    assert len(ev.error_rows(df, proba)) == mc.TOP_ERRORS
+
+
+def test_error_rows_link_every_way_a_run_was_merged_from(rated):
+    df, _ = rated
+    i = df.index[df["merged_ids"].notna()][0]
+    row = ev.error_rows(df.loc[[i]], np.array([[0, 0, 0, 1.0]]), top=1)[0]
+    ways = [key[1:] for key in df["merged_ids"][i].split(";")]
+    assert row["member_links"].split() == [f"https://www.openstreetmap.org/way/{way}" for way in ways]
+
+
+def test_error_page_keeps_names_from_breaking_it(tmp_path):
+    rows = [{"osm_key": "w1", "name": "</script><b>Zipfel & Sons", "abs_error": 2.0}]
+    ev.write_errors(tmp_path, rows, "meta")
+    page, table = (tmp_path / f"difficulty_model_errors.{kind}" for kind in ("html", "csv"))
+    text = page.read_text(encoding="utf-8")
+    assert text.count("</script>") == 2 and "Zipfel" in text and "__DATA__" not in text
+    data = text.split('type="application/json">')[1].split("</script>")[0]
+    assert json.loads(data) == {"meta": "meta", "rows": rows} and pd.read_csv(table)["name"].tolist() == [rows[0]["name"]]
+
+
+def test_largest_group_effect(rated):
+    df, proba = rated
+    e = ev.largest_group_effect(df, {"m": proba})
+    assert 0 < e["share"] < 1 and {"with", "without"} <= set(e["m"])
+    size = df["group_id"].value_counts()
+    assert (e["group_id"], e["n"], e["share"]) == (size.index[0], size.iloc[0], size.iloc[0] / len(df))
+    y, rest = df["y"].to_numpy(), (df["group_id"] != size.index[0]).to_numpy()
+    assert e["m"]["with"] == mm.headline_metrics(y, proba) and e["m"]["without"] == mm.headline_metrics(y[rest], proba[rest])
+
+
+def test_merge_check_compares_the_ratings_that_share_a_class():
+    df = pd.DataFrame({"y6": [0, 0, 1, 1, 2, 3, 4, 4, 5]})
+    score = np.array([0.1, 0.5, 0.4, 0.6, 9, 9, 2.5, 2.7, 2.6])
+    m = ev.merge_check(df, score)
+    assert m["novice_vs_easy"] == {"auc": pytest.approx(3 / 4), "n_novice": 2, "n_easy": 2}
+    assert m["expert_vs_extreme"] == {"auc": pytest.approx(1 / 2), "n_expert": 2, "n_extreme": 1}
+    assert np.isnan(ev.merge_check(df[df["y6"] != 5], score[:-1])["expert_vs_extreme"]["auc"])
+
+
+DRIFT_SPEC = {  # predictors whose drift is looked at
+              "linear": BASE | {"columns": ["slope_p90_deg", "grooming_cat"], "categorical": ["grooming_cat"]},
+              "linear_full": BASE | {"columns": ["slope_p90_deg"]},
+              "tree": BASE | {"columns": ["slope_p90_deg", "dem_coarse", "slope_p90_grp_z"]}}
+
+
+@pytest.fixture(scope="module")
+def drift(model_frame):
+    """What stability_tables and score_only_summary get: oof, test, all runs and train metrics from one made-up model.
+
+    Harder runs get a higher score. The ratings are ignored, so runs without one have a score too.
+    """
+    frame = model_frame.assign(test_set=ev.test_set_labels(model_frame, quick=False))
+    # Steeper runs in Canada, to have a shift.
+    level = (frame["slope_p90_deg"] + 6 * (frame["country"] == "CA")) / 12
+    proba = softmax(-(np.arange(4) - level.to_numpy()[:, None]) ** 2, axis=1)
+    kept = ["osm_key", "group_id", "y", "test_set"]
+    long = pd.concat([frame[kept].assign(model=name, **dict(zip(PROBA, proba.T))) for name in MODELS], ignore_index=True)
+    rated_runs = long["y"].notna()
+    oof, test = long[rated_runs & (long["test_set"] == "")], long[long["test_set"] != ""]
+    wide = frame[["osm_key", "status", "difficulty_raw"]].copy()
+    for name in MODELS[:3]:
+        wide[[f"{name}_{c}" for c in PROBA]], wide[f"{name}_class"] = proba, proba.argmax(axis=1)
+        wide[f"{name}_score"] = proba @ np.arange(4)
+    development = {"train_metrics": {name: dict.fromkeys(mm.METRIC_KEYS, 0.5) for name in MODELS}, "covariate_shift_auc": 0.8}
+    score = pd.Series(proba @ np.arange(4), index=frame.index)
+    return frame, oof.astype({"y": int}), test.astype({"y": int}), wide, development, score
+
+
+def test_stability_puts_the_four_kinds_of_results_side_by_side(drift):
+    frame, oof, test, wide, development, _ = drift
+    found = ev.stability_tables(oof, test, wide[wide["status"] == "score_only"], frame, DRIFT_SPEC, development)
+    assert set(found) == {"stability", "psi"} and set(found["stability"]) == set(MODELS)
+    row = found["stability"]["candidate_2"]
+    assert set(row) == set(mm.HEADLINE_METRICS) and set(row["ar"]) == {"train", "oof", "out", "in"} and row["ar"]["train"] == 0.5
+    for source, rows in (("oof", oof), ("out", test[test["test_set"] == "out"]), ("in", test[test["test_set"] == "in"])):
+        own = rows[rows["model"] == "candidate_2"]
+        assert row["rps"][source] == pytest.approx(mm.rps(own["y"].to_numpy(), own[PROBA].to_numpy()))
+
+
+def test_psi_compares_scores_and_predictors_with_the_development_runs(drift):
+    frame, oof, test, wide, development, score = drift
+    psi = ev.stability_tables(oof, test, wide[wide["status"] == "score_only"], frame, DRIFT_SPEC, development)["psi"]
+    dev, out = ((frame["test_set"] == name) & (frame["status"] == "model") for name in ("", "out"))
+    freeride, unlabelled = frame["difficulty_raw"] == "freeride", frame["difficulty_raw"].isna()
+    canada, coarse = frame["country"] == "CA", frame["dem_coarse"] == 1
+    assert set(psi["scores"]) == set(MODELS[:3])
+    assert psi["scores"]["candidate_1"] == pytest.approx({
+        "out": mm.psi(score[dev], score[out]), "in": mm.psi(score[dev], score[frame["test_set"] == "in"]),
+        "unlabelled": mm.psi(score[dev], score[unlabelled]), "freeride": mm.psi(score[dev], score[freeride]),
+        "us_vs_canada": mm.psi(score[dev & ~canada], score[dev & canada]),
+        "fine_vs_coarse_dem": mm.psi(score[dev & ~coarse], score[dev & coarse])})
+    assert psi["scores"]["candidate_1"]["us_vs_canada"] > 0.25
+    rows = {row["variable"]: row for row in psi["predictors"]}
+    assert {name: row["lists"] for name, row in rows.items()} == {
+        "slope_p90_deg": ["linear", "linear_full", "tree"], "grooming_cat": ["linear"], "dem_coarse": ["tree"],
+        "slope_p90_grp_z": ["tree"]}
+    slope = frame["slope_p90_deg"]
+    assert rows["slope_p90_deg"]["psi"] == pytest.approx(mm.psi(slope[dev], slope[out]))
+    # Missing values are left out of the PSI, and their share is given beside it.
+    z = frame["slope_p90_grp_z"]
+    assert z[dev | out].isna().any() and rows["slope_p90_grp_z"]["psi"] == pytest.approx(mm.psi(z[dev].dropna(), z[out].dropna()))
+    assert rows["slope_p90_grp_z"]["missing_development"] == pytest.approx(z[dev].isna().mean())
+    assert rows["slope_p90_grp_z"]["missing_out"] == pytest.approx(z[out].isna().mean())
+    # Every category is a bin of its own.
+    before, after = (frame.loc[where, "grooming_cat"].value_counts(normalize=True) for where in (dev, out))
+    after = after.reindex(before.index, fill_value=0).clip(lower=mc.PSI_FLOOR)
+    assert rows["grooming_cat"]["psi"] == pytest.approx(((after - before) * np.log(after / before)).sum())
+
+
+def test_score_only_summary(drift):
+    _, oof, _, wide, development, score = drift
+    found = ev.score_only_summary(wide, oof, development)
+    assert found["covariate_shift_auc"] == 0.8 and found["n"] == {"development": 419, "unlabelled": 30, "freeride": 30}
+    own = found["candidates"]["candidate_3"]
+    freeride = wide["difficulty_raw"] == "freeride"
+    shares = np.bincount(wide.loc[freeride, "candidate_3_class"], minlength=4) / 30
+    assert set(own) == {"development", "unlabelled", "freeride"}
+    assert own["freeride"]["class_shares"] == pytest.approx(shares.tolist())
+    dev = wide["osm_key"].isin(oof["osm_key"])
+    assert own["freeride"]["psi"] == pytest.approx(mm.psi(score[dev], score[freeride]))
+    assert own["unlabelled"]["mean_score"] == pytest.approx(score[wide["difficulty_raw"].isna()].mean())
+    assert "psi" not in own["development"] and sum(own["development"]["class_shares"]) == pytest.approx(1)
+
+
+# ---------------------------------------------------------------- what the models go by
+
+REAL_SPEC = {  # short lists of real predictors, for models that are fitted in a moment
+    "linear": BASE | {"columns": ["slope_p90_deg", "length_m", "dem_coarse", "grooming_cat"], "log": ["length_m"],
+                      "categorical": ["grooming_cat"]},
+    "linear_full": BASE | {"columns": ["slope_p90_deg", "length_m", "dem_coarse", "grooming_cat"], "log": ["length_m"],
+                           "categorical": ["grooming_cat"]},
+    "tree": BASE | {"columns": ["slope_p90_deg", "length_m", "dem_coarse", "sinuosity", "lift_near_pct", "gladed", "n_parts",
+                                "grooming_cat"], "categorical": ["grooming_cat"], "monotone": ["slope_p90_deg"]}}
+
+
+def fitted(family, runs, trees=None, temperature=None, spec=REAL_SPEC):
+    """What the file of a model holds, for a small model fitted on these runs."""
+    model = om.fit_model(om.build_model(family, {}, spec, n_trees=trees), runs, runs["y"], runs["group_id"])
+    return {"model": model, "temperature": temperature, "family": family, "columns": tm.needed_columns(model)}
+
+
+@pytest.fixture(scope="module")
+def explained(model_frame):
+    """A (results, models, dev, test) tuple: interpretation of an F1, an F4 with a temperature and an F5."""
+    dev, test = (model_frame[model_frame["split"] == split].astype({"y": int}) for split in ("dev", "test"))
+    models = {"candidate_1": fitted("F1", dev), "candidate_2": fitted("F4", dev, 12, temperature=1.7),
+              "candidate_3": fitted("F5", dev, [8, 9, 10]), "B1": fitted("B1", dev)}
+    return ev.interpretation(models, test, REAL_SPEC, dev["group_id"]), models, dev, test
+
+
+def test_interpretation_gives_the_coefficients_of_the_ordered_logit(explained):
+    results, models, dev, _ = explained
+    found, last = results["coefficients"], models["candidate_1"]["model"][-1]
+    expected = last.summary_frame(dev["group_id"])
+    rows = {row["column"]: row for row in found["rows"]}
+    assert found["family"] == "F1" and found["thresholds"] == pytest.approx(last.thresholds_.tolist())
+    assert list(rows) == expected.index.tolist() and rows["grooming_cat_mogul"]["variable"] == "grooming_cat"
+    for name, row in rows.items():
+        assert [row[c] for c in expected] == pytest.approx(expected.loc[name].tolist())
+    assert rows["slope_p90_deg"]["odds_ratio"] > 1
+
+
+def test_interpretation_gives_coefficients_per_class_for_the_multinomial_logit(model_frame):
+    dev, test = (model_frame[model_frame["split"] == split].astype({"y": int}) for split in ("dev", "test"))
+    saved = fitted("F2", dev, temperature=1.3)
+    found = ev.coefficients(saved, test, REAL_SPEC["linear_full"], dev["group_id"])
+    model, rows = saved["model"], pd.DataFrame(found["rows"]).set_index("column")
+    design = model[:-1].transform(test)
+    assert found["family"] == "F2" and rows.index.tolist() == list(design) and len(found["intercepts"]) == 4
+    assert rows[[f"coef_{k}" for k in range(4)]].to_numpy() == pytest.approx(model[-1].coef_.T)
+    assert not {"se_cluster", "p", "z"} & set(rows)
+
+    def mean_score(shift):
+        """Mean expected class of the test runs when their slope is a little higher or lower."""
+        moved = design.assign(slope_p90_deg=design["slope_p90_deg"] + shift)
+        return mm.expected_score(tm.with_temperature(model[-1].predict_proba(moved), 1.3)).mean()
+
+    # The average effect on the expected class is the slope of that mean.
+    assert rows.loc["slope_p90_deg", "mean_effect"] == pytest.approx((mean_score(1e-4) - mean_score(-1e-4)) / 2e-4, rel=1e-4)
+    assert rows.loc["slope_p90_deg", "mean_effect"] > 0
+
+
+def test_interpretation_measures_importance_on_the_test_runs(explained):
+    results, models, _, test = explained
+    assert set(results["importance"]) == set(MODELS[:3])
+    for name, rows in results["importance"].items():
+        assert {row["variable"] for row in rows} == set(models[name]["columns"]) and rows[0]["variable"] == "slope_p90_deg"
+        assert [row["importance"] for row in rows] == sorted((row["importance"] for row in rows), reverse=True)
+    saved, y = models["candidate_2"], test["y"].to_numpy()
+    again = permutation_importance(
+        saved["model"], test[saved["columns"]], y, n_repeats=mc.PERMUTATION_REPEATS, random_state=mc.SEED,
+        scoring=lambda model, X, y: -mm.rps(y, tm.with_temperature(model.predict_proba(X), 1.7)))
+    expected = dict(zip(saved["columns"], again.importances_mean))
+    assert {row["variable"]: row["importance"] for row in results["importance"]["candidate_2"]} == pytest.approx(expected)
+
+
+def test_partial_dependence_is_the_mean_score_when_all_runs_get_one_value(explained):
+    results, models, _, test = explained
+    for name in MODELS[:3]:
+        curves, important = results["partial_dependence"][name], [row["variable"] for row in results["importance"][name]]
+        assert [curve["variable"] for curve in curves] == important[:mc.PARTIAL_DEPENDENCE_PREDICTORS]
+        saved = models[name]
+        for curve in curves:
+            assert 1 < len(curve["x"]) == len(curve["score"]) <= mc.PARTIAL_DEPENDENCE_POINTS
+            assert curve["x"] == sorted(set(curve["x"])) and set(curve["x"]) <= set(test[curve["variable"]])
+            i = len(curve["x"]) // 2
+            moved = test.assign(**{curve["variable"]: curve["x"][i]})
+            proba = tm.with_temperature(saved["model"].predict_proba(moved), saved["temperature"])
+            assert curve["score"][i] == pytest.approx(mm.expected_score(proba).mean())
+    steep = next(curve for curve in results["partial_dependence"]["candidate_3"] if curve["variable"] == "slope_p90_deg")
+    assert steep["score"] == sorted(steep["score"])             # F5 never rates a steeper run easier
+
+
+def test_partial_dependence_of_predictors_with_gaps_zeros_and_categories(explained):
+    """sklearn's own choice of values fails for a predictor that is nearly always 0 or has gaps."""
+    _, models, _, test = explained
+    odd = test.assign(sinuosity=test["sinuosity"].mask(np.arange(len(test)) % 2 == 0),
+                      lift_near_pct=np.where(np.arange(len(test)) < 2, 30.0, 0))
+    curves = ev.partial_dependence_curves(models["candidate_2"], odd, ["sinuosity", "lift_near_pct", "n_parts", "grooming_cat"],
+                                          ["grooming_cat"])
+    values = {curve["variable"]: curve["x"] for curve in curves}
+    assert not np.isnan(values["sinuosity"]).any() and values["lift_near_pct"] == [0, 30] and set(values["n_parts"]) <= {1, 2}
+    assert values["grooming_cat"] == sorted(set(test["grooming_cat"]))
+    assert all(np.isfinite(curve["score"]).all() for curve in curves)
+
+
+def test_contributions_are_those_of_xgboost(explained):
+    results, models, _, test = explained
+    assert set(results["contributions"]) == {"candidate_2", "candidate_3"}              # F1 has none
+    four, five = (pd.DataFrame(results["contributions"][name]).set_index("variable") for name in ("candidate_2", "candidate_3"))
+    assert list(four) == ["class_0", "class_1", "class_2", "class_3", "mean"]
+    assert list(five) == ["harder_than_0", "harder_than_1", "harder_than_2", "mean"]
+    for table, name in ((four, "candidate_2"), (five, "candidate_3")):
+        assert set(table.index) == set(models[name]["columns"]) and table.index[0] == "slope_p90_deg"
+        assert table["mean"].is_monotonic_decreasing
+        assert table["mean"].tolist() == pytest.approx(table.iloc[:, :-1].mean(axis=1).tolist())
+    # Contributions and the bias add up to the margin of every run.
+    model = models["candidate_3"]["model"]
+    design = model[:-1].transform(test)
+    booster = model[-1].estimator_.estimators_[1].get_booster()
+    parts = booster.predict(xgb.DMatrix(design), pred_contribs=True)
+    assert parts.sum(axis=1) == pytest.approx(booster.predict(xgb.DMatrix(design), output_margin=True), abs=1e-4)
+    assert five.loc[list(design), "harder_than_1"].tolist() == pytest.approx(np.abs(parts).mean(axis=0)[:-1].tolist())
+
+
+# ---------------------------------------------------------------- refits on other runs
+
+REFIT = [{"slot": 1, "family": "F1", "params": {}, "n_trees": None, "temperature": None, "reason": "test"},
+         {"slot": 2, "family": "F4", "params": {"max_depth": 2}, "n_trees": 6, "temperature": 2.5, "reason": "test"},
+         {"slot": 3, "family": "F5", "params": {"max_depth": 2}, "n_trees": [3, 9, 5], "temperature": 2.5, "reason": "test"}]
+CHECKS = {"fine_dem_only", "no_label_conflict", "no_short_flat", "min_length_100", "six_level", "leave_band_out"}   # the refits
+
+
+@pytest.fixture(scope="module")
+def refitted(model_frame):
+    """A (table, fits, frame) tuple: sensitivity on the made-up runs, and what was fitted: a (model, runs, y) tuple each."""
+    frame, fits = model_frame.assign(test_set=ev.test_set_labels(model_frame, quick=False)), []
+    fit_model = om.fit_model
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(om, "fit_model", lambda model, X, y, groups: fits.append((model, X, y)) or fit_model(model, X, y, groups))
+        table = ev.sensitivity({"candidates": REFIT}, frame, REAL_SPEC, jobs=1)
+    return table, fits, frame
+
+
+def test_sensitivity_has_a_row_per_refit_and_test_set(refitted):
+    table, fits, _ = refitted
+    assert list(table) == ["check", "test_set", "left_out", "model", "family", "n_train", "n_test", *mm.HEADLINE_METRICS,
+                           "constant_predictors", "note"]
+    assert set(table["check"]) == CHECKS and len(fits) == 3 * (5 + 4)
+    bands = table[table["check"] == "leave_band_out"]
+    assert (bands["test_set"] == "pooled").all() and len(bands) == 3 * 4
+    assert set(bands["left_out"]) == set(mc.SEGMENT_BANDS["longitude_band"])
+    others = table[table["check"] != "leave_band_out"]
+    assert len(others) == 3 * 5 * 2
+    assert all(sorted(sets) == ["in", "out"] for _, sets in others.groupby(["check", "model"])["test_set"])
+    assert table.groupby("model")["family"].first().to_dict() == {"candidate_1": "F1", "candidate_2": "F4", "candidate_3": "F5"}
+    assert (table["note"] == "").all() and table[list(mm.HEADLINE_METRICS)].notna().all().all()
+
+
+def test_sensitivity_uses_only_the_runs_that_qualify(refitted):
+    table, fits, frame = refitted
+    qualifies = {"fine_dem_only": frame["dem_coarse"] == 0, "no_label_conflict": frame["label_conflict"] == 0,
+                 "no_short_flat": (frame["very_short"] == 0) & (frame["flat"] == 0), "min_length_100": frame["length_m"] >= 100,
+                 "six_level": frame["length_m"] > 0}
+    for i, (check, good) in enumerate(qualifies.items()):
+        rows = table[(table["check"] == check) & (table["model"] == "candidate_2")].set_index("test_set")
+        assert rows["n_test"].to_dict() == {name: ((frame["test_set"] == name) & good).sum() for name in ("out", "in")}
+        dev = frame.loc[(frame["split"] == "dev") & good, "osm_key"].tolist()
+        assert all(runs["osm_key"].tolist() == dev for _, runs, _ in fits[3 * i:3 * i + 3])         # no test run is fitted on
+        assert (rows["n_train"] == len(dev)).all() and (check == "six_level") == (len(dev) == 419)
+    band = pd.cut(frame["lon"], [-181, -115, -102, -82, 181], right=False, labels=list(mc.SEGMENT_BANDS["longitude_band"]))
+    model = frame["status"] == "model"
+    for j, name in enumerate(mc.SEGMENT_BANDS["longitude_band"]):
+        row = table[(table["left_out"] == name) & (table["model"] == "candidate_1")].iloc[0]
+        assert row["n_test"] == (model & (band == name)).sum() and row["n_train"] == (model & (band != name)).sum()
+        assert set(fits[15 + 3 * j][1]["osm_key"]) == set(frame.loc[model & (band != name), "osm_key"])
+
+
+def test_sensitivity_keeps_the_frozen_configuration(refitted):
+    table, fits, frame = refitted
+    normal, six = [model for model, _, _ in fits[:3]], [model for model, _, _ in fits[12:15]]
+    assert normal[1][-1].n_trees_fixed == 6 and normal[1][-1].estimator_.max_depth == 2
+    assert normal[2][-1].n_trees_fixed == [3, 9, 5] and six[1][-1].n_trees_fixed == 6
+    assert six[2][-1].n_trees_fixed == 5 and len(six[2][-1].estimator_.estimators_) == 5       # the middle one of 3, 9 and 5
+    assert all(set(y) == {0, 1, 2, 3} for _, _, y in fits[:3]) and all(set(y) == {0, 1, 2, 3, 4, 5} for _, _, y in fits[12:15])
+    test = frame[(frame["test_set"] == "out") & (frame["length_m"] >= 100)]
+    row = table.query("check == 'min_length_100' and test_set == 'out' and model == 'candidate_2'").iloc[0]
+    proba = fits[3 * 3 + 1][0].predict_proba(test)
+    expected = mm.headline_metrics(test["y"].to_numpy(int), tm.with_temperature(proba, 2.5))
+    assert row["rps"] == pytest.approx(expected["rps"]) and row["rps"] != pytest.approx(mm.rps(test["y"].to_numpy(int), proba))
+    # Six levels: measured on six, without a temperature.
+    test = frame[frame["test_set"] == "out"]
+    row = table.query("check == 'six_level' and test_set == 'out' and model == 'candidate_2'").iloc[0]
+    assert row["rps"] == pytest.approx(mm.rps(test["y6"].to_numpy(int), six[1].predict_proba(test)))
+
+
+def test_sensitivity_leaves_out_a_predictor_that_became_constant(refitted):
+    """With fine heights only, dem_coarse is 0 for every run. An ordered logit can't be fitted with such a column."""
+    table, fits, _ = refitted
+    fine = table["check"] == "fine_dem_only"
+    assert (table.loc[fine, "constant_predictors"] == "dem_coarse").all()
+    assert (table.loc[~fine, "constant_predictors"] == "").all()
+    assert "dem_coarse" not in tm.needed_columns(fits[0][0]) and "dem_coarse" in tm.needed_columns(fits[3][0])
+
+
+@pytest.mark.filterwarnings("ignore:Maximum Likelihood optimization failed")
+def test_a_refit_that_fails_says_why_and_stops_nothing(model_frame, monkeypatch):
+    frame = model_frame.assign(test_set=ev.test_set_labels(model_frame, quick=False))
+    dev, tests = frame[frame["split"] == "dev"], {"out": frame[frame["test_set"] == "out"]}
+    lost = dev[dev["y"] != 3]                   # three tree counts, but only two thresholds
+    [row] = ev.refit(REFIT[2], REAL_SPEC, lost, tests)
+    assert row["note"] and np.isnan(row["rps"]) and row["n_train"] == len(lost)
+    monkeypatch.setattr(mc, "LOGIT_MAX_ITER", 1)
+    [row] = ev.refit(REFIT[0], REAL_SPEC, dev, tests)
+    assert "converge" in row["note"] and np.isnan(row["accuracy"])
+    with pytest.raises(TypeError):              # a mistake in the code is no failed fit
+        ev.refit(REFIT[0] | {"params": {"no_such_setting": 1}}, REAL_SPEC, dev, tests)
+
+
 # ---------------------------------------------------------------- the whole script, --quick
 
 def test_dev_rows_carry_out_of_fold_predictions(quick_model_dir):
@@ -441,6 +911,38 @@ def test_quick_evaluation_writes_the_core_keys_and_no_lock(quick_model_dir):
     assert set(m["overall"]["out"]) == set(m["overall"]["in"]) == set(MODELS)
     assert set(pd.read_csv(q / "test_predictions.csv")["test_set"]) == {"out", "in"}
     assert json.loads((q / "candidates.json").read_text())["openings"] == []
+
+
+def test_quick_evaluation_writes_every_key_and_file(quick_model_dir):
+    q = quick_model_dir / "model" / "quick"
+    m = read_metrics(q)
+    assert METRICS_KEYS <= set(m)                                   # the key list in "Artifact schemas"
+    for name in OUTPUTS:
+        assert (q / name).exists()
+    sensitivity, segments = pd.read_csv(q / "sensitivity.csv"), pd.read_csv(q / "segments.csv")
+    assert set(sensitivity["check"]) == CHECKS and {"out", "in", "pooled"} == set(sensitivity["test_set"])
+    assert {"out", "in"} == set(segments["test_set"]) and set(segments["model"]) == set(MODELS)
+    # No resort has the 20 runs that the segment "resort" asks for: the largest has 19 stand-ins.
+    assert {"country", "all runs", "ctx_missing", *cd.FLAGS} <= set(segments["segment"])
+    assert set(m["interpretation"]) == {"coefficients", "importance", "partial_dependence", "contributions"}
+    assert set(m["interpretation"]["importance"]) == set(m["group_bias"]) == set(m["merge_check"]) == set(MODELS[:3])
+    assert {"unit", "group_id", "n", "mean_residual"} == set(m["group_bias"]["candidate_1"]["rows"][0])
+    assert m["group_bias"]["candidate_1"]["icc"] is not None and set(m["largest_group_effect"]) >= set(MODELS)
+    for key in ("secondary", "group_bias", "sensitivity", "stability"):
+        assert m["notes"][key]
+
+
+def test_quick_errors_cover_all_rated_runs_with_the_recommended_model(quick_model_dir):
+    q = quick_model_dir / "model" / "quick"
+    errors = pd.read_csv(q / "difficulty_model_errors.csv")
+    runs = mc.read_table(q / "predictions_all_runs.csv").set_index("osm_key")
+    recommended = json.loads((q / "candidates.json").read_text())["recommended"]
+    own = runs.loc[errors["osm_key"]]
+    assert len(errors) == mc.TOP_ERRORS and (own["status"] == "model").all()
+    assert set(errors["prediction_type"]) == {"oof", "final"}
+    assert errors["score"].tolist() == pytest.approx(own[f"candidate_{recommended}_score"].tolist(), abs=1e-3)
+    page = (q / "difficulty_model_errors.html").read_text(encoding="utf-8")
+    assert errors["osm_link"][0] in page and f"candidate {recommended}" in page
 
 
 def test_quick_evaluation_uses_the_stand_ins_only(quick_model_dir, model_frame):
@@ -470,13 +972,18 @@ def quick_copy(quick_model_dir, tmp_path):
 
 
 @pytest.fixture
-def few_draws(monkeypatch):
-    """Five bootstrap draws instead of 1,000. Changing the setting itself would change config_hash()."""
+def fast(monkeypatch):
+    """Five bootstrap draws instead of 1,000 (the setting itself would change config_hash()), and no slow analyses.
+
+    interpretation and sensitivity have tests of their own, and quick_model_dir ran both as they are.
+    """
     draw = mm.group_bootstrap
     monkeypatch.setattr(mm, "group_bootstrap", lambda y, proba, groups, draws, seed: draw(y, proba, groups, 5, seed))
+    monkeypatch.setattr(ev, "interpretation", lambda *args: {})
+    monkeypatch.setattr(ev, "sensitivity", lambda *args: pd.DataFrame([{"check": "made up"}], columns=ev.SENSITIVITY_COLUMNS))
 
 
-def test_quick_evaluation_runs_again_only_when_needed(quick_copy, few_draws, monkeypatch, caplog, capsys):
+def test_quick_evaluation_runs_again_only_when_needed(quick_copy, fast, monkeypatch, caplog, capsys):
     argv, before = ["--data-dir", str(quick_copy), "--quick", "--jobs", "1"], contents(quick_copy)
     evaluate, runs = ev.evaluate, []
     monkeypatch.setattr(ev, "evaluate", lambda *args: runs.append(args) or evaluate(*args))
@@ -488,9 +995,9 @@ def test_quick_evaluation_runs_again_only_when_needed(quick_copy, few_draws, mon
     assert all(word in text for word in ("out-of-resort", "in-resort", "accuracy", "candidate_3", "B0"))
     ev.main([*argv, "--force", "--report"])
     assert contents(quick_copy) == before and "candidate_3" in capsys.readouterr().out and len(runs) == 1
-    for count, (name, change) in enumerate([("bootstrap.csv", None), ("metrics.json", {"rules_hash": "other"}),
-                                            ("metrics.json", {"candidates_md5": "other"}),
-                                            ("metrics.json", {"inputs": {}})], start=2):
+    changes = [("bootstrap.csv", None), ("sensitivity.csv", None), ("metrics.json", {"rules_hash": "other"}),
+               ("metrics.json", {"candidates_md5": "other"}), ("metrics.json", {"inputs": {}})]
+    for count, (name, change) in enumerate(changes, start=2):
         path = quick_copy / "model" / "quick" / name
         path.unlink() if change is None else edit_json(path, **change)
         ev.main(argv)
@@ -498,7 +1005,19 @@ def test_quick_evaluation_runs_again_only_when_needed(quick_copy, few_draws, mon
         ev.main(argv)
         assert len(runs) == count               # up to date again
     ev.main([*argv, "--force"])
-    assert len(runs) == 6 and openings(quick_copy / "model" / "quick" / "candidates.json") == []
+    assert len(runs) == len(changes) + 2 and openings(quick_copy / "model" / "quick" / "candidates.json") == []
+
+
+def test_results_are_up_to_date_only_with_every_file(quick_copy):
+    folder = quick_copy / "model" / "quick"
+    metrics = read_metrics(folder)
+    facts = folder, metrics["candidates_md5"], metrics["inputs"], metrics["rules_hash"]
+    assert ev.is_current(*facts) and set(OUTPUTS) == {*ev.RESULT_NAMES, "metrics.json"}
+    for name in OUTPUTS:
+        (folder / name).rename(folder / "away")
+        assert not ev.is_current(*facts), name
+        (folder / "away").rename(folder / name)
+    assert ev.is_current(*facts)
 
 
 def test_quick_and_final_test_exclude_each_other(quick_copy, capsys):
@@ -519,7 +1038,7 @@ def test_quick_evaluation_asks_for_a_quick_training_when_the_settings_changed(qu
 # ---------------------------------------------------------------- the whole script, on the real test sets
 
 @pytest.fixture
-def trained(quick_model_dir, tmp_path, few_draws):
+def trained(quick_model_dir, tmp_path, fast):
     """A data folder in which the candidates are frozen and the test sets were never opened.
 
     These are the models of the quick run at the real place, with a pretend prediction for every development run, because
@@ -585,9 +1104,24 @@ def test_analyses_are_repeated_without_another_look(trained, monkeypatch, capsys
     assert "without another look" in capsys.readouterr().out and read_metrics(model)["rules_hash"] == "other"
     ev.main(argv)
     again = read_metrics(model)
-    assert {key: again[key] for key in CORE_KEYS} == {key: metrics[key] for key in CORE_KEYS}
+    assert {key: again[key] for key in METRICS_KEYS} == {key: metrics[key] for key in METRICS_KEYS}
     after = contents(model)
     assert {name for name in after if after[name] != first[name]} <= {"metrics.json"} and set(after) == set(first)
+
+
+def test_refits_start_only_when_the_predictions_are_saved(trained, monkeypatch):
+    """leave_band_out fits on test runs, so nothing may be scored after it."""
+    model, seen = trained / "model", []
+
+    def look(*args):
+        frozen = json.loads((model / "candidates.json").read_text())
+        seen.append((ev.was_scored(frozen), (model / "test_predictions.csv").exists()))
+        raise RuntimeError("crash")
+
+    monkeypatch.setattr(ev, "sensitivity", look)
+    with pytest.raises(RuntimeError, match="crash"):
+        ev.main(["--data-dir", str(trained), "--jobs", "1", "--final-test"])
+    assert seen == [(True, True)] and not (model / "metrics.json").exists()
 
 
 def test_a_crash_while_scoring_does_not_count_twice(trained, monkeypatch):
@@ -685,6 +1219,7 @@ def test_settings_may_change_once_the_predictions_are_saved(trained, monkeypatch
     ev.main([*argv, "--final-test"])
     first, metrics, frozen = contents(model), read_metrics(model), json.loads((model / "candidates.json").read_text())
     assert metrics["config_hash"] == frozen["config_hash"] and "settings" not in caplog.text
+    assert len(pd.read_csv(model / "sensitivity.csv")) == 1 and "left out" not in metrics["notes"]["sensitivity"]
 
     monkeypatch.setattr(mc, "INTERVAL_PERCENTILES", (25, 75))
     capsys.readouterr()
@@ -693,11 +1228,15 @@ def test_settings_may_change_once_the_predictions_are_saved(trained, monkeypatch
     assert "without another look" in text and "settings" in text and contents(model) == first
     ev.main([*argv, "--final-test"])
     again, after = read_metrics(model), contents(model)
-    assert "settings" in caplog.text and {name for name in after if after[name] != first[name]} == {"metrics.json"}
+    changed = {name for name in after if after[name] != first[name]}
+    assert "settings" in caplog.text and changed == {"metrics.json", "sensitivity.csv"}
     assert again["overall"] == metrics["overall"] and again["candidates_md5"] == metrics["candidates_md5"]
     old, new = (m["intervals"]["out"]["candidate_1"]["rps"] for m in (metrics, again))
     assert old["low"] < new["low"] <= new["high"] < old["high"]         # worked out with the new setting
     assert again["config_hash"] == mc.config_hash() != frozen["config_hash"]
+    # A refit with other settings than those of the freeze would say nothing about the frozen candidates.
+    refits = pd.read_csv(model / "sensitivity.csv")
+    assert refits.empty and list(refits) == ev.SENSITIVITY_COLUMNS and "left out" in again["notes"]["sensitivity"]
     ev.main([*argv, "--final-test"])
     assert contents(model) == after                                     # up to date again
 

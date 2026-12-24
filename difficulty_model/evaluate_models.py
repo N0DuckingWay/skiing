@@ -16,7 +16,12 @@ to the same folder:
                                 probabilities, most probable class and expected score: out-of-fold ones
                                 for development runs, those of the final models for all others
     bootstrap.csv               the headline metrics in every bootstrap draw
-    metrics.json                all results (evaluate lists them), and what they were made from
+    segments.csv                results by kind of run (country, length, flags, ...) and by resort
+    sensitivity.csv             results of the frozen candidates when they are fitted again on other runs
+    difficulty_model_errors.csv/.html   the runs whose rating is furthest from the prediction, of all
+                                rated runs, with links to openstreetmap.org
+    metrics.json                all other results (evaluate and analyse list them), and what they were made
+                                from. Written last
 
 What the test runs show must not guide the choice of models, or it is no test any more. So the
 candidates are frozen in candidates.json before, and open_test notes there each time the test sets
@@ -32,7 +37,8 @@ Without --final-test nothing is scored: the script says whether the results are 
 --final-test would do. It stops when the data or the models are not those that were frozen, and until
 the predictions are saved also when the settings (model_config.py) are not. Saved predictions no longer
 depend on the settings, so from then on the results are worked out with the present ones, whose
-config_hash is noted in metrics.json. With --force the results are worked out again although they are
+config_hash is noted in metrics.json. The candidates are not fitted again then, so sensitivity.csv is
+empty: a refit with other settings would say nothing about them. With --force the results are worked out again although they are
 up to date, also without opening the test sets again. --report prints the stored results and writes
 nothing. --quick shows that everything works, with the results of train_models.py --quick in
 <data-dir>/model/quick/: it pretends to test on development runs that were left out there
@@ -52,13 +58,17 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
+import xgboost as xgb
 from joblib import Parallel, delayed
+from sklearn.base import BaseEstimator, RegressorMixin
+from sklearn.inspection import partial_dependence, permutation_importance
 from statsmodels.stats.contingency_tables import mcnemar
 from statsmodels.stats.multitest import multipletests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "osm_data"))
 
 import build_dataset  # noqa: E402
+import clean_dataset  # noqa: E402
 import model_config as mc  # noqa: E402
 import model_metrics as mm  # noqa: E402
 import ordinal_models as om  # noqa: E402
@@ -74,11 +84,18 @@ from common import (  # noqa: E402
     write_json,
 )
 from elevation import file_signature  # noqa: E402
+from merge_features import write_csv  # noqa: E402
 
 CANDIDATES = tuple(name for name in tm.MODEL_NAMES if name not in tm.BASELINES)     # the candidates, as every table calls them
 PROBA = [f"p{k}" for k in range(len(mc.CLASS_NAMES))]           # columns of the probabilities to use
 RAW_PROBA = [f"raw_{name}" for name in PROBA]                   # columns of those before the temperature
 PREDICTIONS_NAME = "test_predictions.csv"                       # the predictions of the test runs, written first
+ERRORS_NAME = "difficulty_model_errors"                         # the list of the largest errors, a .csv and a .html file
+RESULT_NAMES = (PREDICTIONS_NAME, "predictions_all_runs.csv", "bootstrap.csv", "segments.csv", "sensitivity.csv",
+                f"{ERRORS_NAME}.csv", f"{ERRORS_NAME}.html")    # every file this script writes before metrics.json
+SEGMENT_FIGURES = ("accuracy", "ar", "rps", "rmse_score", "bias")           # what segments.csv tells about each kind of run
+SENSITIVITY_COLUMNS = ["check", "test_set", "left_out", "model", "family", "n_train", "n_test", *mm.HEADLINE_METRICS,
+                       "constant_predictors", "note"]                       # columns of sensitivity.csv (see sensitivity)
 TEST_SET_TITLES = {"out": "out-of-resort (resorts the models never saw)",
                    "in": "in-resort (new trails at resorts they know)"}     # what print_summary calls the test sets
 NOTES = {  # what a reader of metrics.json must know about some figures
@@ -88,7 +105,18 @@ NOTES = {  # what a reader of metrics.json must know about some figures
                "comparison to go by is paired, which draws whole groups.",
     "paired": "The models were chosen by their RPS, so its three comparisons are the ones that count. Those of the other "
               "metrics are descriptive. p_holm is corrected for the three pairs of candidates, within each metric and test set.",
+    "secondary": "interpretation, group_bias, merge_check, largest_group_effect and psi.predictors are about the out-of-resort "
+                 "test set only.",
+    "stability": "train is measured on the runs a model was fitted on, so it is too good. A PSI under 0.10 is stable, over 0.25 "
+                 "shifted.",
+    "group_bias": "mean_residual is the rating less the score: above 0, the resort rates its runs harder than the model. The "
+                  "bias in segments.csv is the other way round, the score less the rating.",
+    "sensitivity": "Each row fits a frozen configuration again on the runs that qualify; no setting is chosen again. six_level "
+                   "has six classes, so its figures are on another scale than all others. leave_band_out also fits on test "
+                   "runs, after the predictions of the candidates themselves were saved.",
 }
+NO_REFITS = ("The refits of sensitivity.csv are left out: model_config.py changed since the candidates were frozen, and a refit "
+             "with other settings would say nothing about them.")           # replaces the note on sensitivity then
 
 
 # ---------------------------------------------------------------- the test lock
@@ -611,12 +639,787 @@ def print_summary(metrics: dict) -> None:
         print(table.to_string())
 
 
+# ---------------------------------------------------------------- kinds of runs
+
+def yes_no(flags: pd.Series) -> pd.Series:
+    """Write True and False, or 1 and 0, as "yes" and "no"."""
+    return pd.Series(np.where(flags.astype(bool), "yes", "no"), index=flags.index)
+
+
+def bands(values: pd.Series, segment: str) -> pd.Series:
+    """Put numbers into the bands of SEGMENT_BANDS.
+
+    Args:
+        values: The numbers.
+        segment: Which bands, a key of SEGMENT_BANDS.
+
+    Returns:
+        The name of the band of each number, as a category in the order of the bands. Missing for a missing number.
+    """
+    names = mc.SEGMENT_BANDS[segment]
+    limits = [end for end in names.values() if end is not None]
+    return pd.cut(values, [-np.inf, *limits, np.inf], right=False, labels=list(names))
+
+
+def run_segments(runs: pd.DataFrame, group_sizes: pd.Series) -> dict[str, pd.Series]:
+    """Say of what kind each run is, in every way the results are split up.
+
+    Args:
+        runs: The runs.
+        group_sizes: Number of runs of each group (the index), counting all that were not dropped.
+
+    Returns:
+        A text for each run, by the name of the segment: country, longitude_band, dem_class (the coarsest heights the run
+        was measured on), in_resort, group_size, length_band, gladed, grooming_tagged, ctx_missing (its group is too small
+        for the predictors of block G) and every flag of the cleaning (clean_dataset.FLAGS).
+    """
+    flags = {name: yes_no(runs[name]) for name in ("gladed", "ctx_missing", *clean_dataset.FLAGS)}
+    return {
+        "country": runs["country"],
+        "longitude_band": bands(runs["lon"], "longitude_band"),
+        "dem_class": bands(runs["dem_res_m"], "dem_class"),
+        "in_resort": yes_no(runs["resort"].notna()),
+        "group_size": bands(runs["group_id"].map(group_sizes), "group_size"),
+        "length_band": bands(runs["length_m"], "length_band"),
+        "grooming_tagged": yes_no(runs["grooming_cat"] != "untagged"),
+    } | flags
+
+
+def segment_table(df: pd.DataFrame, proba_by_model: dict[str, np.ndarray], segments: dict[str, pd.Series],
+                  min_runs: int = mc.MIN_SEGMENT_RUNS) -> pd.DataFrame:
+    """Measure the models on every kind of run.
+
+    Args:
+        df: The runs, with their class y.
+        proba_by_model: Class probabilities of each model, in the order of df.
+        segments: What kind each run is, by the name of the segment and in the order of df. A run without a value is left
+            out of that segment.
+        min_runs: Fewest runs that get figures.
+
+    Returns:
+        One row per segment, value and model: n (runs), accuracy, ar, rps, rmse_score and bias (mean of score less rating:
+        above 0, the model rates these runs harder than they are rated). The figures are missing for fewer than min_runs
+        runs, and ar when all runs have one class, because there is nothing to rank then.
+    """
+    y, rows = df["y"].to_numpy(int), []
+    for segment, values in segments.items():
+        values = values.reset_index(drop=True)
+        for value, own in values.groupby(values, observed=True):
+            at = own.index.to_numpy()
+            for name, proba in proba_by_model.items():
+                figures = dict.fromkeys(SEGMENT_FIGURES, math.nan)
+                if len(at) >= min_runs:
+                    found = mm.headline_metrics(y[at], proba[at]) | {"bias": np.mean(mm.expected_score(proba[at]) - y[at])}
+                    figures = {figure: found[figure] for figure in SEGMENT_FIGURES}
+                rows.append({"segment": segment, "value": value, "model": name, "n": len(at)} | figures)
+    return pd.DataFrame(rows, columns=["segment", "value", "model", "n", *SEGMENT_FIGURES])
+
+
+def resort_names(df: pd.DataFrame) -> pd.Series:
+    """Name the resort of each run.
+
+    Args:
+        df: The runs, with resort and group_id.
+
+    Returns:
+        The name of its resort, or its group where it has none. When runs of several groups carry one name, those are
+        different resorts, so the group is added: "Snow Valley (12)".
+    """
+    names, groups = df["resort"], df["group_id"].astype(str)
+    shared = groups.groupby(names).transform("nunique") > 1
+    return names.where(~shared, names + " (" + groups + ")").fillna(groups)
+
+
+def all_segments(df: pd.DataFrame, proba_by_model: dict[str, np.ndarray], group_sizes: pd.Series) -> pd.DataFrame:
+    """Work out the rows of segments.csv for one test set.
+
+    Args:
+        df: Its runs.
+        proba_by_model: Class probabilities of each model, in the order of df.
+        group_sizes: Number of runs of each group, for run_segments.
+
+    Returns:
+        The segment_table of run_segments, and two more segments:
+          resort: every resort (resort_names) with at least MIN_RESORT_RUNS of these runs.
+          all runs: "every run counts the same" is the usual result, and "every group counts the same" the mean over the
+            results of the groups, where a large group has no more weight than a small one. A group for which a figure
+            does not exist is left out of its mean.
+    """
+    resorts = resort_names(df)
+    large = resorts.where(resorts.groupby(resorts).transform("size") >= mc.MIN_RESORT_RUNS)
+    whole = segment_table(df, proba_by_model, {"all runs": pd.Series("every run counts the same", index=df.index)}, min_runs=1)
+    by_group = segment_table(df, proba_by_model, {"all runs": df["group_id"]}, min_runs=1).groupby("model")
+    averaged = whole.drop(columns=list(SEGMENT_FIGURES)).assign(value="every group counts the same")
+    averaged = averaged.join(by_group[list(SEGMENT_FIGURES)].mean(), on="model")
+    return pd.concat([whole, averaged, segment_table(df, proba_by_model, run_segments(df, group_sizes)),
+                      segment_table(df, proba_by_model, {"resort": large}, mc.MIN_RESORT_RUNS)], ignore_index=True)
+
+
+# ---------------------------------------------------------------- resorts, groups and merged ratings
+
+def intraclass_correlation(values: np.ndarray, units: np.ndarray) -> float:
+    """Find how much of the variation of a figure lies between units and not within them.
+
+    Args:
+        values: The figure for each run.
+        units: The unit, such as the resort, of each run.
+
+    Returns:
+        The one-way intraclass correlation, from the analysis of variance: 1 when all runs of a unit have the same value, about
+        0 when units differ no more than chance makes them (it can be a little below). NaN when there is one unit only,
+        no unit has two runs, or all values are equal.
+    """
+    values = pd.Series(np.asarray(values, dtype=float))
+    by_unit = values.groupby(np.asarray(units))
+    sizes, n = by_unit.size(), len(values)
+    if not 1 < len(sizes) < n:
+        return math.nan
+    between = (sizes * (by_unit.mean() - values.mean()) ** 2).sum() / (len(sizes) - 1)
+    within = ((values - by_unit.transform("mean")) ** 2).sum() / (n - len(sizes))
+    typical_size = (n - (sizes ** 2).sum() / n) / (len(sizes) - 1)      # the mean size, corrected for unequal ones
+    total = between + (typical_size - 1) * within
+    return float((between - within) / total) if total > 0 else math.nan
+
+
+def group_bias(df: pd.DataFrame, score: np.ndarray) -> pd.DataFrame:
+    """See whether some resorts rate their runs harder or easier than the model does.
+
+    Args:
+        df: The runs, with y, resort and group_id.
+        score: Expected score of each run.
+
+    Returns:
+        One row per resort (unit, see resort_names), those that rate easiest first: group_id, n (runs) and mean_residual (mean
+        of rating less score: above 0, the resort rates its runs harder than the model). attrs["icc"] is the
+        intraclass_correlation of the residuals: the share of the model's misses that is a habit of the resort.
+    """
+    runs = pd.DataFrame({"unit": resort_names(df).to_numpy(), "group_id": df["group_id"].to_numpy(),
+                         "residual": df["y"].to_numpy() - score})
+    table = runs.groupby("unit", as_index=False).agg(group_id=("group_id", "first"), n=("residual", "size"),
+                                                     mean_residual=("residual", "mean"))
+    table = table.sort_values(["mean_residual", "unit"], ignore_index=True)
+    table.attrs["icc"] = intraclass_correlation(runs["residual"].to_numpy(), runs["unit"].to_numpy())
+    return table
+
+
+def largest_group_effect(df: pd.DataFrame, proba_by_model: dict[str, np.ndarray]) -> dict:
+    """See how much the results depend on the largest group of runs.
+
+    Args:
+        df: The runs of a test set, with y and group_id.
+        proba_by_model: Class probabilities of each model, in the order of df.
+
+    Returns:
+        group_id, n (its runs) and share (of all runs of df) of the largest group, and for each model the headline metrics
+        with and without it.
+    """
+    sizes, y = df["group_id"].value_counts(), df["y"].to_numpy(int)
+    rest = (df["group_id"] != sizes.index[0]).to_numpy()
+    effects = {name: {"with": mm.headline_metrics(y, proba), "without": mm.headline_metrics(y[rest], proba[rest])}
+               for name, proba in proba_by_model.items()}
+    return {"group_id": sizes.index[0], "n": int(sizes.iloc[0]), "share": float(sizes.iloc[0] / len(df))} | effects
+
+
+def merge_check(df: pd.DataFrame, score: np.ndarray) -> dict[str, dict]:
+    """See whether the model can tell apart the two OSM ratings that were merged into one class.
+
+    Args:
+        df: The runs, with y6 (the position of the rating in TARGET6_ORDER).
+        score: Expected score of each run.
+
+    Returns:
+        For novice_vs_easy (class 0) and expert_vs_extreme (class 3): auc (how often a run with the harder of the two ratings
+        has the higher score: 0.5 is chance; missing when one of the two does not occur) and the number of runs of each,
+        n_<rating>.
+    """
+    y6, checks = df["y6"].to_numpy(), {}
+    for level, (easier, harder) in enumerate(itertools.pairwise(mc.TARGET6_ORDER)):
+        if mc.TARGET_MAP[easier] != mc.TARGET_MAP[harder]:
+            continue
+        own = np.isin(y6, (level, level + 1))
+        checks[f"{easier}_vs_{harder}"] = {"auc": (mm.gini(y6[own] == level + 1, score[own]) + 1) / 2,
+                                           f"n_{easier}": int((y6 == level).sum()), f"n_{harder}": int((y6 == level + 1).sum())}
+    return checks
+
+
+# ---------------------------------------------------------------- drift
+
+def category_psi(expected: pd.Series, actual: pd.Series) -> float:
+    """The PSI (model_metrics.psi) of a figure that is a text: every category is a bin.
+
+    Args:
+        expected: The reference values, none missing.
+        actual: The values to compare with them, none missing.
+
+    Returns:
+        The PSI. NaN when either is empty.
+    """
+    if expected.empty or actual.empty:
+        return math.nan
+    before, after = (values.value_counts(normalize=True) for values in (expected, actual))
+    before, after = (shares.reindex(before.index.union(after.index), fill_value=0).clip(lower=mc.PSI_FLOOR)
+                     for shares in (before, after))
+    return float(((after - before) * np.log(after / before)).sum())
+
+
+def predictor_drift(development: pd.DataFrame, test: pd.DataFrame, spec: dict) -> list[dict]:
+    """Compare the distribution of every final predictor in a test set with that in the development runs.
+
+    Args:
+        development: The development runs, the reference.
+        test: The runs of the test set.
+        spec: The predictor lists (feature_spec.json).
+
+    Returns:
+        One dict per predictor of any list: variable, lists (the lists that have it), psi (of the runs that have a value),
+        and missing_development and missing_out (the share of the runs that have none).
+    """
+    lists = {name: spec[name] for name in dict.fromkeys(mc.FAMILY_LISTS.values())}
+    rows = []
+    for variable in dict.fromkeys(itertools.chain.from_iterable(entry["columns"] for entry in lists.values())):
+        users = [name for name, entry in lists.items() if variable in entry["columns"]]
+        before, after = (runs[variable].dropna() for runs in (development, test))
+        measure = category_psi if variable in lists[users[0]]["categorical"] else mm.psi
+        rows.append({"variable": variable, "lists": users, "psi": measure(before, after),
+                     "missing_development": development[variable].isna().mean(), "missing_out": test[variable].isna().mean()})
+    return rows
+
+
+def split_score_only(all_runs: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """Take the runs that have a prediction but no rating on the scale.
+
+    Args:
+        all_runs: The table of predictions_all_runs.csv, or some of its rows, with the column difficulty_raw.
+
+    Returns:
+        The rows of the runs that are unlabelled (without a rating, or with one nobody knows) and of the freeride ones.
+    """
+    runs = all_runs[all_runs["status"] == "score_only"]
+    off_scale = runs["difficulty_raw"].map(lambda raw: mc.normalize_label(raw)[0]).isin(mc.SCORE_ONLY_LABELS)
+    return {"unlabelled": runs[~off_scale], "freeride": runs[off_scale]}
+
+
+def stability_tables(dev_oof: pd.DataFrame, test: pd.DataFrame, score_only: pd.DataFrame, frame: pd.DataFrame, spec: dict,
+                     development: dict) -> dict:
+    """See whether the models do as well, and see the same kind of runs, on the test runs as in development.
+
+    Args:
+        dev_oof: The table of oof_predictions.csv.
+        test: The table of test_predictions.csv.
+        score_only: The rows of predictions_all_runs.csv of the runs without a rating, with difficulty_raw.
+        frame: The runs, with test_set (load_runs).
+        spec: The predictor lists.
+        development: The content of development.json, for train_metrics.
+
+    Returns:
+        A dict with two keys:
+          stability: for each model and headline metric the value on the runs it was fitted on (train), on the development
+            runs out of fold (oof), and on the two test sets (out, in).
+          psi: scores holds for each candidate the PSI of its expected score. The reference is the out-of-fold scores of the
+            development runs, compared with those of out, in, unlabelled and freeride. us_vs_canada and fine_vs_coarse_dem
+            compare the development runs among themselves, with those in the US, or on fine heights, as the reference.
+            predictors is the predictor_drift of the out-of-resort test set.
+    """
+    results = {"oof": dev_oof} | {name: test[test["test_set"] == name] for name in mc.TEST_SETS.values()}
+    figures = {model: {"train": development["train_metrics"][model]} for model in tm.MODEL_NAMES}
+    for source, rows in results.items():
+        for model, own in rows.groupby("model"):
+            figures[model][source] = mm.headline_metrics(own["y"].to_numpy(int), own[PROBA].to_numpy())
+    stability = {model: {metric: {source: found[metric] for source, found in by_source.items()} for metric in mm.HEADLINE_METRICS}
+                 for model, by_source in figures.items()}
+
+    facts, others, scores = frame.set_index("osm_key"), split_score_only(score_only), {}
+    for name in CANDIDATES:
+        own = {source: rows[rows["model"] == name] for source, rows in results.items()}
+        score = {source: mm.expected_score(rows[PROBA].to_numpy()) for source, rows in own.items()}
+        score |= {kind: rows[f"{name}_score"].to_numpy() for kind, rows in others.items()}
+        dev, reference = facts.loc[own["oof"]["osm_key"]], score.pop("oof")
+        abroad, coarse = (dev["country"] != "US").to_numpy(), (dev["dem_coarse"] == 1).to_numpy()
+        scores[name] = {kind: mm.psi(reference, values) for kind, values in score.items()} | {
+            "us_vs_canada": mm.psi(reference[~abroad], reference[abroad]),
+            "fine_vs_coarse_dem": mm.psi(reference[~coarse], reference[coarse])}
+    rated = frame[frame["status"] == "model"]
+    drift = predictor_drift(rated[rated["test_set"] == ""], rated[rated["test_set"] == "out"], spec)
+    return {"stability": stability, "psi": {"scores": scores, "predictors": drift}}
+
+
+def score_only_summary(all_runs: pd.DataFrame, dev_oof: pd.DataFrame, development: dict) -> dict:
+    """Describe what the candidates say about the runs without a rating on the scale.
+
+    Nobody knows whether these predictions are right. They can only be compared with those of the development runs.
+
+    Args:
+        all_runs: The table of predictions_all_runs.csv, with difficulty_raw.
+        dev_oof: The table of oof_predictions.csv.
+        development: The content of development.json, for covariate_shift_auc.
+
+    Returns:
+        covariate_shift_auc: how well a model can tell rated from unrated runs by their predictors (0.5: not at all).
+        n: number of runs of development, unlabelled and freeride.
+        candidates: for each candidate and each of these three, class_shares (share of the runs predicted in each class),
+          mean_score and, but for development, psi (of the score, with development as the reference).
+    """
+    kinds, candidates = split_score_only(all_runs), {}
+    for name in CANDIDATES:
+        proba = dev_oof.loc[dev_oof["model"] == name, PROBA].to_numpy()
+        predicted = {"development": pd.DataFrame({"class": mm.hard_class(proba), "score": mm.expected_score(proba)})}
+        predicted |= {kind: rows[[f"{name}_class", f"{name}_score"]].set_axis(["class", "score"], axis=1)
+                      for kind, rows in kinds.items()}
+        reference = predicted["development"]["score"].to_numpy()
+        candidates[name] = {
+            kind: {"class_shares": [float((rows["class"] == k).mean()) for k in range(len(mc.CLASS_NAMES))],
+                   "mean_score": float(rows["score"].mean())}
+            | ({} if kind == "development" else {"psi": mm.psi(reference, rows["score"].to_numpy())})
+            for kind, rows in predicted.items()}
+    counts = {"development": dev_oof["osm_key"].nunique()} | {kind: len(rows) for kind, rows in kinds.items()}
+    return {"covariate_shift_auc": development["covariate_shift_auc"], "n": counts, "candidates": candidates}
+
+
+# ---------------------------------------------------------------- what the models go by
+
+class ExpectedScore(RegressorMixin, BaseEstimator):
+    """A saved model as a regressor that predicts the expected score, which is what partial_dependence works with.
+
+    Args:
+        saved: What the file of the model holds (load_models).
+    """
+
+    def __init__(self, saved: dict):
+        self.saved = saved
+
+    def __sklearn_is_fitted__(self) -> bool:
+        """The model was fitted before it was saved."""
+        return True
+
+    def fit(self, X, y) -> ExpectedScore:
+        """Do nothing. scikit-learn asks for this method, but never calls it here."""
+        return self
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        """Expected score of each run, after the model's temperature."""
+        return mm.expected_score(tm.with_temperature(tm.class_probabilities(self.saved["model"], X), self.saved["temperature"]))
+
+
+def coefficients(saved: dict, test: pd.DataFrame, entry: dict, fit_groups: pd.Series) -> dict:
+    """Table of the coefficients of the benchmark.
+
+    Args:
+        saved: What its file holds. Its family is F1 or F2.
+        test: Test runs, over which mean_effect is averaged.
+        entry: Its predictor list.
+        fit_groups: Group of each run it was fitted on, in the order they were given to it.
+
+    Returns:
+        family and rows, one dict per column of the design matrix: column, variable (the predictor it was made from) and
+          for F1 those of OrderedLogit.summary_frame (coef, se_cluster, z, p, odds_ratio), and
+          for F2 coef_0..coef_3, one per class, and mean_effect: by how much the expected class of the test runs rises on
+            average for a small rise of the column, per unit. The coefficients of F2 mean little one by one, because only
+            their differences between classes count. It has no standard errors, because of its penalty.
+        F1 also has thresholds, its cuts between the classes, and F2 intercepts, one per class. Numeric columns are
+        standardized, so their unit is one standard deviation.
+    """
+    model, last = saved["model"], saved["model"][-1]
+    if saved["family"] == "F1":
+        table, extra = last.summary_frame(fit_groups), {"thresholds": last.thresholds_.tolist()}
+    else:
+        design = model[:-1].transform(test)
+        proba = tm.with_temperature(last.predict_proba(design), saved["temperature"])
+        off_mean = last.classes_ - (proba @ last.classes_)[:, None]     # how far each class lies above the expected one
+        table = pd.DataFrame(last.coef_.T, index=list(design), columns=[f"coef_{k:g}" for k in last.classes_])
+        table["mean_effect"] = ((proba * off_mean) @ last.coef_).mean(axis=0) / (saved["temperature"] or 1)
+        extra = {"intercepts": last.intercept_.tolist()}
+    table.insert(0, "variable", [tm.predictor_of(column, entry["columns"]) for column in table.index])
+    return {"family": saved["family"], "rows": tm.records(table.rename_axis("column").reset_index())} | extra
+
+
+def importance(saved: dict, test: pd.DataFrame) -> list[dict]:
+    """Measure how much worse a model does when the values of one predictor are shuffled among the test runs.
+
+    Predictors that say nearly the same can stand in for each other, so each of them looks less important than it is.
+
+    Args:
+        saved: What the file of the model holds.
+        test: The test runs.
+
+    Returns:
+        One dict per predictor, the most important first: variable, importance (rise of the RPS, mean over PERMUTATION_REPEATS
+        shuffles) and sd (its standard deviation over them).
+    """
+    def score(model, X: pd.DataFrame, y: np.ndarray) -> float:
+        """Minus the RPS after the model's temperature: for scikit-learn higher must be better."""
+        return -mm.rps(y, tm.with_temperature(tm.class_probabilities(model, X), saved["temperature"]))
+
+    found = permutation_importance(saved["model"], test[saved["columns"]], test["y"].to_numpy(int), scoring=score,
+                                   n_repeats=mc.PERMUTATION_REPEATS, random_state=mc.SEED)
+    table = pd.DataFrame({"variable": saved["columns"], "importance": found.importances_mean, "sd": found.importances_std})
+    return tm.records(table.sort_values("importance", ascending=False, kind="stable"))
+
+
+def partial_dependence_curves(saved: dict, test: pd.DataFrame, variables: list[str], categorical: list[str]) -> list[dict]:
+    """Find the mean expected score of the test runs if all had the same value of a predictor.
+
+    Args:
+        saved: What the file of the model holds.
+        test: The test runs.
+        variables: The predictors to look at.
+        categorical: The predictors that are texts.
+
+    Returns:
+        One dict per variable: variable, x (the values tried, rising: values that occur in the test runs, all of them
+        when they are at most PARTIAL_DEPENDENCE_POINTS) and score (the mean expected score at each).
+    """
+    numbers = [column for column in saved["columns"] if column not in categorical]
+    X, curves = test[saved["columns"]].astype(dict.fromkeys(numbers, float)), []
+    for variable in variables:
+        values = X[variable].dropna()
+        x = np.unique(values)
+        if len(x) > mc.PARTIAL_DEPENDENCE_POINTS and variable in numbers:
+            # scikit-learn's own choice fails when most runs have the same value, or some have none.
+            low, high = (p / 100 for p in mc.PARTIAL_DEPENDENCE_PERCENTILES)
+            x = np.unique(np.quantile(values, np.linspace(low, high, mc.PARTIAL_DEPENDENCE_POINTS), method="nearest"))
+        found = partial_dependence(ExpectedScore(saved), X, [variable], custom_values={variable: x},
+                                   categorical_features=[c for c in saved["columns"] if c in categorical] or None)
+        curves.append({"variable": variable, "x": x.tolist(), "score": found["average"][0].tolist()})
+    return curves
+
+
+def contributions(saved: dict, test: pd.DataFrame) -> list[dict]:
+    """Average how much each predictor moves the predictions of an XGBoost model, up or down.
+
+    Args:
+        saved: What the file of the model holds. Its family is F4 or F5.
+        test: The test runs.
+
+    Returns:
+        One dict per predictor, the largest mean first: variable, one figure per output of the model and their mean. A figure is
+        the mean size over the runs of the predictor's contribution (SHAP value) to the output before it becomes a
+        probability. The outputs are class_0..class_3 for F4 and harder_than_0..harder_than_2 (one model per threshold) for F5.
+    """
+    model, boosted = saved["model"], saved["model"][-1].estimator_
+    design = model[:-1].transform(test)
+    data = xgb.DMatrix(design, nthread=1)
+    if isinstance(boosted, om.CumulativeOrdinalClassifier):
+        parts = {f"harder_than_{k:g}": single.get_booster().predict(data, pred_contribs=True)
+                 for k, single in zip(boosted.classes_, boosted.estimators_)}
+    else:
+        by_class = boosted.get_booster().predict(data, pred_contribs=True)
+        parts = {f"class_{k:g}": by_class[:, i] for i, k in enumerate(boosted.classes_)}
+    # The last column is the bias, which is the same for every run.
+    table = pd.DataFrame({name: np.abs(part[:, :-1]).mean(axis=0) for name, part in parts.items()}, index=list(design))
+    table["mean"] = table.astype(float).mean(axis=1)
+    return tm.records(table.sort_values("mean", ascending=False, kind="stable").rename_axis("variable").reset_index())
+
+
+def interpretation(models: dict[str, dict], test: pd.DataFrame, spec: dict, fit_groups: pd.Series, jobs: int = 1) -> dict:
+    """See what the candidates go by.
+
+    Args:
+        models: What load_models returned.
+        test: The runs of the out-of-resort test set.
+        spec: The predictor lists.
+        fit_groups: Group of each run the candidates were fitted on, in the order of the file.
+        jobs: Number of candidates that are worked on at the same time, on threads.
+
+    Returns:
+        coefficients: those of the benchmark, candidate_1 (see the function of this name).
+        importance: of the predictors of each candidate (importance).
+        partial_dependence: the curves of the PARTIAL_DEPENDENCE_PREDICTORS most important predictors of each candidate
+          (partial_dependence_curves).
+        contributions: for the candidates that are XGBoost models only (contributions).
+    """
+    def look_at(saved: dict) -> tuple[list[dict], list[dict]]:
+        """The importance of a model's predictors, and the curves of the first ones."""
+        ranked = importance(saved, test)
+        first = [row["variable"] for row in ranked[:mc.PARTIAL_DEPENDENCE_PREDICTORS]]
+        return ranked, partial_dependence_curves(saved, test, first, spec[mc.FAMILY_LISTS[saved["family"]]]["categorical"])
+
+    chosen = {name: models[name] for name in CANDIDATES}
+    found = dict(zip(chosen, Parallel(n_jobs=jobs, prefer="threads")(delayed(look_at)(saved) for saved in chosen.values())))
+    benchmark = chosen[CANDIDATES[0]]
+    return {"coefficients": coefficients(benchmark, test, spec[mc.FAMILY_LISTS[benchmark["family"]]], fit_groups),
+            "importance": {name: ranked for name, (ranked, _) in found.items()},
+            "partial_dependence": {name: curves for name, (_, curves) in found.items()},
+            "contributions": {name: contributions(saved, test) for name, saved in chosen.items()
+                              if saved["family"] in ("F4", "F5")}}
+
+
+# ---------------------------------------------------------------- refits on other runs
+
+def without_constants(family: str, spec: dict, runs: pd.DataFrame) -> tuple[dict, list[str]]:
+    """Leave out the predictors that have the same value for all runs a model is to be fitted on.
+
+    An ordered logit can't be fitted with such a column, and no model can learn from it.
+
+    Args:
+        family: Family of the model.
+        spec: The predictor lists.
+        runs: The runs to fit on.
+
+    Returns:
+        A (spec, left_out) tuple: the lists, without these predictors in the family's own one, and their names.
+    """
+    name = mc.FAMILY_LISTS[family]
+    # Looked for after the model has prepared the columns: a cap or "above 0 or not" can make one constant too.
+    design = om.build_model(family, {}, spec, n_trees=1)[:-1].fit_transform(runs)
+    varies = {tm.predictor_of(column, spec[name]["columns"]) for column in design if design[column].nunique(dropna=False) > 1}
+    left_out = [column for column in spec[name]["columns"] if column not in varies]
+    return spec | {name: {key: [c for c in columns if c not in left_out] for key, columns in spec[name].items()}}, left_out
+
+
+def refit(candidate: dict, spec: dict, train: pd.DataFrame, tests: dict[str, pd.DataFrame],
+          six_level: bool = False) -> list[dict]:
+    """Fit a frozen configuration on other runs, and measure it.
+
+    Args:
+        candidate: An entry of the candidates in candidates.json. Its settings, tree counts and temperature are kept.
+        spec: The predictor lists.
+        train: The runs to fit on.
+        tests: The runs to measure it on, by test_set.
+        six_level: Whether to predict the six OSM ratings (y6) and not the four classes. F5 then grows the median of its three
+            tree counts at all five thresholds, and no temperature is applied, because it was found for four classes.
+
+    Returns:
+        One dict per entry of tests, with the columns of SENSITIVITY_COLUMNS but for check and left_out. When the fit fails, or
+        an ordered logit does not settle, the metrics are missing and note says why.
+    """
+    target, levels = ("y6", len(mc.TARGET6_ORDER)) if six_level else ("y", len(mc.CLASS_NAMES))
+    trees, temperature = candidate["n_trees"], None if six_level else candidate["temperature"]
+    if six_level and isinstance(trees, list):
+        trees = int(np.median(trees))
+    spec, constant = without_constants(candidate["family"], spec, train)
+    model, note = om.build_model(candidate["family"], candidate["params"], spec, n_trees=trees), ""
+    try:
+        om.fit_model(model, train, train[target].astype(int), train["group_id"])
+    except ValueError as error:
+        model, note = None, f"the fit failed: {error}"
+    if model is not None and not tm.has_converged(model):
+        note = "the search for the coefficients did not converge"
+        if isinstance(model[-1], om.OrderedLogit):              # as in the cross-validation; F2 is only a little off
+            model = None
+
+    rows, left_out = [], ";".join(constant)
+    for test_set, runs in tests.items():
+        metrics = dict.fromkeys(mm.HEADLINE_METRICS, math.nan)
+        if model is not None and len(runs):
+            proba = np.zeros((len(runs), levels))
+            proba[:, model.classes_.astype(int)] = model.predict_proba(runs)
+            metrics = mm.headline_metrics(runs[target].to_numpy(int), tm.with_temperature(proba, temperature))
+        rows.append({"test_set": test_set, "model": f"candidate_{candidate['slot']}", "family": candidate["family"],
+                     "n_train": len(train), "n_test": len(runs)} | metrics | {"constant_predictors": left_out, "note": note})
+    return rows
+
+
+def sensitivity(frozen: dict, frame: pd.DataFrame, spec: dict, jobs: int) -> pd.DataFrame:
+    """Fit the three frozen configurations again on other runs, to see how much the results depend on them.
+
+    Nothing is chosen here. Run it only once the test runs are scored, because leave_band_out fits on them too.
+
+    Args:
+        frozen: The content of candidates.json.
+        frame: The runs, with test_set (load_runs).
+        spec: The predictor lists.
+        jobs: Number of fits at the same time, on threads.
+
+    Returns:
+        The table of sensitivity.csv, one row per check, candidate and test set. Each check but the last fits on the
+        development runs that qualify and measures on those of each test set that do:
+          fine_dem_only: runs without any heights from 10 m or 30 m data.
+          no_label_conflict: runs whose merged pieces agree on the rating.
+          no_short_flat: runs that are neither very_short nor flat.
+          min_length_100: runs of at least SENSITIVITY_MIN_LENGTH_M.
+          six_level: all runs, with the six OSM ratings as the classes.
+          leave_band_out: development and test runs together (test_set "pooled"), fitted on three longitude bands and
+            measured on the fourth, named in left_out.
+        constant_predictors were left out of the fit (without_constants). note says why figures are missing.
+    """
+    rated = frame[frame["status"] == "model"]
+    qualify = {"fine_dem_only": rated["dem_coarse"] == 0,
+               "no_label_conflict": rated["label_conflict"] == 0,
+               "no_short_flat": (rated["very_short"] == 0) & (rated["flat"] == 0),
+               f"min_length_{mc.SENSITIVITY_MIN_LENGTH_M}": rated["length_m"] >= mc.SENSITIVITY_MIN_LENGTH_M,
+               "six_level": pd.Series(True, index=rated.index)}
+    fits = []                   # (check, left_out, runs to fit on, runs to measure on) of each refit
+    for check, good in qualify.items():
+        own = {name: rated[good & (rated["test_set"] == name)] for name in ("", *mc.TEST_SETS.values())}
+        fits.append((check, "", own.pop(""), own))
+    band = bands(rated["lon"], "longitude_band")
+    for name in band.cat.categories:
+        fits.append(("leave_band_out", name, rated[band != name], {"pooled": rated[band == name]}))
+    tasks = [(fit, candidate) for fit in fits for candidate in frozen["candidates"]]
+    found = Parallel(n_jobs=jobs, prefer="threads")(
+        delayed(refit)(candidate, spec, train, tests, check == "six_level") for (check, _, train, tests), candidate in tasks)
+    rows = [{"check": check, "left_out": left_out} | row for ((check, left_out, *_), _), own in zip(tasks, found) for row in own]
+    return pd.DataFrame(rows, columns=SENSITIVITY_COLUMNS)
+
+
+# ---------------------------------------------------------------- the runs with the largest errors
+
+def error_rows(df: pd.DataFrame, proba: np.ndarray, top: int = mc.TOP_ERRORS) -> list[dict]:
+    """List the runs whose rating is furthest from the prediction, to look them up on the OSM website.
+
+    Args:
+        df: Rated runs, none predicted by a model that was fitted on it. prediction_type and test_set are listed too if
+            df has them.
+        proba: Class probabilities, in the order of df.
+        top: Most runs to list.
+
+    Returns:
+        The rows of difficulty_model_errors.csv, largest error first: the run, its rating in OSM, its class (rated), the most
+        probable class (predicted), score, error (class less score: above 0, it is rated harder than predicted), abs_error, some
+        facts about the run, and links: osm_link, member_links (all OSM objects it was merged from) and map_link.
+    """
+    score, names, y = mm.expected_score(proba), np.array(mc.CLASS_NAMES), df["y"].to_numpy(int)
+    given = [column for column in ("prediction_type", "test_set") if column in df]
+    figures = ["length_m", "vertical_m", "slope_p90_deg", "steepest_100m_deg"]
+    table = pd.concat([
+        df[["osm_key", "name", "resort", "difficulty_raw"]].rename(columns={"difficulty_raw": "rating"}),
+        pd.DataFrame({"rated": names[y], "predicted": names[mm.hard_class(proba)], "score": score, "error": y - score,
+                      "abs_error": np.abs(y - score)}, index=df.index),
+        df[[*given, "label_conflict", *figures, "merged_ids", "map_link"]]], axis=1).nlargest(top, "abs_error")
+    members = [ids.split(";") if isinstance(ids, str) else [] for ids in table.pop("merged_ids")]
+    table = table.assign(osm_link=table["osm_key"].map(clean_dataset.osm_page), map_link=table.pop("map_link"),
+                         member_links=[" ".join(map(clean_dataset.osm_page, keys)) for keys in members])
+    return tm.records(table.round(dict.fromkeys(["score", "error", "abs_error", *figures], 3)))
+
+
+# Template of difficulty_model_errors.html. write_errors replaces __DATA__ with {"meta": text, "rows": error_rows} as JSON.
+ERRORS_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Difficulty model: largest errors</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#6e6e73;--line:#e5e5ea;--accent:#0a66c2}
+@media (prefers-color-scheme:dark){:root{--bg:#1c1c1e;--fg:#f2f2f7;--muted:#a1a1a6;--line:#3a3a3c;--accent:#64a8ff}}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,system-ui,sans-serif}
+header{padding:16px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg)}
+h1{font-size:18px;margin:0 0 8px} .meta{color:var(--muted);font-size:12px}
+.controls{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+input,select{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px;max-width:100%}
+input,select{background:var(--bg);color:var(--fg)}
+input{flex:1;min-width:200px}
+main{padding:0 16px 32px;overflow-x:auto}
+table{border-collapse:collapse;width:100%;margin-top:8px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;color:var(--muted)}
+.number{text-align:right;font-variant-numeric:tabular-nums}
+a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+</style></head><body>
+<header><h1>Runs whose rating is furthest from the prediction</h1><div class="meta" id="meta"></div>
+<div class="controls"><select id="side"><option value="">Rated harder or easier than predicted</option>
+<option value="harder">Rated harder than predicted</option><option value="easier">Rated easier than predicted</option></select>
+<input id="q" type="search" placeholder="Filter by name, resort, OSM id, rating..."></div>
+<div class="meta" id="count"></div></header>
+<main><table><thead><tr><th>Name</th><th>Resort</th><th>Run</th><th>Map</th><th>Rating in OSM</th><th>Predicted</th>
+<th class="number">Score (0 to 3)</th><th class="number">Error</th><th class="number">Length, m</th>
+<th class="number">Vertical, m</th><th class="number">90th percentile of slope</th><th>Merged from</th></tr></thead>
+<tbody id="body"></tbody></table></main>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const D=JSON.parse(document.getElementById('data').textContent);const $=id=>document.getElementById(id);
+$('meta').textContent=D.meta;
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const link=(u,t)=>u?`<a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a>`:'';
+const pages=s=>(s||'').split(' ').filter(Boolean).map(u=>link(u,u.split('/').slice(-2).join('/'))).join(' ');
+const number=(v,digits,unit='')=>`<td class="number">${v==null?'':v.toFixed(digits)+unit}</td>`;
+function render(){const side=$('side').value,q=$('q').value.toLowerCase();
+ const rows=D.rows.filter(r=>(!side||(r.error>0)===(side==='harder'))&&(!q||JSON.stringify(r).toLowerCase().includes(q)));
+ $('body').innerHTML=rows.map(r=>`<tr><td>${esc(r.name)}</td><td>${esc(r.resort)}</td><td>${link(r.osm_link,r.osm_key)}</td>
+ <td>${link(r.map_link,'map')}</td><td>${esc(r.rating)}</td><td>${esc(r.predicted)}</td>${number(r.score,2)}${number(r.error,2)}
+ ${number(r.length_m,0)}${number(r.vertical_m,0)}${number(r.slope_p90_deg,1,'°')}
+ <td>${pages(r.member_links)}</td></tr>`).join('');
+ $('count').textContent=`${rows.length.toLocaleString()} of ${D.rows.length.toLocaleString()} runs`;}
+for(const id of ['side','q'])$(id).oninput=render;render();
+</script></body></html>
+"""
+
+
+def write_errors(folder: Path, rows: list[dict], meta: str) -> None:
+    """Write difficulty_model_errors.csv and .html.
+
+    Args:
+        folder: The model folder.
+        rows: What error_rows returned.
+        meta: What the top of the page says about them.
+    """
+    write_csv(folder / f"{ERRORS_NAME}.csv", rows)
+    data, path = json.dumps({"meta": meta, "rows": rows}, ensure_ascii=False), folder / f"{ERRORS_NAME}.html"
+    tmp_path(path).write_text(ERRORS_HTML.replace("__DATA__", data.replace("</", "<\\/")), encoding="utf-8")
+    finish(tmp_path(path), path)
+
+
+# ---------------------------------------------------------------- all further analyses together
+
+def analyse(predictions: pd.DataFrame, all_runs: pd.DataFrame, oof: pd.DataFrame, runs: pd.DataFrame, models: dict[str, dict],
+            frozen: dict, spec: dict, development: dict, jobs: int) -> tuple[dict, pd.DataFrame, pd.DataFrame, list[dict]]:
+    """Look closer at the results: where the models do well, what they go by, and what the results depend on.
+
+    Args:
+        predictions: The table of test_predictions.csv.
+        all_runs: The table of predictions_all_runs.csv.
+        oof: The table of oof_predictions.csv.
+        runs: The runs, with test_set (load_runs).
+        models: What load_models returned.
+        frozen: The content of candidates.json.
+        spec: The content of feature_spec.json.
+        development: The content of development.json.
+        jobs: Number of parallel threads.
+
+    Returns:
+        A (metrics, segments, refits, errors) tuple. segments and refits are the tables of segments.csv and sensitivity.csv, and
+        errors the rows of difficulty_model_errors.csv, with the predictions of the recommended candidate. metrics holds these
+        keys of metrics.json, ready for JSON:
+          stability, psi: see stability_tables.
+          interpretation: see there.
+          group_bias: for each candidate icc and rows (group_bias).
+          merge_check: for each candidate (merge_check).
+          largest_group_effect: see there; all models.
+          score_only: see score_only_summary.
+          notes: NOTES, with what to know about sensitivity.csv.
+        interpretation, group_bias, merge_check, largest_group_effect and the predictors of psi are about the out-of-resort
+        test set only. refits is empty when the settings are not those of the freeze: a refit would use the present ones, and say
+        nothing about the frozen candidates.
+    """
+    by_key, group_sizes = runs.set_index("osm_key", drop=False), runs["group_id"].value_counts()
+    tested, proba = {}, {}      # the runs of each test set and what every model gives them, in the same order
+    for name in mc.TEST_SETS.values():
+        rows = predictions[predictions["test_set"] == name]
+        proba[name] = probabilities(rows, PROBA)
+        tested[name] = by_key.loc[rows.loc[rows["model"] == tm.MODEL_NAMES[0], "osm_key"]].reset_index(drop=True)
+    segments = pd.concat([all_segments(tested[name], proba[name], group_sizes).assign(test_set=name) for name in tested],
+                         ignore_index=True)
+    segments.insert(0, "test_set", segments.pop("test_set"))
+
+    out, scores = tested["out"], {name: mm.expected_score(proba["out"][name]) for name in CANDIDATES}
+    bias = {name: group_bias(out, score) for name, score in scores.items()}
+    with_rating = all_runs.assign(difficulty_raw=runs["difficulty_raw"].to_numpy())
+    fitted_on = (runs["status"] == "model") & (runs["test_set"] == "")
+    log.info("looking at what the candidates go by")
+    metrics = stability_tables(oof, predictions, with_rating[with_rating["status"] == "score_only"], runs, spec, development) | {
+        "interpretation": interpretation(models, out, spec, runs.loc[fitted_on, "group_id"], jobs),
+        "group_bias": {name: {"icc": table.attrs["icc"], "rows": tm.records(table)} for name, table in bias.items()},
+        "merge_check": {name: merge_check(out, score) for name, score in scores.items()},
+        "largest_group_effect": largest_group_effect(out, proba["out"]),
+        "score_only": score_only_summary(with_rating, oof, development)}
+
+    if other_settings(frozen):
+        log.warning("model_config.py changed since the candidates were frozen, so they are not fitted again on other runs")
+        refits, note = pd.DataFrame(columns=SENSITIVITY_COLUMNS), NO_REFITS
+    else:
+        log.info("fitting the candidates again on other runs")
+        refits, note = sensitivity(frozen, runs, spec, jobs), NOTES["sensitivity"]
+
+    rated = (runs["status"] == "model").to_numpy()
+    best = [f"candidate_{frozen['recommended']}_{column}" for column in PROBA]
+    errors = error_rows(runs[rated].assign(prediction_type=all_runs.loc[rated, "prediction_type"].to_numpy()),
+                        all_runs.loc[rated, best].to_numpy())
+    return tm.plain(metrics | {"notes": NOTES | {"sensitivity": note}}), segments, refits, errors
+
+
 # ---------------------------------------------------------------- files and checks
 
 def rules() -> dict:
     """The settings, this script, and every module whose code changes the results."""
     return {"config_hash": mc.config_hash(),
-            "code_md5": build_dataset.code_md5(__file__, *(module.__file__ for module in (mc, mm, om, tm)))}
+            "code_md5": build_dataset.code_md5(__file__, *(module.__file__ for module in (mc, mm, om, tm, clean_dataset)))}
 
 
 def rules_hash() -> str:
@@ -651,8 +1454,7 @@ def is_current(folder: Path, md5: str, inputs: dict, rules_md5: str) -> bool:
         candidates, inputs and rules.
     """
     metrics = read_json(folder / "metrics.json") or {}
-    files = (PREDICTIONS_NAME, "predictions_all_runs.csv", "bootstrap.csv")
-    return (all((folder / name).exists() for name in files)
+    return (all((folder / name).exists() for name in RESULT_NAMES)
             and (metrics.get("candidates_md5"), metrics.get("inputs"), metrics.get("rules_hash")) == (md5, inputs, rules_md5))
 
 
@@ -838,9 +1640,15 @@ def main(argv: list[str] | None = None) -> None:
     print_summary(metrics)
     if args.report:
         return
-    write_table(all_runs, folder / "predictions_all_runs.csv")
-    write_table(bootstrap, folder / "bootstrap.csv")
-    write_json(folder / "metrics.json", metrics | {
+    spec, development = (read_json(folder / name) for name in ("feature_spec.json", "development.json"))
+    more, segments, refits, errors = analyse(predictions, all_runs, oof, runs, models, frozen, spec, development, args.jobs)
+    for name, table in {"predictions_all_runs": all_runs, "bootstrap": bootstrap, "segments": segments,
+                        "sensitivity": refits}.items():
+        write_table(table, folder / f"{name}.csv")
+    write_errors(folder, errors, f"The {len(errors)} largest errors of candidate {frozen['recommended']}, the recommended one, "
+                                 f"among {(runs['status'] == 'model').sum():,} rated runs. No run was predicted by a model "
+                                 "that was fitted on it. Either the rating in OSM or the model may be wrong.")
+    write_json(folder / "metrics.json", metrics | more | {
         "bootstrap": {"draws": draws, "seeds": mc.BOOTSTRAP_SEEDS}, "candidates_md5": frozen["candidates_md5"],
         "inputs": inputs, "config_hash": mc.config_hash(), "rules_hash": rules_md5, "quick": args.quick, "finished": now_iso()})
     log.info("done: results in %s", folder)

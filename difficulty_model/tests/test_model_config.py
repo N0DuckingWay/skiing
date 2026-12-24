@@ -17,7 +17,7 @@ sys.path.insert(0, str(PACKAGE_DIR))
 sys.path.insert(0, str(PACKAGE_DIR.parent / "osm_data"))
 
 import model_config as mc  # noqa: E402
-from elevation import BAND_COLUMNS  # noqa: E402
+from elevation import BAND_COLUMNS, COARSE_RES_M, FINE_RES_M  # noqa: E402
 from run_features import TYPES  # noqa: E402
 
 
@@ -102,6 +102,13 @@ def test_steepness_spread_is_no_level_but_total_steep_length_is():
 def test_every_family_has_a_complexity_order():
     assert set(mc.COMPLEXITY) == set(mc.FAMILY_SIMPLICITY)
     assert {sign for order in mc.COMPLEXITY.values() for sign in order.values()} == {1, -1}
+
+
+def test_bands_of_the_segments_rise_and_have_no_gap():
+    for bands in mc.SEGMENT_BANDS.values():
+        *limits, last = bands.values()
+        assert last is None and limits == sorted(set(limits))
+    assert list(mc.SEGMENT_BANDS["dem_class"].values()) == [FINE_RES_M, COARSE_RES_M, None]
 
 
 def test_config_hash_is_stable():

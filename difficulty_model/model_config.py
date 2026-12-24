@@ -229,7 +229,7 @@ PO_LIMIT_SE = 2             # slopes of two thresholds further apart than this m
 OPTIONAL_BLOCKS = ("F", "G")        # blocks that join the predictor lists only when they lower the RPS by more than one SE
 DIAGNOSTIC_BLOCKS = ("X1", "X2")    # blocks whose effect is measured but that never join
 PROBE_COLUMNS = ("probe_1", "probe_2", "probe_3")   # columns of random numbers a predictor of the tree list must beat
-PERMUTATION_REPEATS = 5     # times each predictor is shuffled in each fold to measure its importance
+PERMUTATION_REPEATS = 5     # times each predictor is shuffled in each fold, or in the test runs, to measure its importance
 MAX_P = 0.01                # F1: a predictor with a p-value above this is dropped ...
 MAX_RPS_LOSS = 0.001        # ... unless the drops together would raise the RPS by more than this
 MAX_LINEAR_PREDICTORS = 15  # most predictors of F1
@@ -273,6 +273,21 @@ TEST_SETS = {"test": "out", "test_in": "in"}    # split -> what every result cal
 QUICK_BOOTSTRAP_DRAWS = 50  # bootstrap draws in a --quick run
 BOOTSTRAP_SEEDS = {"out": SEED, "in": SEED + 1}     # seed of each test set's draws: two, so that the sets vary independently
 INTERVAL_PERCENTILES = (2.5, 97.5)  # percentiles of the draws at which a 95% interval starts and ends
+MIN_SEGMENT_RUNS = 30       # a kind of run with fewer test runs than this gets no figures: they would be mostly chance
+MIN_RESORT_RUNS = 20        # the same for a single resort
+SEGMENT_BANDS = {  # kinds of runs made from a number: name of each band -> the value it ends below (None: no end)
+    # From lon. One refit after the other also leaves out each of these bands (leave_band_out).
+    "longitude_band": {"west of -115": -115, "-115 to -102": -102, "-102 to -82": -82, "east of -82": None},
+    # From dem_res_m, the coarsest heights of the run. The limits are those of elevation.py.
+    "dem_class": {"1 m": 1.5, "2-5 m": 7, "10 m and coarser": None},
+    "group_size": {"under 12 runs": 12, "12-56 runs": 57, "over 56 runs": None},
+    "length_band": {"under 100 m": 100, "100-300 m": 300, "300-1,000 m": 1000, "1,000-2,000 m": 2000, "over 2,000 m": None},
+}
+TOP_ERRORS = 100            # runs listed for review, those whose rating is furthest from the prediction
+PARTIAL_DEPENDENCE_PREDICTORS = 6           # predictors of each candidate whose effect is drawn, the most important ones
+PARTIAL_DEPENDENCE_POINTS = 20              # most values of a predictor at which its effect is worked out ...
+PARTIAL_DEPENDENCE_PERCENTILES = (1, 99)    # ... spread evenly over the runs between these percentiles
+SENSITIVITY_MIN_LENGTH_M = 100              # one refit leaves out the runs shorter than this
 
 # ---------------------------------------------------------------- metrics
 

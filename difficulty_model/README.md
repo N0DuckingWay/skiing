@@ -153,7 +153,10 @@ Scores the three frozen candidates and the baselines on both sets of test runs, 
 | `test_predictions.csv` | The class probabilities of every test run, by each candidate and baseline. `raw_p0`..`raw_p3` are those before the temperature |
 | `predictions_all_runs.csv` | Each candidate's probabilities, most probable class and expected score for every run that was not dropped. A development run has the prediction of a model that did not see it (`prediction_type` is `oof`), every other run that of the final model (`final`) |
 | `bootstrap.csv` | The main metrics in 1,000 random draws of whole groups, from which the 95% intervals come |
-| `metrics.json` | All results: metrics and intervals, tables per class and per tenth of the score, curves, differences between the candidates, calibration, in-resort against out-of-resort |
+| `segments.csv` | The results by kind of run: country, longitude, resolution of the heights, resort or not, size of the group, length, gladed, groomed, every cleaning flag, and every resort with at least 20 test runs. Kinds with fewer than 30 test runs have no figures |
+| `sensitivity.csv` | The results when the candidates are fitted again on other runs (see below) |
+| `difficulty_model_errors.csv/.html` | The 100 rated runs whose rating is furthest from the prediction of the recommended candidate, with links to openstreetmap.org. Some of these ratings are probably wrong in OSM |
+| `metrics.json` | All other results: metrics and intervals, tables per class and per tenth of the score, curves, differences between the candidates, calibration, in-resort against out-of-resort, and the analyses below. `notes` says what to know about some of them |
 
 | Option | Effect |
 |---|---|
@@ -171,6 +174,33 @@ python difficulty_model/evaluate_models.py --data-dir "/Users/zdhoffman/Coding P
 The script stops if the data or the models are not the ones that were frozen (the md5 of every model file is compared too, before the test runs are opened), and before the predictions are saved also if the settings are not. Without `--final-test` it tells you so beforehand. Once the test runs have been looked at, restore what was changed: training again needs `--refreeze`, and the new candidates another look.
 
 Two figures need care. `rps_skill` compares a model with always giving the class shares of the test runs themselves, so the baseline B0, which knows only those of the development runs, scores slightly under 0. McNemar's test counts runs as independent although runs of one resort are alike, so go by the paired differences.
+
+### Further analyses
+In `metrics.json`. Those marked with * look at the out-of-resort test runs only.
+
+| Key | What it answers |
+|---|---|
+| `stability` | Are the results on the test runs as good as in development? |
+| `psi` | Do the scores and the predictors* have the same distribution as in development? Under 0.10 is stable, over 0.25 shifted. Predictors with missing values are compared where they have one, and the missing shares are given beside |
+| `interpretation`* | What do the candidates go by? Coefficients of the simple candidate, how much worse each model gets when a predictor is shuffled, how the score changes with the six most important predictors, and the contributions inside the XGBoost models |
+| `group_bias`* | Do some resorts rate harder than the model expects? `mean_residual` is the rating less the score, so above 0 means a hard-rating resort. `icc` is the share of the errors that is a habit of the resort. (`bias` in `segments.csv` has the opposite sign: score less rating) |
+| `merge_check`* | Can the models tell `novice` from `easy`, and `expert` from `extreme`, which share a class? |
+| `largest_group_effect`* | How much do the results depend on the largest group? |
+| `score_only` | What do the models say about unrated and freeride runs? |
+
+### Refits (`sensitivity.csv`)
+Each check fits the three frozen configurations again, with the same settings, on the development runs that qualify, and scores the test runs that qualify.
+
+| `check` | Runs that qualify |
+|---|---|
+| `fine_dem_only` | No heights from 10 m or 30 m data |
+| `no_label_conflict` | Merged pieces agree on the rating |
+| `no_short_flat` | Neither `very_short` nor `flat` |
+| `min_length_100` | At least 100 m long |
+| `six_level` | All, with the six OSM ratings as classes. These figures are on another scale than all others |
+| `leave_band_out` | All, development and test runs together (`test_set` is `pooled`): fitted on three longitude bands, measured on the fourth (`left_out`) |
+
+The file has no rows when `model_config.py` changed since the candidates were frozen, because such refits would say nothing about them.
 
 ## Settings
 `model_config.py` holds every setting: random seeds, the target classes, the lists of predictors a model may use, and the limits of the cleaning rules. The scripts record a hash of all of them, so they can tell when results were made with other settings.
