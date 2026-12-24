@@ -2,7 +2,7 @@
 
 Learns how hard a downhill run is from its terrain. The training labels are the difficulty ratings mappers gave runs in OpenStreetMap; the predictors come from the files the OSM pipeline writes (slope, size, surroundings, tags). The result is three candidate models, tested on runs they never saw, and one dashboard page with every result.
 
-**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from each run's slope samples (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the first four scripts (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), and their tests; the dashboard comes next.
+**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from each run's slope samples (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), 4 of the 14 sections of the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), and their tests; the other sections of the dashboard come next.
 
 ## Requirements
 Everything is in the `coding-projects` conda env: pandas, numpy, scipy, geopandas, scikit-learn, xgboost, statsmodels, joblib, plotly, jinja2 and pytest.
@@ -202,8 +202,28 @@ Each check fits the three frozen configurations again, with the same settings, o
 
 The file has no rows when `model_config.py` changed since the candidates were frozen, because such refits would say nothing about them.
 
+## Step 5: the dashboard (`model_dashboard.py`)
+Puts the saved results on one page, `difficulty_model_dashboard.html`. It fits and scores nothing, so it can be run at any time and never touches the test runs.
+
+```bash
+python difficulty_model/model_dashboard.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
+```
+
+The page is a single file that opens in any browser without a network, in a light or a dark theme. Click a column heading to sort a table. Where results exist for both sets of test runs, a switch at the top of the section shows one or the other.
+
+| Section | What it shows |
+|---|---|
+| 1. Summary | A card per candidate and baseline with the main metrics on both sets of test runs, the recommended model and why, and what to keep in mind. Warnings come first: a smoke test, a repeated test, replaced candidates, failed checks, or test results of other candidates than the present ones |
+| 2. Data and target | What the cleaning did, which rating becomes which class, the splits, and the groups of runs |
+| 6. Model development | The kinds of model and their settings, the comparison in cross-validation, learning curves, and how the candidates were chosen |
+| 8. Test results | All metrics with intervals, both test sets side by side, confusion matrices, ROC and CAP curves, and the spread of the scores |
+
+The numbers of the sections are final; the ones in between are still to come.
+
+Before step 4 has run, the page shows the development and says "not available" where the test results will be. It is built again when a file it reads, the settings or the code changed. `--force` builds it anyway, `--report` prints the main results without writing, and `--quick` shows the smoke test of the other scripts (in `model/quick/`), whose results mean nothing. A page of more than 12 MB is not written.
+
 ## Settings
-`model_config.py` holds every setting: random seeds, the target classes, the lists of predictors a model may use, and the limits of the cleaning rules. The scripts record a hash of all of them, so they can tell when results were made with other settings.
+`model_config.py` holds every setting that data, training and evaluation use: random seeds, the target classes, the lists of predictors a model may use, and the limits of the cleaning rules. What concerns only the dashboard (colours, names, the size limit) is at the top of `model_dashboard.py`, so that changing it never makes a new training necessary. The scripts record a hash of all of them, so they can tell when results were made with other settings.
 
 ## Tests
 ```bash
