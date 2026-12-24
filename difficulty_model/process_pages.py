@@ -369,14 +369,14 @@ def fact_rows(step: pt.Step, records: dict) -> list[dict]:
         records: What load_records read.
 
     Returns:
-        One dict per fact: label, and value as text ("not recorded" when the record has none). The name of the place in
-        the record says whether the value is a size in bytes or a share.
+        One dict per fact: label, and value as text ("not recorded" when the record has none, or null). The name of the
+        place in the record says whether the value is a size in bytes or a share.
     """
     written = {"bytes": human_size, "share": md.FORMATS["share"]}
     rows = []
     for label, path in step.facts:
         value, how = look_up(records.get(step.manifest, {}), path), written.get(path.rpartition("_")[2], format_value)
-        rows.append({"label": label, "value": pt.WORDS["not_recorded"] if value is MISSING else how(value)})
+        rows.append({"label": label, "value": pt.WORDS["not_recorded"] if value is MISSING or value is None else how(value)})
     return rows
 
 
@@ -831,6 +831,7 @@ def cleaning_tables(step: pt.Step, records: dict) -> Markup:
         action, what = cleaner.RULES.get(rule, ("", ""))
         row = {"action": action, "what": what, "n": unknown, "n_left": unknown} | funnel.get(rule, {})
         rules.append((code(rule), row["what"], row["n"], row["n_left"], done.get(row["action"], row["action"])))
+    unrated, freeride = (rule for rule, (action, _) in cleaner.RULES.items() if action == "score_only")     # in this order
     doubts = words_for("doubt")
     flags = [(code(flag), fill(doubts.get(flag, ""), step, records), cleaner.FLAGS.get(flag, ""), n)
              for flag, n in counts_of(step, records, "flag_counts", cleaner.FLAGS).items()]
@@ -839,7 +840,7 @@ def cleaning_tables(step: pt.Step, records: dict) -> Markup:
     shares = [(names.get(name, name), share_of(dropped.get(name), 1)) for name in dict.fromkeys([*mc.CLASS_NAMES, *dropped])]
     return (table("statuses_title", [("col_status", "text"), ("col_means", "text"), ("col_runs", "number")], statuses)
             + table("rules_title", [("col_rule", "text"), ("col_means", "text"), ("col_runs", "number"), ("col_left", "number"),
-                                    ("col_done", "text")], rules, "rules_note")
+                                    ("col_done", "text")], rules, said("rules_note", unrated=unrated, freeride=freeride))
             + table("doubts_title", [("col_flag", "text"), ("col_means", "text"), ("col_rule", "text"), ("col_runs", "number")],
                     flags, "doubts_note")
             + table("dropped_title", [("col_class", "text"), ("col_dropped_share", "share")], shares, "dropped_note"))
@@ -1024,7 +1025,7 @@ def recommendation_table(records: dict) -> Markup:
 def candidates_tables(step: pt.Step, records: dict) -> Markup:
     """The frozen candidates, why one is recommended, and the gates."""
     frozen, words = candidates_of(records), words_for("gate")
-    chosen = [(own["title"], md.params_text(own["params"]), own["n_trees"], own["temperature"], own["reason"],
+    chosen = [(own["title"], md.params_text(own["params"]), own["n_trees"], score(own["temperature"], "number"), own["reason"],
                slot == records[CANDIDATES].get("recommended")) for slot, own in frozen.items()]
     gates = []
     for row in records.get(TRAINING, {}).get("gates", {}).get("checks", []):

@@ -789,7 +789,7 @@ def test_partial_dependence_is_the_mean_score_when_all_runs_get_one_value(explai
             proba = tm.with_temperature(saved["model"].predict_proba(moved), saved["temperature"])
             assert curve["score"][i] == pytest.approx(mm.expected_score(proba).mean())
     steep = next(curve for curve in results["partial_dependence"]["candidate_3"] if curve["variable"] == "slope_p90_deg")
-    assert steep["score"] == sorted(steep["score"])             # F5 never rates a steeper run easier
+    assert steep["score"] == sorted(steep["score"])             # the expected score of F5 never falls on a steeper run
 
 
 def test_partial_dependence_of_predictors_with_gaps_zeros_and_categories(explained):

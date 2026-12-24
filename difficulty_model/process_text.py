@@ -697,10 +697,10 @@ STEPS: tuple[Step, ...] = (
                   Setting("INDICATOR_ZERO_SHARE", "model_config"), Setting("SPLINE_SETTINGS", "model_config")),
         more=(
             ("Numbers", "Values beyond the percentiles {model_config.CLIP_PERCENTILES} are moved to them; the tables call these "
-             "the caps. A gap gets the middle value of the other runs. A number that is never negative and has a skewness over "
-             "{model_config.LOG_SKEW} is replaced by `log(1 + x)`, so that a few very long runs do not outweigh all others. "
-             "Percentages become shares between zero and one. In the end every column is shifted and stretched to a mean of zero "
-             "and a standard deviation of one, so that the weights can be compared."),
+             "the caps. A gap gets the middle value of the other runs. A number that is no percentage, is never negative and "
+             "has a skewness over {model_config.LOG_SKEW} is replaced by `log(1 + x)`, so that a few very long runs do not "
+             "outweigh all others. Percentages become shares between zero and one. In the end every column is shifted and "
+             "stretched to a mean of zero and a standard deviation of one, so that the weights can be compared."),
             ("Predictors that are mostly zero", "Some things are rare: most runs have no cliff near them. When a share of at "
              "least {model_config.INDICATOR_ZERO_SHARE} of the runs has zero, a linear model only sees whether the value is "
              "above zero. There is nothing to cap then, and a gap counts as not above zero."),
@@ -730,13 +730,14 @@ STEPS: tuple[Step, ...] = (
              "kinds they are drawn at random from the ranges in the table, but always the same ones. A setting that is drawn "
              "twice is tried once, so there can be fewer than planned. A quick run draws only a share of "
              "{model_config.QUICK_SEARCH_SHARE} of the planned number, also for F2."),
-            ("What F5 guarantees on steeper runs", "When one steepness predictor of a run grows and all others stay the same, "
-             "the probability that it is harder than a class never falls, whichever class that is. So the expected difficulty "
-             "never falls either: that is the mean of the classes, each counted by its probability. Both hold before a "
-             "temperature corrects the probabilities, and not always after it. The most probable class can still change to an "
-             "easier one. When a run becomes less likely to be easy and more likely to be intermediate, for example, "
-             "intermediate can overtake advanced. The other kinds usually learn from the runs that steeper is harder, but "
-             "nothing holds them to it."),
+            ("What F5 guarantees on steeper runs", "When one of the steepness predictors that the rule covers grows and all "
+             "others stay the same, the probability that the run is harder than a class never falls, whichever class that is. So "
+             "the expected difficulty never falls either: that is the mean of the classes, each counted by its probability. Both "
+             "hold before a temperature corrects the probabilities, and not always after it. The most probable class can still "
+             "change to an easier one. When a run becomes less likely to be easy and more likely to be intermediate, for "
+             "example, intermediate can overtake advanced. The rule covers these predictors, as far as the list for tree models "
+             "has them: {model_config.MONOTONE_UP}. The other steepness figures in the list for tree models have no such rule. "
+             "The other kinds of model usually learn from the runs that steeper is harder, but nothing holds them to it."),
             ("No class is impossible", "Some models can give a class a probability of exactly zero, for example a class that no "
              "tree has seen. If a run then turns out to be of that class, the model counts as infinitely wrong. So B1, B2, F1, "
              "F3 and F5 add {model_config.PROB_FLOOR} to the probability of every class and scale the sum back to one. The most "
@@ -770,7 +771,10 @@ STEPS: tuple[Step, ...] = (
                   Setting("QUICK_PARAMS", "model_config")),
         checks=("The dataset must have been cleaned with the settings and the code of today, or the training stops.",
                 "A setting that cannot be fitted in some fold is out, and a kind of model is out when all its settings are. When "
-                "not a single fit of a kind succeeds, the training stops, because that points to a mistake.",
+                "not a single fit of a kind succeeds, the training stops, because that points to a mistake. Fits of F1 that only "
+                "did not settle never stop it: F1 is then left out, and F2 takes its place among the candidates.",
+                "The training also stops when a baseline (B0, B1 or B2) has no score for a fold of the comparison, because every "
+                "candidate is compared with the baselines.",
                 "Every development run must have exactly one out-of-fold prediction of each saved model, and its probabilities "
                 "must add up to one.",
                 "The final fits of the ordered logits (F1, B1, B2) must have settled.",
@@ -1225,8 +1229,9 @@ WORDS: dict[str, str] = {
     "used_by_none": "none",
     "statuses_title": "What became of the runs",
     "rules_title": "The rules",
-    "rules_note": "They are applied in this order. Runs left are those with a rating on the scale that no rule has dropped so "
-                  "far. R11 counts the runs it dropped; those it kept have a flag in the next table.",
+    "rules_note": "They are applied in this order. Runs left are those with a rating on the scale that no rule has dropped, "
+                  "counted rule by rule. The first row shows all runs; unrated runs leave the count at {unrated} and freeride "
+                  "runs at {freeride}. R11 counts the runs it dropped; those it kept have a flag in the next table.",
     "doubts_title": "The flags",
     "doubts_note": "A flag changes nothing. It marks a run whose rating or terrain may be less certain, so that the results can "
                    "be looked at with and without such runs. Runs that were dropped have their flags too.",
@@ -1363,7 +1368,7 @@ WORDS: dict[str, str] = {
                  "model gives the probabilities of all classes.",
     "family:F5": "The same kind of trees, but a model of its own for every step of the scale: is the run harder than easy, "
                  "harder than intermediate, and so on. A step can't be more probable than the one below it; where it comes out "
-                 "so, it is lowered. When a steepness predictor grows, the answer may not fall.",
+                 "so, it is lowered. When one of the steepness predictors named below grows, the answer may not fall.",
     "family:F6": "A small neural network: layers of weighted sums with a bend in between, which can follow any curve. How long "
                  "it learns is one of its settings.",
     # the stages of train_models.py, and the runs each looks at
@@ -1485,6 +1490,6 @@ CHECKED: dict[str, str] = {
     "run_groups.py": "447c64418202264e1aedf08c66d4234a",
     "clean_dataset.py": "7b0ec4a7f82c5b5bf13da993060e51d9",
     "variable_analysis.py": "351c20a863bb1edec2dbd62852e40079",
-    "ordinal_models.py": "4ea1664123bf37c6829a574c81adf15b",
+    "ordinal_models.py": "384a73e15ebd49e2ac51017ee0ad0d7c",
     "train_models.py": "e19bdd5125d82d546d554330f856a890",
 }

@@ -713,6 +713,18 @@ def test_cleaning_page_shows_what_became_of_the_runs(quick_model_dir):
     assert next(row for row in rows if row and row[0] == "dropped")[-1] == "not recorded"    # by scripts nobody knows
 
 
+def test_cleaning_page_says_where_unrated_and_freeride_runs_leave_the_count(monkeypatch):
+    def note():
+        return words_of(pp.TABLES["cleaning"](STEP["cleaning"], {}))
+
+    [unrated] = [rule for rule, (_, what) in cd.RULES.items() if what == "no rating"]
+    [freeride] = [rule for rule, (_, what) in cd.RULES.items() if what.startswith("rated freeride")]
+    assert (f"The first row shows all runs; unrated runs leave the count at {unrated} and freeride runs at {freeride}." in note())
+    assert next(iter(cd.RULES.values()))[0] not in ("score_only", "drop")          # so the first rule takes no run out
+    monkeypatch.setattr(cd, "RULES", {{unrated: "R71", freeride: "R72"}.get(rule, rule): own for rule, own in cd.RULES.items()})
+    assert "unrated runs leave the count at R71 and freeride runs at R72." in note()                        # not typed
+
+
 def test_dataset_page_leads_from_rating_to_class(copy_of_quick):
     folder, rebuilt = copy_of_quick
     path = folder.parent / "difficulty_dataset.json"
@@ -731,6 +743,16 @@ def test_a_share_among_the_counts_is_a_percentage():
     assert values["Runs"] == pt.WORDS["not_recorded"]
     empty = {row["label"]: row["value"] for row in pp.fact_rows(STEP["dataset"], {})}
     assert set(empty.values()) == {pt.WORDS["not_recorded"]}
+
+
+@pytest.mark.parametrize("place", ["bytes", "groups.largest_share", "need_area_km2", "input_snapshot", "summary.gap.p50"])
+def test_a_count_that_is_null_is_not_recorded(place):
+    *parents, last = place.split(".")
+    record = {last: None}
+    for name in reversed(parents):
+        record = {name: record}
+    step = dataclasses.replace(STEP["dem"], facts=(("A count", place),))
+    assert pp.fact_rows(step, {"dem/manifest.json": record}) == [{"label": "A count", "value": "not recorded"}]
 
 
 def test_ratings_nobody_knows_are_not_put_right():
@@ -839,6 +861,8 @@ def test_transforms_page_says_what_is_done_and_why(quick_model_dir):
     capped = next(entry for entry in transforms if entry["upper_cap"] is not None)
     assert any(row[0] == capped["variable"] and row[3] == pp.format_value(capped["upper_cap"]) for row in rows)
     assert "raw values" in words_of(html)
+    assert (f"A number that is no percentage, is never negative and has a skewness over {mc.LOG_SKEW} is replaced by log(1 + x)"
+            in words_of(html))
 
 
 def test_model_pages_show_what_the_code_and_the_run_say(quick_model_dir):
@@ -871,11 +895,23 @@ def test_models_page_promises_no_more_about_steeper_runs_than_f5_keeps(quick_mod
     assert (mm.exceedance(steep[None]) >= mm.exceedance(gentle[None]) - 1e-12).all()
     assert steep @ np.arange(4) > gentle @ np.arange(4)
     assert (gentle.argmax(), steep.argmax()) == (2, 1)                                   # advanced becomes intermediate
-    text = words_of(text_of(process(quick_model_dir), "models"))
-    assert "What F5 guarantees on steeper runs" in text and "the probability that it is harder than a class never falls" in text
+    html = text_of(process(quick_model_dir), "models")
+    text = words_of(html)
+    assert "What F5 guarantees on steeper runs" in text
+    assert "When one of the steepness predictors that the rule covers grows" in text
+    assert "the probability that the run is harder than a class never falls" in text
     assert "the expected difficulty never falls either" in text and "before a temperature" in text
     assert "The most probable class can still change to an easier one" in text
     assert "never rated easier" not in text and "Steeper is never easier" not in text
+    assert f"The rule covers these predictors, as far as the list for tree models has them: {', '.join(mc.MONOTONE_UP)}." in text
+    assert "The other steepness figures in the list for tree models have no such rule." in text
+    [f5] = [row for row in rows_of(html) if row and row[0] == "F5" and row[2].startswith("The same kind of trees")]
+    assert "When one of the steepness predictors named below grows, the answer may not fall." in f5[2]
+
+
+def test_the_steepness_predictors_that_f5_is_held_to_are_not_typed(monkeypatch):
+    monkeypatch.setattr(mc, "MONOTONE_UP", ["one_deg", "other_deg"])
+    assert "as far as the list for tree models has them: one_deg, other_deg." in words_of(pp.step_html(STEP["models"], {}))
 
 
 def test_every_family_and_stage_and_gate_has_its_words(quick_model_dir):
@@ -900,6 +936,10 @@ def test_tuning_page_shows_the_stages_the_fits_and_what_is_simpler(quick_model_d
     for family, own in fits.groupby("family"):
         numbers = [(own["stage"] == "tune").sum(), (own["stage"] == "final").sum(), int(own["not_converged"].sum())]
         assert lines[family] == [f"{n:,}" for n in numbers], family
+    text = words_of(html)
+    assert "When not a single fit of a kind succeeds, the training stops" in text
+    assert "Fits of F1 that only did not settle never stop it: F1 is then left out, and F2 takes its place" in text
+    assert "The training also stops when a baseline (B0, B1 or B2) has no score for a fold of the comparison" in text
     order = {row[0]: row[2] for row in rows if len(row) == 3 and row[0] in mc.COMPLEXITY}
     assert order["F2"] == "C: smaller is simpler; l1_ratio: larger is simpler" and order["F1"] == "nothing to tune"
 
@@ -915,7 +955,8 @@ def test_candidates_page_shows_settings_gates_and_the_recommended_one(copy_of_qu
     chosen = [row for row in rows if len(row) == 6 and row[0] in name.values() and row[1] not in pp.words_for("gate")]
     assert [row[0] for row in chosen] == list(name.values())
     for row, c in zip(chosen, frozen["candidates"]):
-        assert row[1:4] == [md.params_text(c["params"]), pp.format_value(c["n_trees"]), pp.format_value(c["temperature"])]
+        assert row[1:3] == [md.params_text(c["params"]), pp.format_value(c["n_trees"])]
+        assert row[3] == (md.DASH if c["temperature"] is None else f"{c['temperature']:.3f}")
         assert row[4] == c["reason"]
         assert row[5] == ("yes" if c["slot"] == frozen["recommended"] else "no")
     [close] = [row for row in rows if len(row) == 5 and row[0] == name[frozen["recommended"]]]
@@ -957,6 +998,20 @@ def test_calibration_page_shows_the_errors_before_and_after(quick_model_dir):
         assert [name, f"{found['temperature']:.3f}", "yes" if found["used"] else "no"] in rows
         for measure, before in found["before"].items():
             assert [name, md.METRICS[measure][0], f"{before:.4f}", f"{found['after'][measure]:.4f}"] in rows
+
+
+def test_a_temperature_is_written_alike_on_both_pages(quick_model_dir):
+    records = pp.load_records(quick_model_dir, quick=True)
+    [slot] = [c["slot"] for c in records[pp.CANDIDATES]["candidates"] if c["temperature"] is not None]
+    frozen = [c | ({"temperature": 1.0834567} if c["slot"] == slot else {}) for c in records[pp.CANDIDATES]["candidates"]]
+    errors = records[pp.TRAINING]["calibration"]
+    errors = errors | {f"candidate_{slot}": errors[f"candidate_{slot}"] | {"temperature": 1.0834567, "used": True}}
+    records |= {pp.CANDIDATES: records[pp.CANDIDATES] | {"candidates": frozen},
+                pp.TRAINING: records[pp.TRAINING] | {"calibration": errors}}
+    title = pp.candidates_of(records)[slot]["title"]
+    shown = {key: next(row for row in rows_of(pp.TABLES[key](STEP[key], records)) if row and row[0] == title)
+             for key in ("candidates", "calibration")}
+    assert (shown["candidates"][3], shown["calibration"][1]) == ("1.083", "1.083")
 
 
 def test_calibration_figures_of_a_full_run_name_the_first_final_repeat(quick_model_dir):

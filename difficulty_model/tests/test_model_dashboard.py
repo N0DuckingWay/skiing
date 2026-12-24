@@ -1465,9 +1465,29 @@ def test_coefficients_and_odds_are_those_of_the_first_candidate_only(art):
                 for option in tabs["options"]] == [1, 0, 0]
 
 
-@pytest.mark.parametrize("family, promise", [("F5", True), ("F4", False), ("F2", False)])
-def test_only_f5_promises_that_steeper_is_never_easier(family, promise):
-    assert ("never rated easier" in md.FAMILY_TEXTS[family]) and ("no guarantee" in md.FAMILY_TEXTS[family]) != promise
+@pytest.mark.parametrize("family, promise", [("F5", True), ("F2", False), ("F3", False), ("F4", False), ("F6", False)])
+def test_only_f5_promises_anything_about_the_expected_difficulty(family, promise):
+    text = md.FAMILY_TEXTS[family]
+    assert "expected difficulty" in text and ("no guarantee that more steepness never lowers" in text) != promise
+    assert "rated easier" not in text                                       # no family keeps that
+
+
+def test_f5_promises_no_more_than_it_keeps(art):
+    text = md.FAMILY_TEXTS["F5"]
+    assert "the probability that the run is harder than a class never falls, so the expected difficulty never falls" in text
+    assert "before a temperature" in text and "most probable class can still change to an easier one" in text
+    assert set(re.findall(r"\b\w+_\w+\b", text)) == set(mc.MONOTONE_UP)       # the predictors that the rule covers, and no others
+    [point] = [text for text in step(section(art, "provenance"), "What the numbers do not show")["points"] if "F5" in text]
+    assert point == ("Only F5 guarantees that more steepness never lowers the expected difficulty, one such predictor at a time "
+                     "and before a temperature. Its rating can still become easier. The other families give no such guarantee.")
+
+
+def test_the_predictors_of_f5_say_which_of_them_the_rule_covers(art):
+    listed = md.predictors_table(art, {"slot": 3, "family": "F5"})
+    forms = dict(zip(texts(listed, "Predictor"), texts(listed, "Enters as")))
+    covered = art["feature_spec"]["tree"]["monotone"]
+    assert forms == {name: "as it is, held to the rule of F5" if name in covered else "as it is" for name in forms}
+    assert set(covered) < set(forms)
 
 
 # ---------------------------------------------------------------- calibration

@@ -141,19 +141,22 @@ STAGES = {  # stage of selection_log.csv -> (its name on the page, what it does)
     "pruning": ("Tree pruning", "the list for tree models loses what tells XGBoost no more than random numbers do."),
     tm.BACKWARD: ("Backward elimination", "the list of the ordered logit (F1) loses one predictor at a time, as long as that "
                                           f"hardly costs accuracy, down to {mc.MAX_LINEAR_PREDICTORS} at most.")}
-FAMILY_TEXTS = {  # how each family works, and what it promises about steeper runs
+FAMILY_TEXTS = {  # how each family works, and what it guarantees about the expected difficulty when steepness grows
     "F1": "One weighted sum of the predictors says how hard a run is, and three cuts on that scale separate the classes. Each "
           "weight can be read off, but the sum has to work equally at all three cuts.",
     "F2": "A weighted sum of the predictors for each class; the largest wins most of the probability. It does not know that the "
-          "classes have an order, so there is no guarantee that a steeper run is never rated easier.",
-    "F3": "The mean of many decision trees, each grown on a random part of the runs and predictors. There is no guarantee that a "
-          "steeper run is never rated easier.",
+          "classes have an order, so there is no guarantee that more steepness never lowers the expected difficulty.",
+    "F3": "The mean of many decision trees, each grown on a random part of the runs and predictors. There is no guarantee that "
+          "more steepness never lowers the expected difficulty.",
     "F4": "Many small decision trees, each correcting those before it. They find curves and combinations by themselves, but "
-          "there is no guarantee that a steeper run is never rated easier.",
-    "F5": "Three XGBoost models, one for each question \"harder than ..?\". They are held to one rule: when one steepness "
-          "predictor grows and all others stay the same, the run is never rated easier.",
+          "there is no guarantee that more steepness never lowers the expected difficulty.",
+    "F5": "Three XGBoost models, one for each question \"harder than ..?\". They are held to one rule: when one of the "
+          "steepness predictors the rule covers grows and all others stay the same, the probability that the run is harder than "
+          "a class never falls, so the expected difficulty never falls either. This holds before a temperature, and the most "
+          "probable class can still change to an easier one. The rule covers these predictors, where the model has them: "
+          f"{', '.join(mc.MONOTONE_UP)}.",
     "F6": "A small neural network: layers of weighted sums with a bend in between. It can follow any curve, but there is no "
-          "guarantee that a steeper run is never rated easier."}
+          "guarantee that more steepness never lowers the expected difficulty."}
 DIFFERENCE_RULE = ("Under one standard error no difference can be told; from one to two it is slight, and within what chance "
                    "could give.")       # how difference_text words a difference, for the charts and tables of such differences
 AREA_NOTE = ("Runs without a resort name go by the resort that most other runs of their group carry. A group in which no run has "
@@ -2750,7 +2753,7 @@ def predictors_table(art: dict, candidate: dict) -> dict:
         if column in entry["categorical"]:
             return "one column per value"
         if raw:
-            return "as it is" + (", may only make a run harder" if family == "F5" and column in entry["monotone"] else "")
+            return "as it is" + (", held to the rule of F5" if family == "F5" and column in entry["monotone"] else "")
         if column in entry["indicator"]:
             return "above 0 or not"
         if family == "F6":
@@ -4514,8 +4517,8 @@ def limits_part(art: dict) -> dict:
         "The local-context predictors use the terrain, but never the ratings, of all runs of a group, including those held out "
         "for the test. A resort must be mapped as a whole before its runs can be compared, and a prediction can change when runs "
         "are added.",
-        "Only F5 guarantees that a steeper run is never rated easier, one steepness predictor at a time. The other families give "
-        "no such guarantee.",
+        "Only F5 guarantees that more steepness never lowers the expected difficulty, one such predictor at a time and before a "
+        "temperature. Its rating can still become easier. The other families give no such guarantee.",
         "Snow, grooming on the day, moguls, ice and crowds are not in the data. The prediction is about the terrain.",
         "Tags for glades and grooming come from mappers; a run without the tag counts as not gladed or untagged.",
         "Development figures are slightly optimistic, because the predictors and the candidates were chosen on the same runs. "

@@ -10,7 +10,7 @@ feature_spec.json:
     F2  multinomial logit with an elastic-net penalty
     F3  random forest
     F4  XGBoost, one model for all classes
-    F5  XGBoost, one model per threshold, never easier on a steeper run
+    F5  XGBoost, one model per threshold, no threshold answer falls on a steeper run
     F6  neural network
 
 Every model is a scikit-learn Pipeline that takes the whole modeling dataset and picks its own
