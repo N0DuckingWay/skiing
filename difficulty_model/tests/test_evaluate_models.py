@@ -24,7 +24,7 @@ import model_metrics as mm  # noqa: E402
 import train_models as tm  # noqa: E402
 from conftest import CANDS, SPEC  # noqa: E402
 
-MODELS = ["candidate_1", "candidate_2", "candidate_3", "B0", "B1", "B2"]        # the models of every table with one part per model
+MODELS = ["candidate_1", "candidate_2", "candidate_3", "B0", "B1", "B2"]    # the models of every table with one part per model
 PROBA, RAW = [f"p{k}" for k in range(4)], [f"raw_p{k}" for k in range(4)]       # probability columns of the prediction files
 PREDICTION_COLUMNS = ["osm_key", "group_id", "y", "model", "test_set", *PROBA, *RAW]    # columns of test_predictions.csv
 CORE_KEYS = {"overall", "intervals", "per_class", "confusion", "deciles", "curves", "paired", "mcnemar", "agreement",
@@ -95,8 +95,8 @@ def test_an_opening_is_recorded_in_full(frozen):
     first = json.loads(p.read_text())
     returned = ev.open_test(p, data)
     stored = json.loads(p.read_text())
-    assert stored == first | {"openings": [{"candidates_md5": first["candidates_md5"], "opened_at": stored["openings"][0]["opened_at"],
-                                            "completed_at": None}]}
+    assert stored == first | {"openings": [{"candidates_md5": first["candidates_md5"],
+                                            "opened_at": stored["openings"][0]["opened_at"], "completed_at": None}]}
     assert returned == stored | {"test_evaluations": 1}
     ev.complete_opening(p)
     [opening] = openings(p)
@@ -146,7 +146,8 @@ def small():
     frame = pd.DataFrame({
         "osm_key": [f"w{i}" for i in range(7)], "feature_id": [f"f{i}" for i in range(7)], "group_id": list("aabbccd"),
         "status": ["model"] * 6 + ["score_only"], "split": ["dev", "dev", "test", "test_in", "test", "dev", np.nan],
-        "test_set": ["", "", "out", "in", "out", "", ""], "y": [0, 1, 2, 3, 0, 1, np.nan], **{f"q{k}": proba[:, k] for k in range(4)}})
+        "test_set": ["", "", "out", "in", "out", "", ""], "y": [0, 1, 2, 3, 0, 1, np.nan],
+        **{f"q{k}": proba[:, k] for k in range(4)}})
     return frame, {name: {"model": Fixed(), "temperature": 2.0 if name == "candidate_1" else None} for name in MODELS}
 
 
@@ -194,12 +195,28 @@ def test_checks_find_predictions_that_do_not_fit_the_dataset(small):
     assert ev.prediction_checks(good, frame) == []
     first = good.index == 0
     other_order = pd.concat([good.iloc[[1, 0]], good.iloc[2:]])
-    for broken, message in [(good[~first], "one prediction"), (good.assign(osm_key=good["osm_key"].mask(first, "w0")), "one prediction"),
+    for broken, message in [(good[~first], "one prediction"),
+                            (good.assign(osm_key=good["osm_key"].mask(first, "w0")), "one prediction"),
                             (good[good["model"] != "B2"], "B2"), (other_order, "same order"),
                             (good.assign(y=good["y"].mask(first, 3)), "ratings"), (good.assign(test_set="out"), "ratings"),
                             (good.assign(p1=good["p1"].mask(first)), "add up"), (good.assign(p1=good["p1"] + 0.1), "add up")]:
         failures = ev.prediction_checks(broken, frame)
         assert failures and any(message in failure for failure in failures), message
+
+
+def test_checks_name_every_model_that_no_longer_gives_the_stored_predictions(small):
+    frame, models = small
+    oof = pd.concat([frame.iloc[[0, 1, 5]][["osm_key"]].assign(model=name, **dict.fromkeys(PROBA, 0.25)) for name in MODELS])
+    stored, all_runs = ev.score_models(models, frame, frame["test_set"]), ev.all_runs_predictions(frame, models, oof)
+    assert ev.all_runs_checks(all_runs, stored, models, frame, changed=True) == []
+    for name in MODELS:                 # the baselines too, which are not in predictions_all_runs.csv
+        own = stored["model"] == name
+        other = stored.assign(p0=stored["p0"].mask(own, stored["p1"]), p1=stored["p1"].mask(own, stored["p0"]))
+        [failure] = ev.all_runs_checks(all_runs, other, models, frame, changed=False)
+        assert [m for m in MODELS if m in failure] == [name] and "Restore the model files" in failure
+        assert "model_config.py" not in failure
+        [failure] = ev.all_runs_checks(all_runs, other, models, frame, changed=True)
+        assert "model_config.py" in failure and "LOGIT_CLIP" in failure
 
 
 # ---------------------------------------------------------------- what is worked out from the predictions
@@ -228,7 +245,8 @@ def evaluated(predictions):
 
 def bootstrap_frame(draws=200, **models):
     """A bootstrap table with one row per draw and model, from the RPS of each model."""
-    return pd.concat([pd.DataFrame({"draw": range(draws), "model": name, "rps": rps}) for name, rps in models.items()], ignore_index=True)
+    return pd.concat([pd.DataFrame({"draw": range(draws), "model": name, "rps": rps}) for name, rps in models.items()],
+                     ignore_index=True)
 
 
 def test_paired_differences_use_shared_draws():
@@ -248,8 +266,18 @@ def test_paired_differences_give_p_values_and_correct_them():
     assert table.loc[("a", "c"), "p_value"] == pytest.approx(2 * 21 / 200)
     # b and c are equal in all draws but eleven.
     assert table.loc[("b", "c"), "p_value"] == pytest.approx(1)
-    assert table["p_holm"].tolist() == pytest.approx([3 * 0.1, 2 * 0.21, 1])         # Holm: the smallest times 3, the next times 2
+    assert table["p_holm"].tolist() == pytest.approx([3 * 0.1, 2 * 0.21, 1])     # Holm: the smallest times 3, the next times 2
     assert not table["distinguishable"].any()
+
+
+def test_p_values_are_corrected_within_each_metric():
+    """The other metrics must not make the comparisons of the RPS stricter."""
+    draws = bootstrap_frame(199, a=np.zeros(199), b=np.where(np.arange(199) < 9, 1.0, -1.0),
+                            c=np.where(np.arange(199) < 20, 1.0, -1.0))
+    alone = ev.paired_differences(draws, ["rps"])["p_holm"].tolist()
+    table = ev.paired_differences(draws.assign(ar=draws["rps"], qwk=draws["rps"]), ["rps", "ar", "qwk"])
+    assert alone == pytest.approx([0.3, 0.42, 1])
+    assert table["metric"].tolist() == ["rps"] * 3 + ["ar"] * 3 + ["qwk"] * 3 and table["p_holm"].tolist() == alone * 3
 
 
 def test_paired_differences_of_equal_models_and_missing_values():
@@ -265,7 +293,8 @@ def test_in_vs_out_compares_the_two_test_sets():
     rng = np.random.default_rng(0)
     draws = pd.DataFrame({"draw": np.tile(np.arange(300), 2), "test_set": np.repeat(["out", "in"], 300), "model": "m"})
     draws[list(mm.HEADLINE_METRICS)] = rng.normal(size=(600, len(mm.HEADLINE_METRICS)))
-    overall = {name: {"m": dict.fromkeys(mm.HEADLINE_METRICS, value) | {"mcc": 9}} for name, value in (("out", 0.6), ("in", 0.65))}
+    overall = {name: {"m": dict.fromkeys(mm.HEADLINE_METRICS, value) | {"mcc": 9}}
+               for name, value in (("out", 0.6), ("in", 0.65))}
     found = ev.in_vs_out(draws.sample(frac=1, random_state=0), overall)
     assert set(found) == {"m"} and set(found["m"]) == set(mm.HEADLINE_METRICS)
     row = found["m"]["accuracy"]
@@ -287,7 +316,8 @@ def test_evaluate_works_out_both_test_sets(predictions, evaluated):
             assert metrics["overall"][test_set][name] == pytest.approx(tm.plain(mm.all_metrics(y, proba)))
             assert metrics["confusion"][test_set][name] == mm.confusion(y, proba).tolist()
             support = [row["support"] for row in metrics["per_class"][test_set][name]]
-            assert support == np.bincount(y, minlength=4).tolist() == np.sum(metrics["confusion"][test_set][name], axis=1).tolist()
+            assert support == np.bincount(y, minlength=4).tolist()
+            assert support == np.sum(metrics["confusion"][test_set][name], axis=1).tolist()
             for metric in mm.HEADLINE_METRICS:
                 interval, value = metrics["intervals"][test_set][name][metric], metrics["overall"][test_set][name][metric]
                 assert interval["low"] <= value <= interval["high"]
@@ -296,12 +326,21 @@ def test_evaluate_works_out_both_test_sets(predictions, evaluated):
         assert {r["metric"] for r in metrics["paired"][test_set]} == set(mm.HEADLINE_METRICS)
 
 
+def test_paired_results_say_which_comparisons_count(evaluated):
+    metrics, _ = evaluated
+    for rows in metrics["paired"].values():
+        for _, own in pd.DataFrame(rows).groupby("metric"):         # Holm: the smallest of three times 3
+            assert len(own) == 3 and own["p_holm"].min() == pytest.approx(min(1, 3 * own["p_value"].min()))
+    assert "RPS" in metrics["notes"]["paired"] and "descriptive" in metrics["notes"]["paired"]
+
+
 def test_the_two_test_sets_are_drawn_independently(predictions, evaluated):
     """With one seed for both, a draw of one set would go with the like draw of the other, and in_vs_out would be off."""
     _, bootstrap = evaluated
     for test_set, rows in predictions.groupby("test_set"):
         own = rows[rows["model"] == "B1"]
-        expected = mm.group_bootstrap(own["y"].to_numpy(), {"B1": own[PROBA].to_numpy()}, own["group_id"], 60, mc.BOOTSTRAP_SEEDS[test_set])
+        expected = mm.group_bootstrap(own["y"].to_numpy(), {"B1": own[PROBA].to_numpy()}, own["group_id"], 60,
+                                      mc.BOOTSTRAP_SEEDS[test_set])
         assert bootstrap.query("test_set == @test_set and model == 'B1'")["ar"].tolist() == expected["ar"].tolist()
     assert mc.BOOTSTRAP_SEEDS["out"] != mc.BOOTSTRAP_SEEDS["in"]
 
@@ -329,12 +368,13 @@ def test_curves_have_a_point_list_per_threshold(predictions, evaluated):
 def test_mcnemar_counts_the_runs_only_one_model_got_right(predictions, evaluated):
     metrics, _ = evaluated
     rows = predictions[predictions["test_set"] == "out"]
-    right = {name: rows.loc[rows["model"] == name, PROBA].to_numpy().argmax(axis=1) == rows.loc[rows["model"] == name, "y"].to_numpy()
-             for name in MODELS[:3]}
+    by_model = {name: rows[rows["model"] == name] for name in MODELS[:3]}
+    right = {name: own[PROBA].to_numpy().argmax(axis=1) == own["y"].to_numpy() for name, own in by_model.items()}
     table = {(r["a"], r["b"]): r for r in metrics["mcnemar"]["out"]}
     assert set(table) == {("candidate_1", "candidate_2"), ("candidate_1", "candidate_3"), ("candidate_2", "candidate_3")}
     r, a, b = table[("candidate_1", "candidate_3")], right["candidate_1"], right["candidate_3"]
-    assert (r["both_right"], r["only_a_right"], r["only_b_right"], r["both_wrong"]) == ((a & b).sum(), (a & ~b).sum(), (~a & b).sum(), (~a & ~b).sum())
+    counts = tuple(r[key] for key in ("both_right", "only_a_right", "only_b_right", "both_wrong"))
+    assert counts == ((a & b).sum(), (a & ~b).sum(), (~a & b).sum(), (~a & ~b).sum())
     assert r["p_value"] == pytest.approx(binomtest(int((a & ~b).sum()), int((a != b).sum())).pvalue)
     assert "alike" in metrics["notes"]["mcnemar"]
 
@@ -365,7 +405,8 @@ def test_calibration_points_are_the_bins_behind_the_ece(predictions, evaluated):
         assert found["class_shares"]["predicted"] == pytest.approx(proba.mean(axis=0).tolist())
         assert found["class_shares"]["observed"] == pytest.approx((np.bincount(y, minlength=4) / len(y)).tolist())
     parts = metrics["calibration"]["out"]
-    assert parts["candidate_1"]["scaled"] != parts["candidate_1"]["raw"] and parts["candidate_2"]["scaled"] == parts["candidate_2"]["raw"]
+    assert parts["candidate_1"]["scaled"] != parts["candidate_1"]["raw"]
+    assert parts["candidate_2"]["scaled"] == parts["candidate_2"]["raw"]
 
 
 def test_rps_skill_says_what_it_is_compared_with(evaluated):
@@ -412,7 +453,8 @@ def test_quick_evaluation_uses_the_stand_ins_only(quick_model_dir, model_frame):
     allowed = model_frame[(model_frame["split"] == "dev") | (model_frame["status"] == "score_only")]
     assert kind.index.tolist() == allowed["osm_key"].tolist()
     assert (kind == "oof").tolist() == ((allowed["status"] == "model") & (stand_in[allowed.index] == "")).tolist()
-    bootstrap, metrics, frozen = pd.read_csv(q / "bootstrap.csv"), read_metrics(q), json.loads((q / "candidates.json").read_text())
+    bootstrap, metrics = pd.read_csv(q / "bootstrap.csv"), read_metrics(q)
+    frozen = json.loads((q / "candidates.json").read_text())
     assert bootstrap.groupby(["test_set", "model"])["draw"].nunique().eq(50).all() and metrics["quick"] is True
     assert metrics["candidates_md5"] == frozen["candidates_md5"] and metrics["rules_hash"] == ev.rules_hash()
     assert metrics["bootstrap"] == {"draws": 50, "seeds": mc.BOOTSTRAP_SEEDS} and metrics["config_hash"] == mc.config_hash()
@@ -447,7 +489,8 @@ def test_quick_evaluation_runs_again_only_when_needed(quick_copy, few_draws, mon
     ev.main([*argv, "--force", "--report"])
     assert contents(quick_copy) == before and "candidate_3" in capsys.readouterr().out and len(runs) == 1
     for count, (name, change) in enumerate([("bootstrap.csv", None), ("metrics.json", {"rules_hash": "other"}),
-                                            ("metrics.json", {"candidates_md5": "other"}), ("metrics.json", {"inputs": {}})], start=2):
+                                            ("metrics.json", {"candidates_md5": "other"}),
+                                            ("metrics.json", {"inputs": {}})], start=2):
         path = quick_copy / "model" / "quick" / name
         path.unlink() if change is None else edit_json(path, **change)
         ev.main(argv)
@@ -507,7 +550,8 @@ def test_final_test_scores_both_test_sets_once(trained, model_frame, caplog, cap
     ev.main([*argv, "--final-test"])
     [opening] = openings(model / "candidates.json")
     assert opening["completed_at"] and not list(model.glob("tmp_*"))
-    test, everything, metrics = mc.read_table(model / "test_predictions.csv"), mc.read_table(model / "predictions_all_runs.csv"), read_metrics(model)
+    test, everything = mc.read_table(model / "test_predictions.csv"), mc.read_table(model / "predictions_all_runs.csv")
+    metrics = read_metrics(model)
     for test_set, split in (("out", "test"), ("in", "test_in")):
         for _, own in test[test["test_set"] == test_set].groupby("model"):
             assert own["osm_key"].tolist() == model_frame.loc[model_frame["split"] == split, "osm_key"].tolist()
@@ -576,7 +620,8 @@ def test_other_candidates_need_a_look_of_their_own(trained):
     ev.main(argv)
     assert len(openings(model / "candidates.json")) == 2 and path.read_bytes() == scored
     path.write_text("left by other candidates")
-    edit_json(model / "candidates.json", openings=[*frozen["openings"], {"candidates_md5": "other", "opened_at": "2027-01-01", "completed_at": None}])
+    unfinished = {"candidates_md5": "other", "opened_at": "2027-01-01", "completed_at": None}
+    edit_json(model / "candidates.json", openings=[*frozen["openings"], unfinished])
     edit_json(model / "metrics.json", rules_hash="other")
     ev.main(argv)
     assert len(openings(model / "candidates.json")) == 3 and path.read_bytes() == scored
@@ -601,7 +646,8 @@ def assert_refused(data_dir, message, capsys):
 
 @pytest.mark.parametrize("opened", [False, True])
 @pytest.mark.parametrize("change, message", [("data", "modeling data changed"), ("spec", "not all from the training"),
-                                             ("development", "not all from the training")])
+                                             ("development", "not all from the training"),
+                                             ("models", "the model files are not those of this training")])
 def test_final_test_refuses_what_was_not_frozen(trained, opened, change, message, capsys):
     model = trained / "model"
     if opened:
@@ -611,9 +657,12 @@ def test_final_test_refuses_what_was_not_frozen(trained, opened, change, message
         mc.read_table(model / tm.DATA_NAME).assign(length_m=1.0).to_csv(model / tm.DATA_NAME, index=False)
     elif change == "spec":
         edit_json(model / "feature_spec.json", tree=SPEC["tree"])
+    elif change == "models":
+        shutil.copy(model / "models" / "candidate_2.joblib", model / "models" / "candidate_1.joblib")
     else:                                       # models of a training that stopped before the freeze
         edit_json(model / "development.json", candidates_md5="other")
     assert_refused(trained, message, capsys)
+    assert len(openings(model / "candidates.json")) == opened           # no look, or no other than the one before
 
 
 @pytest.mark.parametrize("state", ["never opened", "crashed while scoring", "predictions lost"])
@@ -669,19 +718,43 @@ def test_final_test_stops_before_writing_predictions_that_fail_the_checks(traine
     assert openings(trained / "model" / "candidates.json")[0]["completed_at"] is None
 
 
-def test_final_test_notices_models_that_did_not_make_the_stored_predictions(trained, capsys):
+@pytest.mark.parametrize("name, file", [("candidate_1", "candidate_1.joblib"), ("B1", "baseline_B1.joblib")])
+def test_final_test_notices_models_that_did_not_make_the_stored_predictions(trained, name, file, capsys):
+    """A training with --refreeze can choose the same candidates again and still leave another model, like an edited B1."""
     model, argv = trained / "model", ["--data-dir", str(trained), "--jobs", "1", "--final-test"]
     ev.main(argv)
     edit_json(model / "metrics.json", rules_hash="other")
-    shutil.copy(model / "models" / "candidate_2.joblib", model / "models" / "candidate_1.joblib")
+    shutil.copy(model / "models" / "candidate_2.joblib", model / "models" / file)
+    edit_json(model / "development.json", model_md5=tm.model_md5(model))
     before = contents(trained)
     with pytest.raises(SystemExit, match="[Ss]elf-checks failed"):
         ev.main(argv)
-    assert "candidate_1" in capsys.readouterr().out and contents(trained) == before
+    text = capsys.readouterr().out
+    assert f"the models now give the test runs: {name}." in text and "Restore the model files" in text
+    assert "LOGIT_CLIP" not in text
+    assert contents(trained) == before
 
 
-@pytest.mark.parametrize("name, script", [("difficulty_model_data.csv", "clean_dataset.py"), ("candidates.json", "train_models.py"),
-                                          ("oof_predictions.csv", "train_models.py"), ("models/baseline_B2.joblib", "train_models.py")])
+def test_final_test_names_a_changed_setting_that_can_change_the_predictions(trained, monkeypatch, capsys):
+    """LOGIT_CLIP is used when a temperature is applied, so it reaches the predictions of the frozen candidates."""
+    model, argv = trained / "model", ["--data-dir", str(trained), "--jobs", "1", "--final-test"]
+    ev.main(argv)
+    frozen = json.loads((model / "candidates.json").read_text())
+    scaled = [f"candidate_{c['slot']}" for c in frozen["candidates"] if c["temperature"]]
+    assert scaled                               # or this test would check nothing
+    monkeypatch.setattr(mc, "LOGIT_CLIP", 0.1)
+    before = contents(trained)
+    with pytest.raises(SystemExit, match="[Ss]elf-checks failed"):
+        ev.main(argv)
+    text = capsys.readouterr().out
+    assert f"the models now give the test runs: {', '.join(scaled)}." in text and "LOGIT_CLIP" in text
+    assert contents(trained) == before
+
+
+@pytest.mark.parametrize("name, script", [("difficulty_model_data.csv", "clean_dataset.py"),
+                                          ("candidates.json", "train_models.py"),
+                                          ("oof_predictions.csv", "train_models.py"),
+                                          ("models/baseline_B2.joblib", "train_models.py")])
 def test_main_needs_the_results_of_the_training(trained, name, script):
     (trained / "model" / name).unlink()
     with pytest.raises(SystemExit, match=f"Run difficulty_model/{script}"):

@@ -4,6 +4,7 @@ tuning, and a whole quick run from the command line.
 Run with:  python -m pytest difficulty_model/tests
 """
 
+import hashlib
 import json
 import logging
 import math
@@ -45,8 +46,8 @@ MODEL_FILES = ["candidate_1.joblib", "candidate_2.joblib", "candidate_3.joblib",
 DEVELOPMENT_KEYS = {
     "leaderboard", "pair_diff", "gates", "block_ablation", "permutation_importance", "transforms", "proportional_odds",
     "coefficient_stability", "selection_stability", "learning_curves", "calibration", "in_resort_cv", "covariate_shift_auc",
-    "train_metrics", "converged", "recommended", "splits", "versions", "rules_hash", "script_md5",
-    "inputs"}       # what development.json must hold
+    "train_metrics", "converged", "recommended", "splits", "versions", "rules_hash", "script_md5", "inputs",
+    "model_md5"}        # what development.json must hold
 
 
 @pytest.fixture(scope="module")
@@ -1154,7 +1155,28 @@ def test_leaderboard_counts_fits_that_did_not_settle_and_keeps_the_setting():
     rows["not_converged"] = (own & (rows["fold"] < 2) | (rows["setting_id"] == tm.setting_name("F2", other))).astype(int)
     board = tm.compare_families(rows, SPEC)[0].set_index("family")
     assert board.loc["F2", ["setting_id", "valid"]].tolist() == [tm.setting_name("F2", chosen), True]
-    assert board.loc[["F2", "F1"], "not_converged"].tolist() == [4, 0] and math.isnan(board.loc["F3", "not_converged"])
+    assert board.loc[["F2", "F1"], "not_converged"].tolist() == [4, 0] and pd.isna(board.loc["F3", "not_converged"])
+
+
+def test_leaderboard_also_counts_for_families_that_are_not_valid_and_in_whole_numbers(capsys):
+    """F1 did not settle in two folds, F5 raised an error in two, and no setting of F4 got through the tuning."""
+    failed = np.where(np.arange(5) == 2, np.nan, 0)
+    rows = final_rows([("F1", {}, failed), ("F2", {"C": 1, "l1_ratio": 0}, 0),
+                       ("F5", {"max_depth": 2, "min_child_weight": 1, "reg_lambda": 1, "gamma": 0}, failed)])
+    counts = {("F1", True): 1, ("F5", True): pd.NA}
+    rows["not_converged"] = pd.array([counts.get(key, 0) for key in zip(rows["family"], rows["rps"].isna())], dtype="Int64")
+    board, _ = tm.compare_families(rows, SPEC)
+    count = board.set_index("family")["not_converged"]
+    assert not board.set_index("family").loc[["F1", "F5"], "valid"].any()
+    assert count.dtype == "Int64" and count[["F1", "F2", "F5"]].tolist() == [2, 0, 0] and count[["F4"]].isna().all()
+
+    stored = json.loads(json.dumps(tm.records(board)))
+    found = {row["family"]: row["not_converged"] for row in stored}
+    assert (found["F1"], found["F4"]) == (2, None) and isinstance(found["F1"], int)
+    tm.print_summary({"leaderboard": stored, "gates": {"checks": [], "info": []}, "covariate_shift_auc": None,
+                      "recommended": 1}, [])
+    lines = {line.split()[0]: line for line in capsys.readouterr().out.splitlines()}
+    assert "2" in lines["F1"].split() and "2.0000" not in lines["F1"] and "<NA>" not in lines["F4"]
 
 
 def test_leaderboard_leaves_out_families_that_failed(caplog):
@@ -1211,6 +1233,50 @@ def test_training_goes_on_when_some_fits_of_a_family_succeed():
     with pytest.raises(SystemExit, match="F1.*no luck") as stopped:         # F1 has no tuning: its final folds are all there is
         tm.stop_on_failed_fits(never)
     assert "F4" not in stopped.value.code
+
+
+def test_f1_that_does_not_converge_never_stops_the_training():
+    """A fit that raised an error is another matter: when that happens in every fold, there is a mistake somewhere."""
+    rows = final_rows([("F1", {}, np.nan), ("F2", {"C": 1, "l1_ratio": 0}, 0), ("B1", {}, 0)])
+    f1 = rows["family"] == "F1"
+    unsettled = rows.assign(not_converged=f1.astype("Int64"), failure=np.where(f1, "it did not converge", ""))
+    assert tm.stop_on_failed_fits(unsettled) is None
+    first = rows.index == rows.index[f1][0]
+    mixed = unsettled.assign(not_converged=unsettled["not_converged"].mask(first),
+                             failure=unsettled["failure"].mask(first, "no luck"))
+    assert tm.stop_on_failed_fits(mixed) is None
+    raised = unsettled.assign(not_converged=unsettled["not_converged"].mask(f1), failure=np.where(f1, "no luck", ""))
+    with pytest.raises(SystemExit, match="F1 could not be fitted a single time.*no luck"):
+        tm.stop_on_failed_fits(raised)
+
+
+def test_a_baseline_that_does_not_converge_stops_the_training():
+    rows = final_rows([("F1", {}, 0), ("B1", {}, np.where(np.arange(5) == 2, np.nan, 0))])
+    failed = rows["rps"].isna()
+    rows = rows.assign(not_converged=failed.astype("Int64"), failure=np.where(failed, "it did not converge", ""))
+    with pytest.raises(SystemExit, match="baseline B1.*repeat 2, fold 2.*did not converge"):
+        tm.stop_on_failed_fits(rows)
+
+
+def test_f2_takes_slot_1_when_f1_never_converges(dev, monkeypatch):
+    boosted = {"max_depth": 2, "min_child_weight": 1, "reg_lambda": 1, "gamma": 0}
+    rows = final_rows([("F1", {}, np.nan), ("F2", {"C": 1, "l1_ratio": 0}, 0.01), ("F4", boosted, 0), ("F5", boosted, 0.02),
+                       *((baseline, {}, 0.1) for baseline in ("B0", "B1", "B2"))])
+    f1 = rows["family"] == "F1"
+    rows = rows.assign(not_converged=f1.astype("Int64"), failure=np.where(f1, "it did not converge", ""))
+    monkeypatch.setattr(tm, "build_feature_spec", lambda *args: (SPEC, {}))
+    monkeypatch.setattr(tm, "tune", lambda *args: rows[rows["family"].isin(["F2", "F4", "F5"])])
+    monkeypatch.setattr(tm, "score_finalists", lambda *args: (rows, {}))
+    choose, chosen = tm.choose_candidates, []
+
+    def choose_and_stop(*args, **kwargs):
+        chosen.extend(choose(*args, **kwargs))
+        raise SystemExit("far enough")
+
+    monkeypatch.setattr(tm, "choose_candidates", choose_and_stop)
+    with pytest.raises(SystemExit, match="far enough"):
+        tm.develop(dev, dev[:0], jobs=1, quick=False)
+    assert [c["family"] for c in chosen] == ["F2", "F4", "F5"] and "F1 has no valid score" in chosen[0]["reason"]
 
 
 def test_training_stops_after_stage_7_when_a_baseline_failed(dev, short_search, monkeypatch, caplog):
@@ -1505,6 +1571,12 @@ def test_saved_models_are_the_frozen_candidates(quick_model_dir, model_frame):
         assert set(development["train_metrics"][name]) == set(mm.METRIC_KEYS) and development["train_metrics"][name]["n"] == len(train)
 
 
+def test_development_json_holds_the_md5_of_every_model_file(quick_model_dir):
+    q = quick_model_dir / "model" / "quick"
+    development, _ = read_results(q)
+    assert development["model_md5"] == {name: hashlib.md5((q / "models" / name).read_bytes()).hexdigest() for name in MODEL_FILES}
+
+
 def test_development_figures_are_complete(quick_model_dir):
     development, frozen = read_results(quick_model_dir / "model" / "quick")
     leaders = pd.DataFrame(development["leaderboard"]).set_index("family")
@@ -1590,7 +1662,8 @@ def test_report_prints_the_stored_summary(finished, no_training, capsys):
         assert check["gate"] in text
 
 
-@pytest.mark.parametrize("change", ["data", "cleaning", "code", "force", "missing model", "missing candidates", "other candidates"])
+@pytest.mark.parametrize("change", ["data", "cleaning", "code", "force", "missing model", "other model", "missing candidates",
+                                    "other candidates"])
 def test_main_trains_when_something_changed(finished, no_training, change):
     model = finished / "model"
     if change == "data":
@@ -1601,6 +1674,8 @@ def test_main_trains_when_something_changed(finished, no_training, change):
         edit_json(model / "development.json", rules_hash="other")
     elif change == "missing model":
         (model / "models" / "candidate_2.joblib").unlink()
+    elif change == "other model":               # evaluate_models.py refuses such a file and says to train again
+        shutil.copy(model / "models" / "candidate_2.joblib", model / "models" / "candidate_1.joblib")
     elif change == "missing candidates":
         (model / "candidates.json").unlink()
     elif change == "other candidates":          # a run that stopped between development.json and the freeze
@@ -1669,7 +1744,8 @@ def results(quick_model_dir):
     """What the training of the quick run returned, put together again from its files. Change only a copy."""
     q = quick_model_dir / "model" / "quick"
     development, frozen = read_results(q)
-    kept = set(development) - {"splits", "versions", "rules_hash", "rules", "script_md5", "inputs", "candidates_md5", "quick", "started", "finished"}
+    kept = set(development) - {"splits", "versions", "rules_hash", "rules", "script_md5", "inputs", "candidates_md5", "quick",
+                               "started", "finished", "model_md5"}
     tables = {name: pd.read_csv(q / f"{name}.csv", index_col=0 if name == "correlation" else None) for name in ("variable_analysis", "correlation", "selection_log")}
     return {"spec": json.loads((q / "feature_spec.json").read_text()), "cv_results": pd.read_csv(q / "cv_results.csv"),
             "tables": tables | {name: json.loads((q / f"{name}.json").read_text()) for name in ("binning", "binning_base")},

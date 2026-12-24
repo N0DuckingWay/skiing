@@ -86,7 +86,8 @@ NOTES = {  # what a reader of metrics.json must know about some figures
                  "the development runs, so it scores slightly under 0.",
     "mcnemar": "Counts the runs as independent, but runs of one resort are alike, so these p-values are too small. The "
                "comparison to go by is paired, which draws whole groups.",
-    "paired": "p_holm is corrected for all pairs and metrics of one test set together.",
+    "paired": "The models were chosen by their RPS, so its three comparisons are the ones that count. Those of the other "
+              "metrics are descriptive. p_holm is corrected for the three pairs of candidates, within each metric and test set.",
 }
 
 
@@ -132,20 +133,24 @@ def freeze_problem(frozen: dict, data_path: Path, stored: bool) -> str:
 def training_problem(folder: Path, frozen: dict) -> str:
     """Find out whether the files of the model folder come from different trainings.
 
-    That happens when a training stopped while it wrote its files, or when a file was edited.
+    That happens when a training stopped while it wrote its files, or when a file was edited or replaced.
+    It must be known before the test sets are opened, because a look at them can't be taken back.
 
     Args:
-        folder: The model folder.
+        folder: The model folder, with the files of all models.
         frozen: The content of candidates.json.
 
     Returns:
-        What is wrong, or "" if candidates.json, feature_spec.json and development.json belong together.
+        What is wrong, or "" if candidates.json, feature_spec.json, development.json and the model files
+        (by their md5 in development.json) belong together.
     """
     spec, development = (read_json(folder / name) for name in ("feature_spec.json", "development.json"))
     md5 = tm.candidates_md5(frozen["candidates"], spec, frozen["config_hash"], frozen["data_signature"])
-    if md5 == frozen["candidates_md5"] == development.get("candidates_md5"):
-        return ""
-    return f"the files in {folder} are not all from the training that froze the candidates"
+    if not md5 == frozen["candidates_md5"] == development.get("candidates_md5"):
+        return f"the files in {folder} are not all from the training that froze the candidates"
+    if development.get("model_md5") != tm.model_md5(folder):
+        return "the model files are not those of this training"
+    return ""
 
 
 def refusal(problem: str, frozen: dict, training: str = "train_models.py") -> str:
@@ -329,6 +334,10 @@ def paired_differences(bootstrap: pd.DataFrame, metrics: list[str]) -> pd.DataFr
     Which groups are drawn moves the metrics of all models up or down together. The difference within
     each draw leaves that out.
 
+    The models were chosen by their RPS, so its comparisons are the ones that count; those of the other
+    metrics are descriptive. That is why Holm's correction is made within each metric: the others (of which
+    mse_score and rmse_score are nearly the same test) must not make the comparisons of the RPS stricter.
+
     Args:
         bootstrap: The draws of one test set (model_metrics.group_bootstrap), for the models to compare.
         metrics: The metrics to compare them by.
@@ -337,9 +346,9 @@ def paired_differences(bootstrap: pd.DataFrame, metrics: list[str]) -> pd.DataFr
         One row per metric and pair of models: a, b, metric, mean_diff (metric of a less that of b, mean
         over the draws), low and high (its 95% interval), p_value (two-sided: twice the share of the
         draws in which the difference is 0 or has the rarer sign, counting one more draw than there
-        are, so it is never 0), p_holm (the same after Holm's correction for the number of rows) and
-        distinguishable (whether the interval leaves out 0). Draws in which a metric is missing are
-        skipped; if that is all of them, the figures are missing too.
+        are, so it is never 0), p_holm (the same after Holm's correction for the number of pairs, within
+        the metric) and distinguishable (whether the interval leaves out 0). Draws in which a metric is
+        missing are skipped; if that is all of them, the figures are missing too.
     """
     by_model = {name: own.set_index("draw")[metrics] for name, own in bootstrap.groupby("model", sort=False)}
     rows = []
@@ -351,9 +360,8 @@ def paired_differences(bootstrap: pd.DataFrame, metrics: list[str]) -> pd.DataFr
                      "p_value": min(1.0, 2 * (rarer + 1) / (len(diffs) + 1)) if len(diffs) else math.nan,
                      "p_holm": math.nan, "distinguishable": bool(low > 0 or high < 0)})
     table = pd.DataFrame(rows)
-    known = table["p_value"].notna()
-    if known.any():
-        table.loc[known, "p_holm"] = multipletests(table.loc[known, "p_value"], method="holm")[1]
+    for _, p_values in table["p_value"].dropna().groupby(table["metric"]):
+        table.loc[p_values.index, "p_holm"] = multipletests(p_values, method="holm")[1]
     return table
 
 
@@ -476,8 +484,8 @@ def reliability_points(y_binary: np.ndarray, p: np.ndarray) -> list[dict]:
         yes). The bins are those of the calibration error (model_metrics.ece).
     """
     bins = np.searchsorted(mm.bin_edges(p, mc.QUANTILE_BINS), p)
-    points = pd.DataFrame({"p": p, "yes": y_binary}).groupby(bins).agg(n=("p", "size"), mean_p=("p", "mean"), observed=("yes", "mean"))
-    return tm.records(points)
+    points = pd.DataFrame({"p": p, "yes": y_binary}).groupby(bins)
+    return tm.records(points.agg(n=("p", "size"), mean_p=("p", "mean"), observed=("yes", "mean")))
 
 
 def calibration_facts(y: np.ndarray, proba: np.ndarray) -> dict:
@@ -671,28 +679,41 @@ def prediction_checks(predictions: pd.DataFrame, frame: pd.DataFrame) -> list[st
             fails.append("the ratings or test sets of some runs are not those of the dataset")
     bad = ~np.isclose(predictions[PROBA].sum(axis=1, skipna=False), 1)
     if bad.any():
-        fails.append(f"{bad.sum():,} predictions are missing or don't add up to 1, e.g. for {predictions['osm_key'].iloc[bad.argmax()]}")
+        fails.append(f"{bad.sum():,} predictions are missing or don't add up to 1, e.g. for "
+                     f"{predictions['osm_key'].iloc[bad.argmax()]}")
     return fails
 
 
-def all_runs_checks(all_runs: pd.DataFrame, predictions: pd.DataFrame) -> list[str]:
-    """Check that the models at hand are those that made the predictions of the test runs.
+def all_runs_checks(all_runs: pd.DataFrame, predictions: pd.DataFrame, models: dict[str, dict], frame: pd.DataFrame,
+                    changed: bool) -> list[str]:
+    """Check that the models at hand, baselines included, are those that made the predictions of the test runs.
 
     Args:
-        all_runs: The table of predictions_all_runs.csv.
+        all_runs: The table of predictions_all_runs.csv. It says what the candidates give the test runs now.
         predictions: The table of test_predictions.csv.
+        models: What load_models returned, for the baselines, which are not in all_runs.
+        frame: The runs, with the predictors of the baselines.
+        changed: Whether model_config.py changed since the freeze (other_settings). The message then names that
+            as a possible cause.
 
     Returns:
-        Failure messages (empty if all is well).
+        Failure messages (empty if all is well): one that names the models that differ, and says what to do.
     """
-    by_run = all_runs.set_index("osm_key")
-    fails = []
-    for name in CANDIDATES:
-        own = predictions[predictions["model"] == name]
-        now = by_run.loc[own["osm_key"], [f"{name}_{column}" for column in PROBA]]
+    by_run, runs, odd = all_runs.set_index("osm_key"), frame.set_index("osm_key"), []
+    for name in tm.MODEL_NAMES:
+        own, saved = predictions[predictions["model"] == name], models[name]
+        if name in CANDIDATES:
+            now = by_run.loc[own["osm_key"], [f"{name}_{column}" for column in PROBA]]
+        else:
+            now = tm.with_temperature(tm.class_probabilities(saved["model"], runs.loc[own["osm_key"]]), saved["temperature"])
         if not np.allclose(now, own[PROBA], atol=1e-6):
-            fails.append(f"{name} no longer gives the test runs the probabilities in {PREDICTIONS_NAME}")
-    return fails
+            odd.append(name)
+    if not odd:
+        return []
+    return [f"{PREDICTIONS_NAME} does not hold the probabilities that the models now give the test runs: {', '.join(odd)}. "
+            "Restore the model files or the setting that changed."
+            + (" model_config.py changed since the candidates were frozen, and a setting such as LOGIT_CLIP, which is used "
+               "when a temperature is applied, can be the cause." if changed else "")]
 
 
 def stop_on_failures(failures: list[str]) -> None:
@@ -757,7 +778,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--report", action="store_true", help="print the summary; write nothing and never open the test sets")
     ap.add_argument("--jobs", type=int, default=mc.JOBS, help=f"number of parallel threads (default: {mc.JOBS})")
     ap.add_argument("--final-test", action="store_true", help="open the test sets, once the candidates are final")
-    ap.add_argument("--quick", action="store_true", help="only show that the script works, on the results of train_models.py --quick")
+    ap.add_argument("--quick", action="store_true",
+                    help="only show that the script works, on the results of train_models.py --quick")
     args = ap.parse_args(argv)
     if args.quick and args.final_test:
         ap.error("--quick never opens the test sets, so it can't go with --final-test")
@@ -765,7 +787,8 @@ def main(argv: list[str] | None = None) -> None:
 
     data_dir = args.data_dir.resolve()
     folder, data_path = mc.model_dir(data_dir, args.quick), mc.model_dir(data_dir) / tm.DATA_NAME
-    trained = ("candidates.json", "feature_spec.json", "development.json", "oof_predictions.csv", *map(tm.model_file, tm.MODEL_NAMES))
+    trained = ("candidates.json", "feature_spec.json", "development.json", "oof_predictions.csv",
+               *map(tm.model_file, tm.MODEL_NAMES))
     training = f"train_models.py{' --quick' if args.quick else ''}"
     for f, step in ((data_path, "clean_dataset.py"), *((folder / name, training) for name in trained)):
         if not f.exists():
@@ -808,7 +831,7 @@ def main(argv: list[str] | None = None) -> None:
         predictions = mc.read_table(predictions_path)       # as a later run finds them, so that it gets the same results
 
     all_runs = all_runs_predictions(runs, models, oof)
-    stop_on_failures(all_runs_checks(all_runs, predictions))
+    stop_on_failures(all_runs_checks(all_runs, predictions, models, runs, other_settings(frozen)))
     draws = mc.QUICK_BOOTSTRAP_DRAWS if args.quick else mc.BOOTSTRAP_DRAWS
     log.info("%d test runs scored; working out the results (%d bootstrap draws)", (runs["test_set"] != "").sum(), draws)
     metrics, bootstrap = evaluate(predictions, draws, args.jobs)

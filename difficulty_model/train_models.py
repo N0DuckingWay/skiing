@@ -1029,7 +1029,8 @@ def refine_linear(spec: dict, data: pd.DataFrame, splines: bool = True) -> tuple
         cost = f"(RPS {shown(before)} -> {shown(rps)})"
         if rps > limit and not forced:
             needed.add(name)
-            note(BACKWARD, name, "kept", f"{why}, but without it the RPS would be above the limit of {limit:.4f} {cost}", tried, rps)
+            note(BACKWARD, name, "kept", f"{why}, but without it the RPS would be above the limit of {limit:.4f} {cost}",
+                 tried, rps)
             continue
         note(BACKWARD, name, "dropped", f"{why} {cost}", tried, rps)
         if forced or math.isinf(limit):
@@ -1102,7 +1103,8 @@ def stability(spec: dict, data: pd.DataFrame, joined: Collection[str]) -> tuple[
     variable = [predictor_of(name, entry["columns"]) for name in each.index]
     coefficients = pd.concat([
         pd.DataFrame({"variable": variable, "column": each.index,
-                      "expected_sign": [0 if c in entry["spline"] else mc.EXPECTED_SIGN.get(c, 0) for c in variable]}, index=each.index),
+                      "expected_sign": [0 if c in entry["spline"] else mc.EXPECTED_SIGN.get(c, 0) for c in variable]},
+                     index=each.index),
         each.add_prefix("coef_fold_"),
         pd.DataFrame({"coef_mean": each.mean(axis=1), "coef_sd": each.std(axis=1), "positive_folds": (each > 0).sum(axis=1),
                       "n_folds": each.notna().sum(axis=1)})], axis=1)
@@ -1136,7 +1138,8 @@ def transforms_table(spec: dict, data: pd.DataFrame) -> pd.DataFrame:
             caps = {}
             if isinstance(steps[0], om.Clipper):
                 words = ["extreme values capped", "gaps filled with the median", *words]
-                caps = {c: {"lower_cap": low, "upper_cap": high} for c, low, high in zip(columns, steps[0].lower_, steps[0].upper_)}
+                caps = {c: {"lower_cap": low, "upper_cap": high}
+                        for c, low, high in zip(columns, steps[0].lower_, steps[0].upper_)}
             found |= {c: caps.get(c, {}) | {"steps": ", ".join(words)} for c in columns}
         rows += [{"list": name, "variable": c} | found[c] for c in entry["columns"]]
     return pd.DataFrame(rows, columns=["list", "variable", "lower_cap", "upper_cap", "steps"])
@@ -1161,7 +1164,8 @@ def describe_variables(spec: dict, data: pd.DataFrame, selection: pd.DataFrame) 
     for facts in (va.univariate_table(data, y, mc.ALLOWLIST), va.bivariate_table(data, y, mc.ALLOWLIST)):
         table = table.merge(facts, on="variable", validate="one_to_one")
     by_list = {name: rows.groupby("variable") for name, rows in selection.groupby("list")}
-    for column, name, figure in (("cluster_tree", "tree", "cluster"), ("cluster_linear", "linear", "cluster"), ("vif", "linear", "vif")):
+    for column, name, figure in (("cluster_tree", "tree", "cluster"), ("cluster_linear", "linear", "cluster"),
+                                 ("vif", "linear", "vif")):
         table[column] = table["variable"].map(by_list[name][figure].last())             # the last one that is not missing
     dropped = selection[selection["decision"] == "dropped"].set_index("variable")
     for name, entry in spec.items():
@@ -1216,8 +1220,8 @@ def build_feature_spec(data: pd.DataFrame, jobs: int, quick: bool) -> tuple[dict
     log.info("stage 3: the list of the tree models (joined: %s)", ", ".join(joined) or "no block")
     tree, importance = prune_tree_list(spec, data, jobs, params)
     own = importance[~importance["is_probe"]].set_index("variable")
-    logs = [funnel_log, block_log, stage_rows("tree", "pruning", spec["tree"]["columns"], own.loc[own["below_probe"], "reason"].to_dict(),
-                                              own.index[~own["kept"]])]
+    logs = [funnel_log, block_log, stage_rows("tree", "pruning", spec["tree"]["columns"],
+                                              own.loc[own["below_probe"], "reason"].to_dict(), own.index[~own["kept"]])]
 
     log.info("stage 4: the list of F1 (%d of %d left for tree models)", len(tree), len(spec["tree"]["columns"]))
     linear, steps = refine_linear(spec, data, splines=not quick)
@@ -1373,9 +1377,12 @@ def score_finalists(finalists: dict[str, list[dict]], spec: dict, data: pd.DataF
 def stop_on_failed_fits(rows: pd.DataFrame) -> None:
     """Stop when a family was never fitted, or a baseline not in every fold.
 
-    A family that fails now and then doesn't suit the data and is left out (compare_families). One that
-    fails every time points to a mistake, such as a setting that XGBoost refuses (see cv_predict). Every
-    candidate is compared with the baselines, so nothing can be judged without them.
+    A family is left out (compare_families) only when none of its settings was fitted in every fold. When
+    every fit of a family fails, that points to a mistake, such as a setting that XGBoost refuses (see
+    cv_predict). F1 is an exception: a fit that only did not converge (not_converged is 1) has no score, but
+    it shows that the data don't suit F1, not a mistake. So it never stops the training. F1 is then left
+    out, and F2 takes its place (choose_candidates). Every candidate is compared with the baselines, so
+    nothing can be judged without them, and one that does not converge does stop it.
 
     Args:
         rows: The rows of score_config for all settings and stages so far.
@@ -1387,6 +1394,8 @@ def stop_on_failed_fits(rows: pd.DataFrame) -> None:
     problems = []
     for family, own in rows.groupby("family", sort=False):
         failed = own[own["rps"].isna()]
+        if family not in BASELINES:         # leave out fits that only did not converge; just F1 has any without a score
+            failed = failed[failed["not_converged"].fillna(0) != 1]
         if family in BASELINES and len(failed):
             folds = "; ".join(f"repeat {repeat}, fold {fold}" for repeat, fold in zip(failed["repeat"], failed["fold"]))
             what = f"baseline {family} has no score for {folds}"
@@ -1413,7 +1422,9 @@ def compare_families(rows: pd.DataFrame, spec: dict) -> tuple[pd.DataFrame, pd.D
             scored in every fold); n_predictors; rps, log_loss, ar, accuracy, rmse_score, train_ar and
             fit_seconds of that setting (means over the folds); rps_sd and ar_sd (spread between the
             folds, for information only); not_converged (number of folds in which its fit did not
-            converge, for information only); note (why a family is not valid, else empty).
+            converge, a whole number and for information only; for a family that is not valid, of all its
+            fits in rows, and missing if there is none that says so); note (why a family is not valid, else
+            empty).
           pair_diff: a, b, diff (RPS of a minus that of b) and se, for every ordered pair of valid ones.
     """
     board, chosen = [], {}
@@ -1427,17 +1438,17 @@ def compare_families(rows: pd.DataFrame, spec: dict) -> tuple[pd.DataFrame, pd.D
             picked = one_se_pick(settings, own, mc.COMPLEXITY.get(family, {}))
             chosen[family] = own = own[own["setting_id"] == picked]
             facts |= {"setting_id": picked, "valid": True, **own[[*FOLD_METRICS, "train_ar", "fit_seconds"]].mean(),
-                      "rps_sd": own["rps"].std(), "ar_sd": own["ar"].std(),
-                      "not_converged": own["not_converged"].sum(), "note": ""}
+                      "rps_sd": own["rps"].std(), "ar_sd": own["ar"].std(), "note": ""}
         else:
             stage = "tuning" if own.empty else "final repeats"
             facts["note"] = f"every setting failed in at least one fold of the {stage}"
             log.warning("%s is left out: %s", family, facts["note"])
-        board.append(facts)
+        board.append(facts | {"not_converged": own["not_converged"].sum(min_count=1)})
     columns = ["family", "setting_id", "valid", "n_predictors", "rps", "rps_sd", "log_loss", "ar", "ar_sd", "accuracy",
                "rmse_score", "train_ar", "fit_seconds", "not_converged", "note"]
     gaps = [(a, b, *paired_difference(chosen[a], chosen[b])) for a, b in itertools.permutations(chosen, 2)]
-    return (pd.DataFrame(board, columns=columns).sort_values("rps", kind="stable", ignore_index=True),
+    leaderboard = pd.DataFrame(board, columns=columns).astype({"not_converged": "Int64"})      # whole, also with gaps
+    return (leaderboard.sort_values("rps", kind="stable", ignore_index=True),
             pd.DataFrame(gaps, columns=["a", "b", "diff", "se"]))
 
 
@@ -1507,7 +1518,7 @@ def calibrate(proba: np.ndarray, y: np.ndarray, folds: np.ndarray) -> tuple[floa
     return temperature if used else None, {"temperature": temperature, "used": used, "before": before, "after": after}
 
 
-# ---------------------------------------------------------------- stages 10 and 11: what the development runs say beyond the choice
+# ---------------------------------------------------------------- stages 10 and 11: beyond the choice of models
 
 def learning_curves(candidates: list[dict], spec: dict, data: pd.DataFrame, final: pd.DataFrame, repeat: int,
                     shares: Collection[float], jobs: int) -> pd.DataFrame:
@@ -1783,6 +1794,18 @@ def model_file(name: str) -> str:
     return f"models/{'baseline_' if name in BASELINES else ''}{name}.joblib"
 
 
+def model_md5(folder: Path) -> dict[str, str]:
+    """Take the md5 of every saved model, to tell later whether a file is still that of its training.
+
+    Args:
+        folder: The model folder, with the files of all MODEL_NAMES.
+
+    Returns:
+        The md5 of each file, by its name without the folder (candidate_1.joblib, ..).
+    """
+    return build_dataset.code_md5(*(folder / model_file(name) for name in MODEL_NAMES))
+
+
 def is_current(folder: Path, inputs: dict, rules_md5: str) -> bool:
     """Tell whether the results of an earlier run still hold.
 
@@ -1793,15 +1816,16 @@ def is_current(folder: Path, inputs: dict, rules_md5: str) -> bool:
 
     Returns:
         True when every result file is there, development.json was made from these inputs with these
-        rules, and candidates.json is the freeze that belongs to it. A run that was stopped while it
-        wrote its files fails the last test.
+        rules, and candidates.json and the model files are those that belong to it. That last part is not so
+        after a run that was stopped while it wrote its files.
     """
     files = [*(f"{name}.csv" for name in (*SELECTION_TABLES, "cv_results", "oof_predictions")),
              *(f"{name}.json" for name in (*SELECTION_DICTS, "feature_spec")), *map(model_file, MODEL_NAMES)]
     development, frozen = (read_json(folder / name) or {} for name in ("development.json", "candidates.json"))
     return (all((folder / name).exists() for name in files) and development.get("inputs") == inputs
             and development.get("rules_hash") == rules_md5 and "candidates_md5" in frozen
-            and development.get("candidates_md5") == frozen["candidates_md5"])
+            and development.get("candidates_md5") == frozen["candidates_md5"]
+            and development.get("model_md5") == model_md5(folder))
 
 
 def self_checks(results: dict, data: pd.DataFrame) -> list[str]:
@@ -1837,7 +1861,8 @@ def write_results(results: dict, development: dict, folder: Path) -> None:
 
     Args:
         results: What develop returned.
-        development: The whole content of development.json.
+        development: The content of development.json, but for model_md5. That is added here, from the model
+            files as they were written, so that evaluate_models.py can tell whether they are still the same.
         folder: The model folder. It is made if it is not there.
     """
     write_selection(results["spec"], results["tables"], folder)
@@ -1850,7 +1875,7 @@ def write_results(results: dict, development: dict, folder: Path) -> None:
         path.parent.mkdir(exist_ok=True)
         joblib.dump(saved, tmp_path(path))
         finish(tmp_path(path), path)
-    write_json(folder / "development.json", development)
+    write_json(folder / "development.json", development | {"model_md5": model_md5(folder)})
 
 
 def print_summary(development: dict, candidates: list[dict]) -> None:
@@ -1861,7 +1886,8 @@ def print_summary(development: dict, candidates: list[dict]) -> None:
         candidates: The three candidates, as in candidates.json.
     """
     board = pd.DataFrame(development["leaderboard"]).drop(columns=["setting_id", "valid"])
-    print(board.to_string(index=False, float_format="{:.4f}".format, na_rep="-"))
+    print(board.to_string(index=False, float_format="{:.4f}".format, na_rep="-",
+                          formatters={"not_converged": lambda count: "-" if pd.isna(count) else f"{count:.0f}"}))
     for c in candidates:
         extra = "".join(f", {what} {c[key]}" for key, what in (("n_trees", "trees"), ("temperature", "temperature"))
                         if c[key] is not None)
@@ -1891,7 +1917,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--force", action="store_true", help="train again even if the results are up to date")
     ap.add_argument("--report", action="store_true", help="print the summary; write nothing")
     ap.add_argument("--jobs", type=int, default=mc.JOBS, help=f"number of parallel threads (default: {mc.JOBS})")
-    ap.add_argument("--refreeze", action="store_true", help="train again even though the test sets were opened; this stays on record")
+    ap.add_argument("--refreeze", action="store_true",
+                    help="train again even though the test sets were opened; this stays on record")
     ap.add_argument("--quick", action="store_true", help="only show that the script works: small models, results in model/quick/")
     args = ap.parse_args(argv)
     setup_logging()

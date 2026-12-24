@@ -194,6 +194,8 @@ python osm_data/download_dem.py --data-dir "/Users/zdhoffman/Coding Projects/Ski
 python osm_data/elevation.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 ```
 
+Activate the conda env before you run `elevation.py` (`conda activate coding-projects`; it sets `PROJ_NETWORK=ON`), and make sure that `cdn.proj.org` can be reached. Otherwise heights on USGS data differ by up to 0.3 m.
+
 ### Sources
 All are free, bare-earth terrain models (DTMs, not tree-top surface models), and only the parts near ski ways are downloaded: the USGS, NRCan and LidarBC files are tiled GeoTIFFs read by HTTP range requests, and the Oregon mosaic is read through its image service. Each place uses the best source that has data there:
 
@@ -527,7 +529,7 @@ Measured on the first full run (snapshot 2026-11-08), on a 12-core Mac with 16 G
 ## Checking the results
 **Elevation**, checked on the first run: 200 random points on US ski ways match the USGS point elevation service (`epqs.nationalmap.gov`) to a median of 0.15 m on 1 m data (90% within 0.6 m) and 0.9 m on 10 m data. The Jackson Hole Aerial Tram rises 1,245 m between its OSM end points (about 1,260 m published, base to summit). OSM `ele` tags on 1,108 peaks and lift stations differ from the DEM by a median of 5.4 m. Review the flags in `out/elevation_review.html`.
 
-**Steepness bands**, checked 2026-12-23: for 300 randomly picked runs, five of the bands were worked out again in SQL from the samples in `terrain.way_samples`. They match the stored ones to within 1.2 points (stored angles are rounded to 0.01°, so a sample at the edge of a band can land on the other side). Adding the bands changed no other column of `way_elevation`.
+**Steepness bands**, checked 2026-12-23: for 300 randomly picked runs, five of the sixteen columns were worked out again in SQL from the samples in `terrain.way_samples`. They match the stored ones to within 1.2 points (stored angles are rounded to 0.01°, so a sample at the edge of a band can land on the other side). Adding the bands changed no other column of `way_elevation`.
 
 ```bash
 python osm_data/check_outputs.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"

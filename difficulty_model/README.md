@@ -18,24 +18,24 @@ The scripts read the outputs of `osm_data/elevation.py` and `osm_data/run_featur
 | 4 | `evaluate_models.py` | Scores the candidates once on both sets of test runs |
 | 5 | `model_dashboard.py` | Puts all results on one HTML page |
 
-Run each from the repository root and always pass the data folder of the main checkout:
+Run each from the repository root and always pass the data folder of the main checkout. Steps 1 to 3:
 
 ```bash
 python difficulty_model/build_dataset.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 python difficulty_model/clean_dataset.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 python difficulty_model/train_models.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
-python difficulty_model/evaluate_models.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data" --final-test
 ```
 
-Run the last one only when the candidates are final: it opens the test runs (see step 4).
+The command of step 4 is not in this block, because it opens the test runs. It is in the section on step 4, with what to know before you run it.
 
 All results go to `<data-dir>/model/`, which git ignores. A script does nothing when its inputs, the settings and its code are the same as last time. `--force` runs it anyway, and `--report` prints the summary without writing anything.
 
 Run times on the full data:
 
-- Step 1: 50 s and 1.6 GB of memory on the first run (909 groups, the largest with 4.0% of the runs).
+- Step 1: 50 s and 1.6 to 2.6 GB of memory (2.6 GB when the per-run steepness figures are remade). It finds 909 groups, the largest with 4.0% of the runs.
 - Step 2: 13 s and 0.5 GB. It leaves 27,550 runs for modeling (18,745 for development, 5,502 in the out-of-resort test, 3,303 in the in-resort test); 2,866 are only scored and 313 dropped.
-- Steps 3 and 4 - timing: to be measured on the first real run.
+- Step 3 - timing: to be measured on the final run. A first full run took 24 min 30 s with `--jobs 6` and 2.6 GB.
+- Step 4 - timing: to be measured on the first real run.
 
 ## Target
 The four classes the models predict, and the OSM ratings (`piste:difficulty`) each one holds:
@@ -123,7 +123,7 @@ Reads `difficulty_model_data.csv` and `difficulty_cleaning.json`, and uses devel
 |---|---|
 | `candidates.json` | The three candidates and which one is recommended, frozen for the test; every time the test runs were looked at |
 | `models/` | The candidates and baselines, fitted on all development runs. The files of B1 and B2 (and of F1, if it is a candidate) hold the ratings of those runs, because they keep the whole statsmodels result, so they are not for shipping as they are |
-| `development.json` | Comparison of all models, checks, learning curves, calibration, whether each final fit converged, and the inputs and versions used |
+| `development.json` | Comparison of all models, checks, learning curves, calibration, whether each final fit converged, the inputs and versions used, and the md5 of every model file (`model_md5`) |
 | `cv_results.csv` | Every setting tried, scored on each fold. `not_converged` is 1 where the fit stopped before its coefficients settled, and empty where it failed with an error |
 | `oof_predictions.csv` | A prediction for every development run by models that did not see it |
 | `feature_spec.json` | The predictors of each model and how they are prepared |
@@ -141,7 +141,7 @@ Within a kind of model, the setting used is the simplest of the three best setti
 
 The settings tried are in `SEARCH_SPACES` of `model_config.py`. The range for the neural network's penalty (`alpha` of F6) was widened from 0.1 to 3 after the first development run, because the scores were still improving towards that limit. The test runs had not been looked at.
 
-A kind of model that fails now and then is left out of the comparison. The script stops without writing anything when a kind of model could not be fitted a single time, or when a baseline is missing a score.
+A kind of model is left out of the comparison only when none of its settings was fitted in every fold. The script stops without writing anything when a kind of model could not be fitted a single time, or when a baseline is missing a score. The ordered logit (F1) is an exception: when its only problem is that it did not converge, the training goes on, and the multinomial logit (F2) takes its place as the simple candidate.
 
 Once the test runs have been looked at, the script refuses to train again without `--refreeze`, because what they showed must not guide the next choice.
 
@@ -162,9 +162,13 @@ Scores the three frozen candidates and the baselines on both sets of test runs, 
 | `--report` | Prints the stored summary; never opens the test runs |
 | `--quick` | Only shows that the script works, after `train_models.py --quick`: it uses development runs that were left out there. The results mean nothing |
 
-The test runs are meant to be looked at once. Each look is noted in `candidates.json`, and from then on `train_models.py` refuses to train again. The predictions are saved first, so when something later fails, or the code or a setting of an analysis changes, the script works on from the file and that is not another look. `config_hash` in `metrics.json` tells which settings the results were made with.
+**The test runs are meant to be looked at once.** Run the command below only when the candidates are final and you have read the checks that step 3 printed about them. Each look is noted in `candidates.json`, and from then on `train_models.py` refuses to train again. The predictions are saved first, so when something later fails, or the code or a setting of an analysis changes, the script works on from the file and that is not another look. `config_hash` in `metrics.json` tells which settings the results were made with.
 
-The script stops if the data or the models are not the ones that were frozen, and before the predictions are saved also if the settings are not. Without `--final-test` it tells you so beforehand. Once the test runs have been looked at, restore what was changed: training again needs `--refreeze`, and the new candidates another look.
+```bash
+python difficulty_model/evaluate_models.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data" --final-test
+```
+
+The script stops if the data or the models are not the ones that were frozen (the md5 of every model file is compared too, before the test runs are opened), and before the predictions are saved also if the settings are not. Without `--final-test` it tells you so beforehand. Once the test runs have been looked at, restore what was changed: training again needs `--refreeze`, and the new candidates another look.
 
 Two figures need care. `rps_skill` compares a model with always giving the class shares of the test runs themselves, so the baseline B0, which knows only those of the development runs, scores slightly under 0. McNemar's test counts runs as independent although runs of one resort are alike, so go by the paired differences.
 
