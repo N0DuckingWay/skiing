@@ -2,7 +2,7 @@
 
 Learns how hard a downhill run is from its terrain. The training labels are the difficulty ratings mappers gave runs in OpenStreetMap; the predictors come from the files the OSM pipeline writes (slope, size, surroundings, tags). The result is three candidate models, tested on runs they never saw, and one dashboard page with every result.
 
-**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from each run's slope samples (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the first two scripts (`build_dataset.py`, `clean_dataset.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), the helpers of the training script and its first part, which settles the predictor list of each model (`train_models.py`), and their tests; the rest of that script and the other scripts below are added one by one.
+**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from each run's slope samples (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the first three scripts (`build_dataset.py`, `clean_dataset.py`, `train_models.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), and their tests; the other two scripts below are added one by one.
 
 ## Requirements
 Everything is in the `coding-projects` conda env: pandas, numpy, scipy, geopandas, scikit-learn, xgboost, statsmodels, joblib, plotly, jinja2 and pytest.
@@ -23,11 +23,12 @@ Run each from the repository root and always pass the data folder of the main ch
 ```bash
 python difficulty_model/build_dataset.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 python difficulty_model/clean_dataset.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
+python difficulty_model/train_models.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 ```
 
 All results go to `<data-dir>/model/`, which git ignores. A script does nothing when its inputs, the settings and its code are the same as last time. `--force` runs it anyway, and `--report` prints the summary without writing anything.
 
-Run times of steps 1 and 2 - timing: to be measured on the first real run.
+Run times of steps 1 to 3 - timing: to be measured on the first real run.
 
 ## Target
 The four classes the models predict, and the OSM ratings (`piste:difficulty`) each one holds:
@@ -107,6 +108,27 @@ Two sets of runs are set aside before any model is fitted:
 - **In-resort (`test_in`)**: 15% of the trails at the other resorts. It shows how good a model is on new trails of a resort it knows. All pieces of a named trail are on the same side, and every group keeps at least one development run.
 
 The other runs (`dev`) are for development. They are divided into five folds of whole groups, three times over. Each division tries one random seed after the other until every fold holds 15-25% of the runs, the share of each class is within 5 points of the overall share, and (for the development folds) every fold has at least 50 runs of each class.
+
+## Step 3: training (`train_models.py`)
+Reads `difficulty_model_data.csv` and `difficulty_cleaning.json`, and uses development runs only. It chooses the predictors, tries settings for each kind of model, and fixes three candidates of different kinds. Three simple baselines are fitted beside them: the class shares (B0), the slope alone (B1), and the slope compared with nearby runs (B2).
+
+| File | Contents |
+|---|---|
+| `candidates.json` | The three candidates and which one is recommended, frozen for the test; every time the test runs were looked at |
+| `models/` | The candidates and baselines, fitted on all development runs |
+| `development.json` | Comparison of all models, checks, learning curves, calibration, and the inputs and versions used |
+| `cv_results.csv` | Every setting tried, scored on each fold |
+| `oof_predictions.csv` | A prediction for every development run by models that did not see it |
+| `feature_spec.json` | The predictors of each model and how they are prepared |
+| `variable_analysis.csv`, `binning.json`, `binning_base.json`, `correlation.csv`, `selection_log.csv` | What is known about each predictor, and why it stayed or went |
+
+| Option | Effect |
+|---|---|
+| `--quick` | Only shows that the script works: few settings, small models, results in `model/quick/`. They mean nothing |
+| `--jobs` | Number of parallel threads |
+| `--refreeze` | Trains again although the test runs were already looked at. This stays on record |
+
+Once the test runs have been looked at, the script refuses to train again without `--refreeze`, because what they showed must not guide the next choice.
 
 ## Settings
 `model_config.py` holds every setting: random seeds, the target classes, the lists of predictors a model may use, and the limits of the cleaning rules. The scripts record a hash of all of them, so they can tell when results were made with other settings.

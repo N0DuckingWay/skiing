@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """Train the run difficulty models and choose three candidates, without looking at the test runs.
 
-So far this file holds the building blocks and the choice of the predictors; the tuning of the
-models and the command line follow:
+Reads <data-dir>/model/difficulty_model_data.csv and difficulty_cleaning.json (from
+clean_dataset.py) and writes, under <data-dir>/model/:
 
-    cross-validation   cv_predict, score_config
-    choosing           paired_difference, one_se_pick (settings of a family), choose_candidates
-                       (families) and pick_recommended (one of the three candidates)
-    the test lock      data_signature, candidates_md5, check_lock, freeze
-    quick mode         quick_standins
-    the predictors     load_training_rows, build_feature_spec (stages 1 to 5), write_selection
+    feature_spec.json                  the predictors of each model and how they are prepared
+    variable_analysis.csv, binning.json, binning_base.json, correlation.csv, selection_log.csv
+                                       what is known about each predictor, and why it stayed or went
+    cv_results.csv                     every setting tried, scored on each fold
+    oof_predictions.csv                a prediction for every development run by models that did not
+                                       see it (out-of-fold), for the candidates and the baselines
+    models/*.joblib                    the candidates and baselines, fitted on all development runs
+    development.json                   everything else about the training, and what it was made from
+    candidates.json                    the three candidates, frozen for the test
 
-build_feature_spec makes the three predictor lists of feature_spec.json, on development runs only:
+Only development runs (split "dev") are used, and for one check also the runs without a rating.
+It has twelve stages. Stages 1 to 5 (build_feature_spec) make the three predictor lists of
+feature_spec.json:
 
     1. Describe every candidate predictor and drop weak and repeated ones (variable_analysis.py).
     2. Take each block of predictors out in turn, to see what it is worth (block_ablation). The
@@ -21,6 +26,19 @@ build_feature_spec makes the three predictor lists of feature_spec.json, on deve
        is no straight line (refine_linear).
     5. Check how much all this depends on the runs at hand (stability).
 
+Stages 6 to 12 (develop) choose the models:
+
+    6. Try settings for every family that has some, on repeat 1 of the folds (tune).
+    7. Score the best three of each family, F1 and the baselines on repeats 2 and 3, and choose one
+       setting per family: the simplest within one SE of the best (compare_families).
+    8. Check the assumption behind F1 (odds_check).
+    9. Choose the three candidates (choose_candidates), and correct their probabilities with a
+       temperature where that helps (calibrate).
+    10. See whether more runs would make them better (learning_curves).
+    11. See how much easier new trails of known resorts are (in_resort_cv), and whether the runs
+        without a rating look different (covariate_shift).
+    12. Fit the candidates and baselines on all development runs, and freeze the candidates.
+
 Models are compared by their ranked probability score (RPS, lower is better) on the same folds of
 the development runs. "Within one SE" always means: the mean difference in RPS between two models
 over those folds is at most its corrected standard error (model_metrics.nadeau_bengio_se).
@@ -28,43 +46,80 @@ over those folds is at most its corrected standard error (model_metrics.nadeau_b
 The two test sets are meant to be looked at once. freeze writes the chosen candidates to
 candidates.json together with a signature of the data. evaluate_models.py notes in the same file
 every time it opens the test sets. From then on check_lock stops any new training, because results
-seen once must not guide the next choice. Training again all the same (refreeze) is possible, but
+seen once must not guide the next choice. Training again all the same (--refreeze) is possible, but
 the file keeps the history, so that it shows on the dashboard.
+
+Typical usage example:
+
+    python difficulty_model/train_models.py --data-dir "/path/to/osm_data/data"
+
+It does nothing when the data, the settings and the code are the same as last time; --force trains
+again all the same. --report prints the summary and writes nothing: the stored one if the results
+are up to date, else that of a new training. --quick shows in a few minutes that everything works:
+it writes to <data-dir>/model/quick/, tries few settings, grows few trees, and leaves out some
+development runs (quick_standins) on which evaluate_models.py --quick can then pretend to test. Its
+results mean nothing.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
+import itertools
 import json
 import math
+import platform
 import subprocess
 import sys
 import time
 from collections.abc import Collection, Iterable, Iterator
+from importlib.metadata import version
 from pathlib import Path
 
+import joblib
 import numpy as np
 import pandas as pd
+import scipy.stats
 from joblib import Parallel, delayed
 from pandas.api.types import is_numeric_dtype
 from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
 from sklearn.inspection import permutation_importance
+from sklearn.model_selection import GroupKFold, ParameterSampler
 from sklearn.pipeline import Pipeline
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "osm_data"))
 
+import build_dataset  # noqa: E402
 import clean_dataset  # noqa: E402
 import model_config as mc  # noqa: E402
 import model_metrics as mm  # noqa: E402
 import ordinal_models as om  # noqa: E402
 import variable_analysis as va  # noqa: E402
-from common import finish, log, now_iso, read_json, tmp_path, write_json  # noqa: E402
+from common import (  # noqa: E402
+    DEFAULT_DATA_DIR,
+    finish,
+    log,
+    now_iso,
+    read_json,
+    setup_logging,
+    tmp_path,
+    write_json,
+)
+from elevation import file_signature  # noqa: E402
 
 FOLD_METRICS = ("rps", "log_loss", "ar", "accuracy", "rmse_score")      # what each fold's held-out runs are scored by
 CV_COLUMNS = ["family", "setting_id", "params", "stage", "repeat", "fold", *FOLD_METRICS, "fit_seconds",
               "best_iteration", "train_ar", "n_train", "n_test"]        # columns of cv_results.csv
 DATA_NAME = "difficulty_model_data.csv"     # the cleaned dataset that clean_dataset.py writes
+CLEANING_NAME = "difficulty_cleaning.json"  # its manifest, which describes the splits
+BASELINES = ("B0", "B1", "B2")              # the models every candidate is compared with
+MODEL_NAMES = ("candidate_1", "candidate_2", "candidate_3", *BASELINES)     # the saved models, as every table calls them
+SELECTION_TABLES = ("variable_analysis", "correlation", "selection_log")    # tables of build_feature_spec that become a CSV
+SELECTION_DICTS = ("binning", "binning_base")                               # those that become a JSON file
+DEVELOPMENT_TABLES = ("block_ablation", "permutation_importance", "transforms", "coefficient_stability",
+                      "selection_stability")                                # those that go into development.json
+LIBRARIES = ("numpy", "pandas", "scipy", "scikit-learn", "xgboost", "statsmodels", "joblib")    # their versions are recorded
 AGAIN = "redundancy with blocks"            # stage of selection_log.csv: linear_redundancy once more after a block joined
 BACKWARD, SPLINE = "backward elimination", "spline"     # the two stages of refine_linear, also in selection_log.csv
 STEP_TEXT = {"log": "log(1 + x)", "share": "x / 100", "indicator": "above 0 or not",
@@ -81,6 +136,24 @@ def as_json(value: object) -> str:
         The text, with the keys of every dict in alphabetical order.
     """
     return json.dumps(value, sort_keys=True, default=lambda number: number.item())
+
+
+def plain(value: object) -> object:
+    """Make a value fit for a JSON file.
+
+    Args:
+        value: Dicts, lists and tuples of plain values and numpy numbers, at any depth.
+
+    Returns:
+        The same with plain Python values and lists only, and None for NaN, which JSON does not have.
+    """
+    if isinstance(value, dict):
+        return {key: plain(entry) for key, entry in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [plain(entry) for entry in value]
+    if isinstance(value, np.generic):
+        value = value.item()
+    return None if isinstance(value, float) and math.isnan(value) else value
 
 
 # ---------------------------------------------------------------- cross-validation
@@ -113,7 +186,8 @@ def needed_columns(model) -> list[str]:
     return [c for _, _, columns in first.transformers for c in columns] if isinstance(first, ColumnTransformer) else []
 
 
-def cv_predict(model, X: pd.DataFrame, y, groups, folds: np.ndarray, label: str = "") -> tuple[np.ndarray, list[dict]]:
+def cv_predict(model, X: pd.DataFrame, y, groups, folds: np.ndarray, label: str = "",
+               fit_on: np.ndarray | None = None) -> tuple[np.ndarray, list[dict]]:
     """Predict every run with a model that was fitted without the run's fold.
 
     A fit fails when it raises a ValueError (as scikit-learn, XGBoost and numpy do when the data
@@ -134,6 +208,7 @@ def cv_predict(model, X: pd.DataFrame, y, groups, folds: np.ndarray, label: str 
         groups: Group of each run, for the models that stop early.
         folds: Fold of each run, for one repeat. Any numbers will do; quick mode has no fold 0.
         label: What the log calls the model when a fit fails; the name of its class if empty.
+        fit_on: For each run whether a model may be fitted on it; None for all. Every run is scored.
 
     Returns:
         A (proba, rows) tuple. proba is an (n, 4) array of class probabilities in the order of X.
@@ -155,8 +230,9 @@ def cv_predict(model, X: pd.DataFrame, y, groups, folds: np.ndarray, label: str 
     if absent:
         raise KeyError(f"the runs lack columns that the model uses: {', '.join(absent)}")
     proba, rows = np.full((len(X), len(mc.CLASS_NAMES)), np.nan), []
+    usable = np.ones(len(X), dtype=bool) if fit_on is None else np.asarray(fit_on)
     for fold in np.unique(folds):
-        train, test = np.flatnonzero(folds != fold), np.flatnonzero(folds == fold)
+        train, test = np.flatnonzero((folds != fold) & usable), np.flatnonzero(folds == fold)
         started, failure = time.perf_counter(), None
         try:
             fitted = om.fit_model(clone(model), X.iloc[train], y[train], groups[train])
@@ -183,9 +259,14 @@ def cv_predict(model, X: pd.DataFrame, y, groups, folds: np.ndarray, label: str 
     return proba, rows
 
 
-def score_config(family: str, params: dict, spec: dict, data: pd.DataFrame, repeats: list[int], jobs: int,
-                 stage: str = "tune") -> pd.DataFrame:
-    """Cross-validate one setting of a family.
+def setting_name(family: str, params: dict) -> str:
+    """Id of a family with these settings (setting_id in every table). Equal settings always get the same one."""
+    return f"{family}-{hashlib.md5(as_json(params).encode()).hexdigest()[:8]}"
+
+
+def score_and_predict(family: str, params: dict, spec: dict, data: pd.DataFrame, repeats: Collection[int], jobs: int,
+                      stage: str = "tune") -> tuple[pd.DataFrame, list[np.ndarray]]:
+    """Cross-validate one setting of a family, and keep the predictions.
 
     Args:
         family: Id of the family or baseline.
@@ -197,20 +278,26 @@ def score_config(family: str, params: dict, spec: dict, data: pd.DataFrame, repe
         stage: What the scores are for: "tune" (search for settings) or "final" (leaderboard).
 
     Returns:
-        One row per repeat and fold with the columns of cv_results.csv (CV_COLUMNS). setting_id
-        stands for the family and its settings: the same ones always get the same id. params is
-        JSON text. cv_predict explains the figures. A fit that failed is logged with the family,
-        setting_id, repeat and fold.
+        A (rows, proba) tuple. rows has one row per repeat and fold with the columns of
+        cv_results.csv (CV_COLUMNS). setting_id is that of setting_name and params is JSON text.
+        cv_predict explains the figures. A fit that failed is logged with the family, setting_id,
+        repeat and fold. proba has the class probabilities of the held-out runs for each repeat, as
+        an (n, 4) array in the order of data.
     """
-    text = as_json(params)
-    setting = {"family": family, "setting_id": f"{family}-{hashlib.md5(text.encode()).hexdigest()[:8]}", "params": text,
-               "stage": stage}
+    setting = {"family": family, "setting_id": setting_name(family, params), "params": as_json(params), "stage": stage}
     model = om.build_model(family, params, spec)
     results = Parallel(n_jobs=jobs, prefer="threads")(
         delayed(cv_predict)(model, data, data["y"], data["group_id"], data[f"cv_fold_r{repeat}"],
                             label=f"family {family}, setting {setting['setting_id']}, repeat {repeat}") for repeat in repeats)
-    return pd.DataFrame([setting | {"repeat": repeat} | row for repeat, (_, rows) in zip(repeats, results) for row in rows],
+    rows = pd.DataFrame([setting | {"repeat": repeat} | row for repeat, (_, rows) in zip(repeats, results) for row in rows],
                         columns=CV_COLUMNS)
+    return rows, [proba for proba, _ in results]
+
+
+def score_config(family: str, params: dict, spec: dict, data: pd.DataFrame, repeats: Collection[int], jobs: int,
+                 stage: str = "tune") -> pd.DataFrame:
+    """Cross-validate one setting of a family: the rows of score_and_predict, which explains the arguments."""
+    return score_and_predict(family, params, spec, data, repeats, jobs, stage)[0]
 
 
 # ---------------------------------------------------------------- comparing settings
@@ -409,6 +496,20 @@ def data_signature(df: pd.DataFrame) -> str:
     return hashlib.md5(rows.to_csv(index=False).encode()).hexdigest()
 
 
+def sign_data(path: Path) -> str:
+    """Take the signature of a dataset file.
+
+    This is the only place that reads the test runs, and only to sign them.
+
+    Args:
+        path: difficulty_model_data.csv.
+
+    Returns:
+        Its data_signature.
+    """
+    return data_signature(mc.read_table(path))
+
+
 def candidates_md5(candidates: list[dict], spec: dict, config_hash: str, data_signature: str) -> str:
     """Hash a freeze, to tell later whether test results belong to it.
 
@@ -465,8 +566,6 @@ def freeze(candidates: list[dict], spec: dict, path: Path, data_path: Path, refr
            recommended: int = 1) -> None:
     """Write down the candidates for the test, with what they were made from.
 
-    This is the only place that reads the test runs, and only to take their signature.
-
     Args:
         candidates: The three candidates: slot, family, params, n_trees, temperature and reason.
             Plain Python values, no numpy ones.
@@ -485,7 +584,7 @@ def freeze(candidates: list[dict], spec: dict, path: Path, data_path: Path, refr
     refreezes = old.get("refreezes", [])
     if refreeze and old:
         refreezes.append({"refrozen_at": now, "replaced_md5": old["candidates_md5"], "replaced_frozen_at": old["frozen_at"]})
-    settings, data = mc.config_hash(), data_signature(mc.read_table(data_path))
+    settings, data = mc.config_hash(), sign_data(data_path)
     write_json(path, {
         "candidates": candidates, "recommended": recommended, "config_hash": settings, "data_signature": data,
         "candidates_md5": candidates_md5(candidates, spec, settings, data), "git_commit": git_commit(), "frozen_at": now,
@@ -1079,10 +1178,647 @@ def write_selection(spec: dict, tables: dict, folder: Path) -> None:
         folder: Where the files go (model_config.model_dir). It is made if it is not there.
     """
     folder.mkdir(parents=True, exist_ok=True)
-    for name in ("variable_analysis", "correlation", "selection_log"):
+    for name in SELECTION_TABLES:
         path = folder / f"{name}.csv"
         tables[name].to_csv(tmp_path(path), index=name == "correlation")
         finish(tmp_path(path), path)
-    for name in ("binning", "binning_base"):
+    for name in SELECTION_DICTS:
         write_json(folder / f"{name}.json", tables[name])
     write_json(folder / "feature_spec.json", spec)
+
+
+# ---------------------------------------------------------------- stage 6: tuning
+
+def search_settings(family: str, quick: bool) -> list[dict]:
+    """Draw the settings to try for a family, always the same ones.
+
+    Args:
+        family: A family of SEARCH_SPACES.
+        quick: Whether to draw only QUICK_SEARCH_SHARE of them, and to add the settings that keep the
+            models small (QUICK_PARAMS).
+
+    Returns:
+        SEARCH_BUDGETS settings, as for build_model, in plain Python values. There are fewer when a
+        draw gives the same setting twice.
+    """
+    kinds = {"whole": lambda low, high: scipy.stats.randint(low, high + 1),
+             "even": lambda low, high: scipy.stats.uniform(low, high - low), "log": scipy.stats.loguniform}
+    space = {name: kinds[values[0]](*values[1:]) if isinstance(values, tuple) else values
+             for name, values in mc.SEARCH_SPACES[family].items()}
+    budget, extra = mc.SEARCH_BUDGETS[family], {}
+    if quick:
+        budget, extra = round(mc.QUICK_SEARCH_SHARE * budget), mc.QUICK_PARAMS.get(family, {})
+    # From lists alone ParameterSampler never draws a setting twice, so the budget of F2 is its whole grid.
+    texts = [as_json(extra | drawn) for drawn in ParameterSampler(space, budget, random_state=mc.SEED)]
+    return [json.loads(text) for text in dict.fromkeys(texts)]
+
+
+def tune(spec: dict, data: pd.DataFrame, jobs: int, quick: bool) -> pd.DataFrame:
+    """Score every setting to try, of all families that have some, on repeat 1 of the folds.
+
+    Args:
+        spec: The predictor lists.
+        data: The development runs.
+        jobs: Number of settings that are tried at the same time, on threads.
+        quick: Whether to try few settings of small models (search_settings).
+
+    Returns:
+        The rows of score_config for all settings.
+    """
+    def score(family: str, params: dict) -> pd.DataFrame:
+        """The rows of one setting, with a line in the log to show how far the search is."""
+        rows = score_config(family, params, spec, data, [1], 1)
+        log.info("  %s: RPS %.4f (%.0f s)", setting_name(family, params), rows["rps"].to_numpy().mean(),
+                 rows["fit_seconds"].sum())
+        return rows
+
+    tries = [(family, params) for family in mc.SEARCH_BUDGETS for params in search_settings(family, quick)]
+    return pd.concat(Parallel(n_jobs=jobs, prefer="threads")(delayed(score)(*one) for one in tries), ignore_index=True)
+
+
+def best_settings(rows: pd.DataFrame, count: int = mc.TOP_SETTINGS) -> list[dict]:
+    """Find the settings of a family that go on to the final folds.
+
+    Args:
+        rows: The rows of score_config for all settings of the family.
+        count: Number of settings to find.
+
+    Returns:
+        The settings with the lowest mean RPS, the best first. One that failed in any fold is left out,
+        so there may be fewer than count, or none. They are read from the JSON text, not from a table,
+        where a column that also holds None would turn 12 into 12.0.
+    """
+    rps = rows.groupby("params", sort=False)["rps"].mean(skipna=False).dropna()
+    return [json.loads(text) for text in rps.nsmallest(count).index]
+
+
+def tree_count(best_iterations: pd.Series) -> int | list[int] | None:
+    """Decide how many trees a boosted model grows when it is fitted on all development runs.
+
+    Args:
+        best_iterations: best_iteration of its scored folds: the best tree, from 0; a list with one per
+            threshold for F5; missing for families that don't stop early.
+
+    Returns:
+        The median number of trees (so one more than the best tree), one per threshold for F5; None for
+        the other families.
+    """
+    if best_iterations.isna().all():
+        return None
+    return np.rint(np.median(np.array(best_iterations.tolist()) + 1, axis=0)).astype(int).tolist()
+
+
+# ---------------------------------------------------------------- stage 7: the leaderboard
+
+def score_finalists(finalists: dict[str, list[dict]], spec: dict, data: pd.DataFrame, repeats: Collection[int],
+                    jobs: int) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
+    """Score the settings that got through the tuning on fresh folds.
+
+    Args:
+        finalists: The settings of each family or baseline.
+        spec: The predictor lists.
+        data: The development runs.
+        repeats: The repeats of the folds to use.
+        jobs: Number of settings and repeats that are scored at the same time, on threads.
+
+    Returns:
+        A (rows, proba) tuple: the rows of cv_results.csv (stage "final"), and by setting_id the
+        out-of-fold probabilities of the first repeat, an (n, 4) array in the order of data.
+    """
+    tries = [(family, params, repeat) for family, settings in finalists.items() for params in settings
+             for repeat in repeats]
+    results = Parallel(n_jobs=jobs, prefer="threads")(
+        delayed(score_and_predict)(family, params, spec, data, [repeat], 1, "final") for family, params, repeat in tries)
+    proba = {setting_name(family, params): held_out
+             for (family, params, repeat), (_, [held_out]) in zip(tries, results) if repeat == repeats[0]}
+    return pd.concat([rows for rows, _ in results], ignore_index=True), proba
+
+
+def compare_families(rows: pd.DataFrame, spec: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Choose the setting of each family and compare the families with each other.
+
+    Args:
+        rows: The rows of cv_results.csv with stage "final".
+        spec: The predictor lists.
+
+    Returns:
+        A (leaderboard, pair_diff) tuple.
+          leaderboard: one row per family and baseline, the best first: family; setting_id (the simplest
+            of its settings within one SE of its best); valid (whether some setting was fitted and
+            scored in every fold); n_predictors; rps, log_loss, ar, accuracy, rmse_score, train_ar and
+            fit_seconds of that setting (means over the folds); rps_sd and ar_sd (spread between the
+            folds, for information only); note (why a family is not valid, else empty).
+          pair_diff: a, b, diff (RPS of a minus that of b) and se, for every ordered pair of valid ones.
+    """
+    board, chosen = [], {}
+    for family in (*mc.FAMILY_SIMPLICITY, *BASELINES):
+        own = rows[rows["family"] == family]
+        facts = {"family": family, "setting_id": None, "valid": False,
+                 "n_predictors": len(needed_columns(om.build_model(family, {}, spec)))}
+        if own.groupby("setting_id")["rps"].mean(skipna=False).notna().any():
+            settings = pd.DataFrame([{"setting_id": name} | json.loads(params)
+                                     for name, params in own.groupby("setting_id", sort=False)["params"].first().items()])
+            picked = one_se_pick(settings, own, mc.COMPLEXITY.get(family, {}))
+            chosen[family] = own = own[own["setting_id"] == picked]
+            facts |= {"setting_id": picked, "valid": True, **own[[*FOLD_METRICS, "train_ar", "fit_seconds"]].mean(),
+                      "rps_sd": own["rps"].std(), "ar_sd": own["ar"].std(), "note": ""}
+        else:
+            stage = "tuning" if own.empty else "final repeats"
+            facts["note"] = f"every setting failed in at least one fold of the {stage}"
+            log.warning("%s is left out: %s", family, facts["note"])
+        board.append(facts)
+    columns = ["family", "setting_id", "valid", "n_predictors", "rps", "rps_sd", "log_loss", "ar", "ar_sd", "accuracy",
+               "rmse_score", "train_ar", "fit_seconds", "note"]
+    gaps = [(a, b, *paired_difference(chosen[a], chosen[b])) for a, b in itertools.permutations(chosen, 2)]
+    return (pd.DataFrame(board, columns=columns).sort_values("rps", kind="stable", ignore_index=True),
+            pd.DataFrame(gaps, columns=["a", "b", "diff", "se"]))
+
+
+# ---------------------------------------------------------------- stages 8 and 9: the assumption of F1, and calibration
+
+def odds_check(spec: dict, data: pd.DataFrame) -> pd.DataFrame:
+    """Check the proportional-odds assumption of F1 on the development runs.
+
+    Args:
+        spec: The predictor lists.
+        data: The development runs.
+
+    Returns:
+        The table of ordinal_models.proportional_odds_check: one row per column of F1's design matrix, with
+        variable (its predictor) and column (its name, which differs for curves and categories) in front.
+    """
+    design = om.build_model("F1", {}, spec)[:-1].fit_transform(data)        # needs no fit of the logit itself
+    table = om.proportional_odds_check(design, data["y"], data["group_id"]).rename_axis("column").reset_index()
+    table.insert(0, "variable", [predictor_of(name, spec["linear"]["columns"]) for name in table["column"]])
+    return table
+
+
+def with_temperature(proba: np.ndarray, temperature: float | None) -> np.ndarray:
+    """Correct probabilities with a candidate's temperature.
+
+    Args:
+        proba: Class probabilities as the model gives them.
+        temperature: The temperature, or None if the model needs none.
+
+    Returns:
+        The probabilities to use: those of apply_temperature, or proba itself without a temperature.
+    """
+    return proba if temperature is None else om.apply_temperature(proba, temperature)
+
+
+def calibrate(proba: np.ndarray, y: np.ndarray, folds: np.ndarray) -> tuple[float | None, dict]:
+    """Decide whether a model's probabilities need a temperature.
+
+    They get one if they are off by more than MAX_ECE at some threshold, and if a temperature lowers the
+    log loss of runs it was not fitted on.
+
+    Args:
+        proba: Out-of-fold class probabilities of the development runs.
+        y: Their classes.
+        folds: The fold of each run that proba comes from.
+
+    Returns:
+        A (temperature, facts) tuple. temperature is None if none is needed. facts has temperature (the
+        one that fits all runs best, used or not), used, and before and after: log_loss, rps and ece_0
+        to ece_2 of proba, and of proba when each fold is scaled with a temperature fitted on the others.
+    """
+    scaled = np.empty_like(proba)
+    for fold in np.unique(folds):
+        held_out = folds == fold
+        scaled[held_out] = om.TemperatureScaler().fit(proba[~held_out], y[~held_out]).transform(proba[held_out])
+    errors = [f"ece_{k}" for k in range(len(mc.CLASS_NAMES) - 1)]
+    before, after = ({name: metrics[name] for name in ("log_loss", "rps", *errors)}
+                     for metrics in (mm.all_metrics(y, proba), mm.all_metrics(y, scaled)))
+    temperature = om.TemperatureScaler().fit(proba, y).temperature_
+    used = max(before[name] for name in errors) > mc.MAX_ECE and after["log_loss"] < before["log_loss"]
+    return temperature if used else None, {"temperature": temperature, "used": used, "before": before, "after": after}
+
+
+# ---------------------------------------------------------------- stages 10 and 11: what the development runs say beyond the choice
+
+def learning_curves(candidates: list[dict], spec: dict, data: pd.DataFrame, final: pd.DataFrame, repeat: int,
+                    shares: Collection[float], jobs: int) -> pd.DataFrame:
+    """See how the candidates do when they are fitted on fewer groups, to tell whether more runs would help.
+
+    Args:
+        candidates: The candidates: slot, family and params.
+        spec: The predictor lists.
+        data: The development runs.
+        final: The rows of cv_results.csv with stage "final". They already hold the scores for all groups.
+        repeat: The repeat of the folds to score on. The held-out runs are the same for every share.
+        shares: Shares of the groups to fit on, 1 for all. The groups of a smaller share are among those of
+            a larger one.
+        jobs: Number of fits at the same time, on threads.
+
+    Returns:
+        One row per candidate and share: slot, family, share, n_groups (groups drawn; those of the held-out
+        fold are not fitted on), n_train (runs fitted on), and rps, log_loss, ar, accuracy, rmse_score and
+        train_ar, all means over the folds, before any temperature. A figure is missing if a fit failed.
+    """
+    groups = np.random.default_rng(mc.SEED).permutation(np.sort(data["group_id"].unique()))
+
+    def point(candidate: dict, share: float) -> dict:
+        """One row of the table."""
+        family, params = candidate["family"], candidate["params"]
+        drawn = groups[:round(share * len(groups))]
+        if share == 1:          # fitted in stage 7 already
+            rows = final[(final["setting_id"] == setting_name(family, params)) & (final["repeat"] == repeat)]
+        else:
+            _, scores = cv_predict(om.build_model(family, params, spec), data, data["y"], data["group_id"],
+                                   data[f"cv_fold_r{repeat}"], fit_on=data["group_id"].isin(drawn),
+                                   label=f"family {family} on {share:.0%} of the groups, repeat {repeat}")
+            rows = pd.DataFrame(scores)
+        names = [*FOLD_METRICS, "train_ar"]
+        return {"slot": candidate["slot"], "family": family, "share": share, "n_groups": len(drawn),
+                "n_train": round(rows["n_train"].mean()),
+                **dict(zip(names, rows[names].to_numpy(dtype=float).mean(axis=0)))}
+
+    return pd.DataFrame(Parallel(n_jobs=jobs, prefer="threads")(
+        delayed(point)(candidate, share) for candidate in candidates for share in shares))
+
+
+def fold_numbers(groups: pd.Series, seed: int) -> np.ndarray:
+    """Divide runs into N_FOLDS folds at random, keeping every group (or trail) whole.
+
+    Args:
+        groups: The group of each run.
+        seed: Seed of the draw.
+
+    Returns:
+        The fold of each run, from 0.
+    """
+    fold = np.empty(len(groups), dtype=int)
+    splitter = GroupKFold(mc.N_FOLDS, shuffle=True, random_state=seed)
+    for k, (_, held_out) in enumerate(splitter.split(groups, groups=groups)):
+        fold[held_out] = k
+    return fold
+
+
+def in_resort_cv(entries: dict[str, dict], grouped: dict[str, np.ndarray], spec: dict, data: pd.DataFrame,
+                 jobs: int) -> dict[str, dict]:
+    """Estimate how much better the models do on new trails of resorts they know than at new resorts.
+
+    Here the folds hold out whole trails, so other trails of the same resort are fitted on. The figures are
+    for information only: nothing is chosen by them. Boosting still stops on whole groups.
+
+    Args:
+        entries: The models by name: family, params and temperature.
+        grouped: The out-of-fold probabilities of each model with whole groups held out, before any
+            temperature.
+        spec: The predictor lists.
+        data: The development runs.
+        jobs: Number of models at the same time, on threads.
+
+    Returns:
+        For each model and metric of IN_RESORT_METRICS: grouped, in_resort (with whole trails held out) and
+        gap (in_resort less grouped). Both are measured over all held-out runs together, after the model's
+        temperature.
+    """
+    y, folds = data["y"].to_numpy(), fold_numbers(data["trail_id"], mc.CV_SEEDS[1])
+
+    def compare(name: str, entry: dict) -> dict:
+        """The figures of one model."""
+        proba, _ = cv_predict(om.build_model(entry["family"], entry["params"], spec), data, y, data["group_id"], folds,
+                              label=f"{name} (family {entry['family']}) with trails held out")
+        before, after = (mm.all_metrics(y, with_temperature(p, entry["temperature"])) for p in (grouped[name], proba))
+        return {metric: {"grouped": before[metric], "in_resort": after[metric], "gap": after[metric] - before[metric]}
+                for metric in mc.IN_RESORT_METRICS}
+
+    found = Parallel(n_jobs=jobs, prefer="threads")(delayed(compare)(name, entry) for name, entry in entries.items())
+    return dict(zip(entries, found))
+
+
+def covariate_shift(spec: dict, data: pd.DataFrame, score_only: pd.DataFrame, params: dict) -> float:
+    """See whether the runs without a rating can be told from the rated ones by their predictors.
+
+    If they can, they are unlike anything the models were fitted on, and their predictions are extrapolation.
+
+    Args:
+        spec: The predictor lists. Only tree is used.
+        data: The development runs.
+        score_only: The runs without a rating on the scale.
+        params: Settings of XGBoost (F4), as for build_model.
+
+    Returns:
+        The AUC of XGBoost models that tell the two apart, each asked about groups it was not fitted on: 0.5
+        when they look the same, 1 when they are never mistaken. Above MAX_SHIFT_AUC the warning applies.
+    """
+    runs = pd.concat([part[[*spec["tree"]["columns"], "group_id"]] for part in (data, score_only)], ignore_index=True)
+    unrated = np.repeat([0, 1], [len(data), len(score_only)])
+    proba, _ = cv_predict(om.build_model("F4", params, spec), runs, unrated, runs["group_id"],
+                          fold_numbers(runs["group_id"], mc.SEED), label="the model that tells unrated runs from rated ones")
+    return (mm.gini(unrated, proba[:, 1]) + 1) / 2
+
+
+def check_gates(candidates: list[dict], leaderboard: pd.DataFrame, pair_diff: pd.DataFrame) -> dict[str, list[dict]]:
+    """Judge whether the candidates are good enough, and not too good to be true. Nothing is stopped by it.
+
+    Args:
+        candidates: The candidates: slot and family.
+        leaderboard: The table of compare_families.
+        pair_diff: The same.
+
+    Returns:
+        checks: two rows per candidate, with slot, family, gate (what is asked), passed, value and limit, and
+          message (what to say of a candidate that failed, else empty). For "better than the slope rule"
+          value is the RPS less that of B1, which must be below limit, minus GATE_SE standard errors. For "no
+          sign of leakage" it is the accuracy at resorts held out, which must not be above limit.
+        info: one row per candidate, for information: slot, family, train_ar_gap (accuracy ratio on the runs
+          fitted on, less that on held-out ones: large when a model overfits), and ar_sd and b1_ar_sd
+          (spread of the accuracy ratio between folds, of the candidate and of B1).
+    """
+    facts, gaps = leaderboard.set_index("family"), pair_diff.set_index(["a", "b"])
+    checks, info = [], []
+    for candidate in candidates:
+        who = {"slot": candidate["slot"], "family": candidate["family"]}
+        own, (diff, se) = facts.loc[who["family"]], gaps.loc[(who["family"], "B1"), ["diff", "se"]]
+        needed, accuracy = -mc.GATE_SE * se, own["accuracy"]
+        for gate, passed, value, limit, message in (
+                ("better than the slope rule", diff < needed, diff, needed, "no better than the slope rule"),
+                ("no sign of leakage", accuracy <= mc.MAX_CV_ACCURACY, accuracy, mc.MAX_CV_ACCURACY,
+                 "possible leakage, review before trusting")):
+            checks.append(who | {"gate": gate, "passed": bool(passed), "value": value, "limit": limit,
+                                 "message": "" if passed else message})
+        info.append(who | {"train_ar_gap": own["train_ar"] - own["ar"], "ar_sd": own["ar_sd"],
+                           "b1_ar_sd": facts.loc["B1", "ar_sd"]})
+    return {"checks": checks, "info": info}
+
+
+# ---------------------------------------------------------------- stage 12 and all stages together
+
+def prediction_table(entries: dict[str, dict], raw: dict[str, np.ndarray], data: pd.DataFrame) -> pd.DataFrame:
+    """Put the out-of-fold predictions in the layout of oof_predictions.csv.
+
+    Args:
+        entries: The models by name, with their temperature.
+        raw: The probabilities of each model before the temperature, in the order of data.
+        data: The development runs.
+
+    Returns:
+        One row per model and run: osm_key, group_id, y, model, p0..p3 (the probabilities to use) and
+        raw_p0..raw_p3 (before the temperature).
+    """
+    tables = []
+    for name, entry in entries.items():
+        own = data[["osm_key", "group_id", "y"]].assign(model=name)
+        for prefix, proba in (("p", with_temperature(raw[name], entry["temperature"])), ("raw_p", raw[name])):
+            own[[f"{prefix}{k}" for k in range(proba.shape[1])]] = proba
+        tables.append(own)
+    return pd.concat(tables, ignore_index=True)
+
+
+def develop(data: pd.DataFrame, score_only: pd.DataFrame, jobs: int, quick: bool) -> dict:
+    """Do all twelve stages, without reading or writing any file.
+
+    Args:
+        data: The development runs. For a quick run those that quick_standins marks must be gone already.
+        score_only: The runs without a rating on the scale.
+        jobs: Number of threads.
+        quick: Whether this is a smoke test: a quarter of the settings, small models, one repeat of the
+            folds, and fewer points on the learning curves.
+
+    Returns:
+        spec and tables (of build_feature_spec); cv_results and oof (the tables of cv_results.csv and
+        oof_predictions.csv); candidates (as in candidates.json); models (by MODEL_NAMES, what each .joblib
+        file holds: model, temperature, family and columns); development (the results that go into
+        development.json, ready for JSON).
+
+    Raises:
+        SystemExit: There are no three candidates to choose (choose_candidates).
+    """
+    spec, tables = build_feature_spec(data, jobs, quick)
+    y, repeats = data["y"].to_numpy(), mc.QUICK_REPEATS if quick else mc.FINAL_REPEATS
+
+    log.info("stage 6: tuning")
+    tuned = tune(spec, data, jobs, quick)
+    finalists = {family: best_settings(rows) for family, rows in tuned.groupby("family")}
+    finalists |= {name: [{}] for name in ("F1", *BASELINES)}
+
+    log.info("stage 7: the best settings of each family")
+    final, held_out = score_finalists(finalists, spec, data, repeats, jobs)
+    leaderboard, pair_diff = compare_families(final, spec)
+    facts = leaderboard.set_index("family")
+
+    log.info("stage 8: the assumption behind F1")
+    odds = odds_check(spec, data) if facts.loc["F1", "valid"] else pd.DataFrame({"violates": []}, dtype=bool)
+
+    log.info("stage 9: the three candidates")
+    entries, calibration = {}, {}
+    for chosen in choose_candidates(leaderboard, pair_diff, po_violated=bool(odds["violates"].any())):
+        name, setting = f"candidate_{chosen['slot']}", facts.loc[chosen["family"], "setting_id"]
+        own = final[final["setting_id"] == setting]
+        temperature, calibration[name] = calibrate(held_out[setting], y, data[f"cv_fold_r{repeats[0]}"].to_numpy())
+        entries[name] = chosen | {"params": json.loads(own["params"].iloc[0]), "temperature": temperature,
+                                  "n_trees": tree_count(own["best_iteration"])}
+    candidates = list(entries.values())
+    recommended = pick_recommended(candidates, leaderboard, pair_diff)
+    entries |= {name: {"family": name, "params": {}, "n_trees": None, "temperature": None} for name in BASELINES}
+    raw = {name: held_out[setting_name(entry["family"], entry["params"])] for name, entry in entries.items()}
+
+    log.info("stage 10: learning curves of %s", ", ".join(c["family"] for c in candidates))
+    shares = mc.QUICK_LEARNING_SHARES if quick else mc.LEARNING_SHARES
+    curves = learning_curves(candidates, spec, data, final, repeats[0], shares, jobs)
+
+    log.info("stage 11: new trails of known resorts, and runs without a rating")
+    in_resort = in_resort_cv(entries, raw, spec, data, jobs)
+    shift = covariate_shift(spec, data, score_only, mc.QUICK_PARAMS["F4"] if quick else {})
+
+    log.info("stage 12: the final fits")
+    unfitted = [om.build_model(entry["family"], entry["params"], spec, n_trees=entry["n_trees"]) for entry in entries.values()]
+    fitted = Parallel(n_jobs=jobs, prefer="threads")(
+        delayed(om.fit_model)(model, data, y, data["group_id"]) for model in unfitted)
+    models = {name: {"model": model, "temperature": entry["temperature"], "family": entry["family"],
+                     "columns": needed_columns(model)} for (name, entry), model in zip(entries.items(), fitted)}
+    train_metrics = {name: mm.all_metrics(y, with_temperature(class_probabilities(saved["model"], data), saved["temperature"]))
+                     for name, saved in models.items()}
+    development = {
+        "leaderboard": records(leaderboard), "pair_diff": records(pair_diff),
+        "gates": plain(check_gates(candidates, leaderboard, pair_diff)), "proportional_odds": records(odds),
+        **{name: records(tables[name]) for name in DEVELOPMENT_TABLES},
+        "learning_curves": records(curves), "calibration": plain(calibration), "in_resort_cv": plain(in_resort),
+        "covariate_shift_auc": plain(shift), "train_metrics": plain(train_metrics), "recommended": recommended}
+    return {"spec": spec, "tables": tables, "cv_results": pd.concat([tuned, final], ignore_index=True),
+            "oof": prediction_table(entries, raw, data), "candidates": plain(candidates), "models": models,
+            "development": development}
+
+
+# ---------------------------------------------------------------- files
+
+def rules() -> dict:
+    """The settings, this script, and every module whose code changes the results (any edit trains again)."""
+    modules = [module.__file__ for module in (mc, mm, om, va, clean_dataset)]
+    return {"config_hash": mc.config_hash(), "script_md5": build_dataset.code_md5(__file__)[Path(__file__).name],
+            "code_md5": build_dataset.code_md5(*modules)}
+
+
+def rules_hash() -> str:
+    """The md5 of rules()."""
+    return hashlib.md5(json.dumps(rules(), sort_keys=True).encode()).hexdigest()
+
+
+def model_file(name: str) -> str:
+    """Path of a saved model (one of MODEL_NAMES) inside the model folder."""
+    return f"models/{'baseline_' if name in BASELINES else ''}{name}.joblib"
+
+
+def is_current(folder: Path, inputs: dict, rules_md5: str) -> bool:
+    """Tell whether the results of an earlier run still hold.
+
+    Args:
+        folder: The model folder.
+        inputs: The signatures of the input files as they are now.
+        rules_md5: rules_hash() now.
+
+    Returns:
+        True when every result file is there, development.json was made from these inputs with these
+        rules, and candidates.json is the freeze that belongs to it. A run that was stopped while it
+        wrote its files fails the last test.
+    """
+    files = [*(f"{name}.csv" for name in (*SELECTION_TABLES, "cv_results", "oof_predictions")),
+             *(f"{name}.json" for name in (*SELECTION_DICTS, "feature_spec")), *map(model_file, MODEL_NAMES)]
+    development, frozen = (read_json(folder / name) or {} for name in ("development.json", "candidates.json"))
+    return (all((folder / name).exists() for name in files) and development.get("inputs") == inputs
+            and development.get("rules_hash") == rules_md5 and "candidates_md5" in frozen
+            and development.get("candidates_md5") == frozen["candidates_md5"])
+
+
+def self_checks(results: dict, data: pd.DataFrame) -> list[str]:
+    """Check the results before anything is written.
+
+    Args:
+        results: What develop returned.
+        data: The development runs it was given.
+
+    Returns:
+        Failure messages (empty if all is well).
+    """
+    fails, oof = [], results["oof"]
+    strangers = {c for entry in results["spec"].values() for c in entry["columns"]} - set(mc.ALLOWLIST)
+    if strangers:
+        fails.append(f"predictors that are not on the list of allowed ones: {', '.join(sorted(strangers))}")
+    keys = {name: sorted(own["osm_key"]) for name, own in oof.groupby("model")}
+    odd = [name for name in MODEL_NAMES if keys.get(name) != sorted(data["osm_key"])]
+    if odd:
+        fails.append(f"not exactly one prediction for every development run: {', '.join(odd)}")
+    bad = ~np.isclose(oof[["p0", "p1", "p2", "p3"]].sum(axis=1, skipna=False), 1)
+    if bad.any():
+        fails.append(f"{bad.sum():,} out-of-fold predictions are missing or don't add up to 1, e.g. for "
+                     f"{oof['osm_key'].iloc[bad.argmax()]}")
+    unsettled = [name for name, saved in results["models"].items() if not getattr(saved["model"][-1], "converged_", True)]
+    if unsettled:
+        fails.append(f"the final fit did not converge: {', '.join(unsettled)}")
+    return fails
+
+
+def write_results(results: dict, development: dict, folder: Path) -> None:
+    """Write everything but candidates.json, development.json last.
+
+    Args:
+        results: What develop returned.
+        development: The whole content of development.json.
+        folder: The model folder. It is made if it is not there.
+    """
+    write_selection(results["spec"], results["tables"], folder)
+    for name, table in (("cv_results", results["cv_results"]), ("oof_predictions", results["oof"])):
+        path = folder / f"{name}.csv"
+        table.to_csv(tmp_path(path), index=False)
+        finish(tmp_path(path), path)
+    for name, saved in results["models"].items():
+        path = folder / model_file(name)
+        path.parent.mkdir(exist_ok=True)
+        joblib.dump(saved, tmp_path(path))
+        finish(tmp_path(path), path)
+    write_json(folder / "development.json", development)
+
+
+def print_summary(development: dict, candidates: list[dict]) -> None:
+    """Print the leaderboard, the candidates and the gates.
+
+    Args:
+        development: The content of development.json, or the part of it that develop returns.
+        candidates: The three candidates, as in candidates.json.
+    """
+    board = pd.DataFrame(development["leaderboard"]).drop(columns=["setting_id", "valid"])
+    print(board.to_string(index=False, float_format="{:.4f}".format, na_rep="-"))
+    for c in candidates:
+        extra = "".join(f", {what} {c[key]}" for key, what in (("n_trees", "trees"), ("temperature", "temperature"))
+                        if c[key] is not None)
+        print(f"candidate {c['slot']}: {c['family']} {as_json(c['params'])}{extra}; {c['reason']}")
+    for check in development["gates"]["checks"]:
+        print(f"candidate {check['slot']}, {check['gate']}: {'passed' if check['passed'] else 'FAILED, ' + check['message']}")
+    for info in development["gates"]["info"]:
+        print(f"candidate {info['slot']}: accuracy ratio {info['train_ar_gap']:.3f} higher on the runs it was fitted on; "
+              f"spread between folds {info['ar_sd']:.3f} (slope rule {info['b1_ar_sd']:.3f})")
+    shift = development["covariate_shift_auc"]
+    if shift is not None:
+        print(f"runs without a rating can be told from rated ones with an AUC of {shift:.2f}"
+              + (": their predictions are extrapolation" if shift > mc.MAX_SHIFT_AUC else ""))
+    print(f"recommended: candidate {development['recommended']}")
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv: list[str] | None = None) -> None:
+    """Train the models from the command line (options in the module docstring).
+
+    Args:
+        argv: The command-line arguments; None takes those of the process.
+    """
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR, help=f"where data is stored (default: {DEFAULT_DATA_DIR})")
+    ap.add_argument("--force", action="store_true", help="train again even if the results are up to date")
+    ap.add_argument("--report", action="store_true", help="print the summary; write nothing")
+    ap.add_argument("--jobs", type=int, default=mc.JOBS, help=f"number of parallel threads (default: {mc.JOBS})")
+    ap.add_argument("--refreeze", action="store_true", help="train again even though the test sets were opened; this stays on record")
+    ap.add_argument("--quick", action="store_true", help="only show that the script works: small models, results in model/quick/")
+    args = ap.parse_args(argv)
+    setup_logging()
+
+    data_dir = args.data_dir.resolve()
+    folder, sources = mc.model_dir(data_dir, args.quick), [mc.model_dir(data_dir) / name for name in (DATA_NAME, CLEANING_NAME)]
+    for f in sources:
+        if not f.exists():
+            sys.exit(f"Missing {f}. Run difficulty_model/clean_dataset.py first.")
+    data_path, cleaning_path = sources
+    candidates_path = folder / "candidates.json"
+    inputs, now, rules_md5 = {f.stem: file_signature(f) for f in sources}, rules(), rules_hash()
+    previous = read_json(folder / "development.json") or {}
+    if not args.force and is_current(folder, inputs, rules_md5):
+        log.info("the results in %s are up to date (use --force to train again)", folder)
+        if args.report:
+            print_summary(previous, read_json(candidates_path)["candidates"])
+        return
+    before = previous.get("rules", {})
+    script_only = (previous.get("inputs") == inputs and before.get("script_md5") != now["script_md5"]
+                   and before | {"script_md5": now["script_md5"]} == now)
+    check_lock(candidates_path, args.refreeze, rules_changed_only=script_only)
+
+    started, signature = now_iso(), sign_data(data_path)
+    data, score_only = load_training_rows(data_dir)
+    if args.quick:
+        data = data[quick_standins(data) == ""]
+    results = develop(data, score_only, args.jobs, args.quick)
+    print_summary(results["development"], results["candidates"])
+    failures = self_checks(results, data)
+    for failure in failures:
+        print("SELF-CHECK FAILED:", failure)
+    if args.report:
+        return
+    if failures:
+        sys.exit("Self-checks failed; nothing written.")
+    if sign_data(data_path) != signature:
+        sys.exit(f"{data_path.name} changed while the models were trained on it; nothing written. Run this script again.")
+
+    candidates, spec = results["candidates"], results["spec"]
+    write_results(results, results["development"] | {
+        "splits": read_json(cleaning_path)["splits"],
+        "versions": {"python": platform.python_version()} | {name: version(name) for name in LIBRARIES},
+        "candidates_md5": candidates_md5(candidates, spec, now["config_hash"], signature),
+        "inputs": inputs, "rules_hash": rules_md5, "rules": now, "script_md5": now["script_md5"],
+        "quick": args.quick, "started": started, "finished": now_iso()}, folder)
+    freeze(candidates, spec, candidates_path, data_path, args.refreeze, results["development"]["recommended"])
+    log.info("done: %d development runs, results in %s", len(data), folder)
+
+
+if __name__ == "__main__":
+    main()

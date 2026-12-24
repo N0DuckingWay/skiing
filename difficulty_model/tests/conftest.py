@@ -1,11 +1,14 @@
-"""Test data shared by the difficulty_model tests: a made-up modeling dataset.
+"""Test data shared by the difficulty_model tests: a made-up modeling dataset, and a quick run on it.
 
 make_model_frame returns a small frame with the columns and the structure of
 difficulty_model_data.csv, so that training, evaluation and dashboard tests need no real data.
+quick_model_dir is a data folder with that dataset and everything a --quick run makes of it.
 SPEC and CANDS stand for the predictor lists and the three candidates where any will do.
 """
 
+import json
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +16,7 @@ import pandas as pd
 import pytest
 import shapely
 from scipy.stats import norm
+from sklearn.exceptions import ConvergenceWarning
 
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE_DIR))
@@ -22,6 +26,7 @@ import build_dataset as bd  # noqa: E402
 import clean_dataset as cd  # noqa: E402
 import model_config as mc  # noqa: E402
 import run_groups as rg  # noqa: E402
+import train_models as tm  # noqa: E402
 from merge_features import map_link  # noqa: E402
 
 PLACES = [(-121.5, 47.4, "US"), (-122.9, 50.1, "CA"),   # west of -115
@@ -197,3 +202,63 @@ def make_model_frame(n: int = 600, groups: int = 30, seed: int = 0) -> pd.DataFr
 def model_frame() -> pd.DataFrame:
     """The default frame of make_model_frame. Shared by all tests, so change only a copy."""
     return make_model_frame()
+
+
+def make_manifests(frame: pd.DataFrame) -> dict[str, dict]:
+    """Make up the manifests that build_dataset.py and clean_dataset.py write beside the dataset.
+
+    Args:
+        frame: A frame of make_model_frame.
+
+    Returns:
+        The content of difficulty_dataset.json and difficulty_cleaning.json, by file name. The counts are
+        those of the frame; the input files, seeds and hashes are made up.
+    """
+    model = frame[frame["status"] == "model"]
+    dev = model[model["split"] == "dev"]
+    folds = {f"r{repeat}": dev[f"cv_fold_r{repeat}"].astype(int) for repeat in (1, 2, 3)}
+
+    def shares(y: pd.Series) -> dict[str, float]:
+        """Share of each class."""
+        return {name: float((y == k).mean()) for k, name in enumerate(mc.CLASS_NAMES)}
+
+    size = model["split"].value_counts()
+    largest = {name: runs["group_id"].value_counts().head(cd.LARGEST_GROUPS) for name, runs in model.groupby("split")}
+    splits = {
+        "seeds": {"test": mc.SEED} | dict(zip(folds, mc.CV_SEEDS)),
+        "fold_sizes": {"test": [int(size["test"]), *[int((len(model) - size["test"]) // 4)] * 4]}
+                      | {name: fold.value_counts().sort_index().tolist() for name, fold in folds.items()},
+        "class_shares": {name: shares(runs["y"]) for name, runs in model.groupby("split")}
+                        | {name: [shares(y) for _, y in dev["y"].groupby(fold)] for name, fold in folds.items()},
+        "largest_groups": {name: [{"group_id": group, "rows": int(n), "share": float(n / size[name])} for group, n in rows.items()]
+                           for name, rows in largest.items()},
+        "rows_by_split": size.to_dict()}
+    made_up = {"inputs": {"made_up": {"path": "made up", "size": 1, "mtime_ns": 1}}, "rules_hash": "made up"}
+    return {
+        "difficulty_dataset.json": made_up | {
+            "input_snapshot": "2026-11-08T21:21:35Z", "rows_by_raw_label": frame["difficulty_raw"].fillna(bd.NO_LABEL).value_counts().to_dict(),
+            "groups": {"n_groups": int(frame["group_id"].nunique()), "largest_share": float(frame["group_id"].value_counts(normalize=True).max()),
+                       "rebuilt": []},
+            "untagged_counts": {name: int(len(frame) - frame[name].sum()) for name in ("gladed", "lit", "oneway")},
+            "feature_ids_attached": True},
+        "difficulty_cleaning.json": made_up | cd.summarize(frame, []) | {"splits": splits}}
+
+
+@pytest.fixture(scope="session")
+def quick_model_dir(tmp_path_factory, model_frame) -> Path:
+    """A data folder with the made-up dataset, on which the scripts have run once with --quick.
+
+    The dataset files are in <folder>/model, the results in <folder>/model/quick. Shared by all tests, so
+    copy it before changing anything.
+    """
+    data_dir = tmp_path_factory.mktemp("quick")
+    folder = mc.model_dir(data_dir)
+    folder.mkdir()
+    model_frame.to_csv(folder / "difficulty_model_data.csv", index=False)
+    for name, content in make_manifests(model_frame).items():
+        (folder / name).write_text(json.dumps(content))
+    with warnings.catch_warnings():
+        # Four folds of this small frame leave F2 only 200 runs to fit on. With a weak penalty it then never settles.
+        warnings.filterwarnings("ignore", "The max_iter was reached", ConvergenceWarning)
+        tm.main(["--data-dir", str(data_dir), "--quick", "--jobs", "4"])
+    return data_dir

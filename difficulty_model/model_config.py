@@ -238,6 +238,33 @@ QUICK_PARAMS = {  # settings that make the families fast in a --quick run, which
     "F5": {"n_estimators": 150, "early_stopping_rounds": 15},
 }
 
+# ---------------------------------------------------------------- tuning the models and choosing the candidates
+
+# Used by train_models.py. A range (kind, lowest, highest) is drawn from at random: "whole" numbers, or numbers
+# spread evenly ("even") or evenly on a log scale ("log"). A list holds the values to choose from.
+BOOSTING_SPACE = {"max_depth": ("whole", 2, 6), "min_child_weight": ("log", 1, 50), "subsample": ("even", 0.6, 1),
+                  "colsample_bytree": ("even", 0.5, 1), "reg_lambda": ("log", 0.1, 30),
+                  "gamma": ("even", 0, 2)}      # settings tried for F4, and for each of the three models of F5
+SEARCH_SPACES = {  # settings tried for each family; F1 and the baselines have none to tune
+    "F2": {"C": [round(10 ** (-3 + 5 * step / 11), 8) for step in range(12)], "l1_ratio": [0, 0.5, 1]},
+    "F3": {"max_features": ["sqrt", 0.3, 0.5], "min_samples_leaf": ("whole", 1, 50), "max_depth": [None, 12, 20]},
+    "F4": BOOSTING_SPACE,
+    "F5": BOOSTING_SPACE,
+    "F6": {"hidden_layer_sizes": [[32], [64], [64, 32]], "alpha": ("log", 1e-5, 1e-1), "max_iter": [50, 100, 200]},
+}
+SEARCH_BUDGETS = {"F3": 15, "F4": 20, "F5": 20, "F6": 15, "F2": 36}     # settings tried; the 36 of F2 are its whole grid
+QUICK_SEARCH_SHARE = 0.25   # share of these budgets that a --quick run tries
+TOP_SETTINGS = 3            # settings of each family that go on from the tuning to the final folds
+FINAL_REPEATS = (2, 3)      # repeats of the folds behind the leaderboard; out-of-fold predictions are those of the first
+QUICK_REPEATS = (1,)        # the same in a --quick run, which has only one repeat
+MAX_ECE = 0.03              # a candidate with a calibration error above this at some threshold may get a temperature
+LEARNING_SHARES = (0.1, 0.25, 0.5, 1)   # shares of the development groups the learning curves are fitted on
+QUICK_LEARNING_SHARES = (0.5, 1)        # the same in a --quick run
+IN_RESORT_METRICS = ("accuracy", "ar", "rps", "rmse_score")     # metrics that compare trails held out with resorts held out
+MAX_SHIFT_AUC = 0.7         # runs without a rating that can be told from rated ones better than this are unlike them
+GATE_SE = 2                 # a candidate must beat the slope rule (B1) by more than this many standard errors
+MAX_CV_ACCURACY = 0.75      # more accuracy than this at resorts held out is too good: the rating may leak into a predictor
+
 # ---------------------------------------------------------------- metrics
 
 # Used by model_metrics.py; LOGIT_CLIP also by ordinal_models.py.

@@ -1,4 +1,5 @@
-"""Tests for train_models.py: choosing predictors, cross-validation, the rules that choose between models, the test lock.
+"""Tests for train_models.py: choosing predictors, cross-validation, the rules that choose between models, the test lock,
+tuning, and a whole quick run from the command line.
 
 Run with:  python -m pytest difficulty_model/tests
 """
@@ -6,9 +7,11 @@ Run with:  python -m pytest difficulty_model/tests
 import json
 import logging
 import math
+import shutil
 import sys
 from pathlib import Path
 
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
@@ -25,12 +28,20 @@ import ordinal_models as om  # noqa: E402
 import train_models as tm  # noqa: E402
 import variable_analysis as va  # noqa: E402
 from conftest import CANDS, SPEC  # noqa: E402
+from elevation import file_signature  # noqa: E402
 
 pytestmark = pytest.mark.filterwarnings("error")
 
 FEW_TREES = {"n_estimators": 40, "early_stopping_rounds": 5}    # enough where the quality does not matter
 CV_RESULTS_COLUMNS = ["family", "setting_id", "params", "stage", "repeat", "fold", "rps", "log_loss", "ar", "accuracy",
                       "rmse_score", "fit_seconds", "best_iteration", "train_ar", "n_train", "n_test"]  # what cv_results.csv must hold
+MODELS = ["candidate_1", "candidate_2", "candidate_3", "B0", "B1", "B2"]        # the models of every table with one part per model
+MODEL_FILES = ["candidate_1.joblib", "candidate_2.joblib", "candidate_3.joblib", "baseline_B0.joblib", "baseline_B1.joblib",
+               "baseline_B2.joblib"]        # what the folder models/ must hold
+DEVELOPMENT_KEYS = {
+    "leaderboard", "pair_diff", "gates", "block_ablation", "permutation_importance", "transforms", "proportional_odds",
+    "coefficient_stability", "selection_stability", "learning_curves", "calibration", "in_resort_cv", "covariate_shift_auc",
+    "train_metrics", "recommended", "splits", "versions", "rules_hash", "script_md5", "inputs"}  # what development.json must hold
 
 
 @pytest.fixture(scope="module")
@@ -105,6 +116,16 @@ def test_cv_predict_hands_on_the_groups_for_early_stopping(dev, spec):
         by_hand = om.fit_model(clone(model), dev[fold != 0], dev["y"][fold != 0], dev["group_id"][fold != 0])
         assert rows[0]["best_iteration"] == by_hand[-1].best_iteration_         # counted from 0, as XGBoost does
         assert all(np.shape(r["best_iteration"]) == shape for r in rows)
+
+
+def test_cv_predict_can_fit_on_some_of_the_runs_only(dev):
+    """For the learning curves: every run is still scored."""
+    fold, some = dev["cv_fold_r2"], dev["group_id"].isin(dev["group_id"].unique()[::2])
+    proba, rows = tm.cv_predict(om.build_model("B1", {}, {}), dev, dev["y"], dev["group_id"], fold, fit_on=some)
+    train = dev[(fold != 3) & some]
+    expected = om.build_model("B1", {}, {}).fit(train, train["y"]).predict_proba(dev[fold == 3])
+    assert proba[(fold == 3).to_numpy()] == pytest.approx(expected) and not np.isnan(proba).any()
+    assert (rows[3]["n_train"], rows[3]["n_test"]) == (len(train), (fold == 3).sum())
 
 
 def test_cv_predict_refuses_runs_without_a_fold(model_frame):
@@ -963,3 +984,550 @@ def test_quick_standins_are_the_same_whichever_rows_come_along(model_frame, dev)
     q = tm.quick_standins(model_frame)
     assert tm.quick_standins(dev).equals(q[dev.index])
     assert tm.quick_standins(model_frame.sample(frac=1, random_state=2)).sort_index().equals(q)
+
+
+# ---------------------------------------------------------------- tuning (stage 6)
+
+@pytest.mark.parametrize("family, full, quick", [("F2", 36, 9), ("F3", 14, 4), ("F4", 20, 5), ("F5", 20, 5), ("F6", 15, 4)])
+def test_search_settings_keep_to_the_budget(family, full, quick):
+    """Of the 15 draws of F3 two are the same, and only one of them is kept."""
+    settings, few = tm.search_settings(family, quick=False), tm.search_settings(family, quick=True)
+    texts = [tm.as_json(s) for s in settings]
+    assert len(settings) == full and len(few) == quick and len(set(texts)) == full
+    assert settings == tm.search_settings(family, quick=False) == [json.loads(text) for text in texts]      # plain Python values
+    assert all(mc.QUICK_PARAMS.get(family, {}).items() <= s.items() for s in few)
+    assert all(set(mc.COMPLEXITY[family]) <= set(s) for s in settings)                  # one_se_pick compares them by these
+
+
+def test_search_settings_lie_in_the_ranges():
+    def values(family, name):
+        return [s[name] for s in tm.search_settings(family, quick=False)]
+
+    assert sorted(set(values("F2", "C"))) == pytest.approx(np.geomspace(1e-3, 1e2, 12), rel=1e-4) and set(values("F2", "l1_ratio")) == {0, 0.5, 1}
+    assert set(values("F3", "max_features")) <= {"sqrt", 0.3, 0.5} and set(values("F3", "max_depth")) <= {None, 12, 20}
+    for family, name, low, high in [("F3", "min_samples_leaf", 1, 50), ("F4", "max_depth", 2, 6), ("F5", "max_depth", 2, 6)]:
+        assert all(isinstance(v, int) and low <= v <= high for v in values(family, name)), name
+    for family in ("F4", "F5"):
+        for name, low, high in [("min_child_weight", 1, 50), ("subsample", 0.6, 1), ("colsample_bytree", 0.5, 1),
+                                ("reg_lambda", 0.1, 30), ("gamma", 0, 2)]:
+            assert all(low <= v <= high for v in values(family, name)) and len(set(values(family, name))) == 20, name
+    assert np.median(values("F4", "reg_lambda")) < 5            # on a log scale the middle is 1.7, on an even one 15
+    assert {tuple(v) for v in values("F6", "hidden_layer_sizes")} <= {(32,), (64,), (64, 32)}
+    assert all(1e-5 <= v <= 1e-1 for v in values("F6", "alpha")) and set(values("F6", "max_iter")) <= {50, 100, 200}
+
+
+def test_search_settings_drop_repeated_draws(monkeypatch):
+    monkeypatch.setitem(mc.SEARCH_SPACES, "F3", {"max_depth": [None], "min_samples_leaf": ("whole", 1, 2)})
+    assert sorted(s["min_samples_leaf"] for s in tm.search_settings("F3", quick=False)) == [1, 2]
+
+
+def test_tune_scores_every_setting_on_repeat_1(dev, monkeypatch):
+    seen = []
+
+    def score(family, params, spec, data, repeats, jobs, stage="tune"):
+        seen.append((family, tm.as_json(params), tuple(repeats), stage))
+        return folds(BASE_RPS, repeat=1).assign(family=family, setting_id="x", fit_seconds=1)
+
+    monkeypatch.setattr(tm, "score_config", score)
+    rows = tm.tune(SPEC, dev, jobs=2, quick=True)
+    assert len(rows) == 5 * len(seen) and pd.Series([s[0] for s in seen]).value_counts().to_dict() == {"F2": 9, "F3": 4, "F4": 5, "F5": 5, "F6": 4}
+    assert len(set(seen)) == len(seen) and {s[2:] for s in seen} == {((1,), "tune")}
+
+
+def test_best_settings_are_the_three_lowest_without_a_failed_fold():
+    tried = [({"max_depth": None}, 0.03), ({"max_depth": 12}, 0.01), ({"max_depth": 20}, 0.02), ({"max_depth": 5}, 0.04)]
+    rows = pd.concat([folds(BASE_RPS + shift).assign(params=tm.as_json(params)) for params, shift in tried]
+                     + [folds(np.where(np.arange(5) == 1, np.nan, 0.001)).assign(params=tm.as_json({"max_depth": 1}))])
+    best = tm.best_settings(rows)
+    assert best == [{"max_depth": 12}, {"max_depth": 20}, {"max_depth": None}] and isinstance(best[0]["max_depth"], int)
+    assert tm.best_settings(rows[rows["params"] == tm.as_json({"max_depth": 1})]) == []
+
+
+def test_tree_count_is_the_median_and_adds_one_once():
+    assert tm.tree_count(pd.Series([9, 19, 99])) == 20                                  # best_iteration counts from 0
+    assert tm.tree_count(pd.Series([[0, 9, 29], [2, 19, 39], [7, 99, 59]])) == [3, 20, 40]
+    assert isinstance(tm.tree_count(pd.Series([4, 5])), int) and tm.tree_count(pd.Series([None, None])) is None
+
+
+# ---------------------------------------------------------------- the leaderboard (stage 7)
+
+def final_rows(shifts):
+    """Rows of cv_results.csv for repeats 2 and 3: shifts holds (family, params, what is added to BASE_RPS) of each setting."""
+    figures = {"stage": "final", "log_loss": 1.0, "accuracy": 0.6, "rmse_score": 0.7, "train_ar": 0.9, "fit_seconds": 2.0}
+    return pd.concat([folds(BASE_RPS + shift, repeat).assign(
+        family=family, setting_id=tm.setting_name(family, params), params=tm.as_json(params), ar=[0.5, 0.6, 0.7, 0.8, 0.9], **figures)
+        for family, params, shift in shifts for repeat in (2, 3)], ignore_index=True)
+
+
+def test_leaderboard_takes_the_simplest_setting_within_one_se():
+    deep, shallow, poor = ({"max_depth": d, "min_samples_leaf": 1, "max_features": 0.3} for d in (None, 12, 5))
+    rows = final_rows([("F3", deep, 0), ("F3", shallow, 0.0002 + JITTER), ("F3", poor, 0.05), ("F1", {}, 0.01), ("B0", {}, 0.1)])
+    board, pair_diff = tm.compare_families(rows, SPEC)
+    board = board.set_index("family")
+    assert board.index[:3].tolist() == ["F3", "F1", "B0"] and board["valid"].dtype == bool          # best first
+    f3 = board.loc["F3"]
+    assert f3["setting_id"] == tm.setting_name("F3", shallow) and f3["rps"] == pytest.approx(0.1002) and f3["n_predictors"] == 5
+    assert (f3["ar"], f3["accuracy"], f3["train_ar"], f3["fit_seconds"]) == pytest.approx((0.7, 0.6, 0.9, 2.0))
+    assert f3["ar_sd"] == pytest.approx(np.std([0.5, 0.6, 0.7, 0.8, 0.9] * 2, ddof=1))
+    assert board.loc[["F1", "B0"], "n_predictors"].tolist() == [4, 0]
+    gaps = pair_diff.set_index(["a", "b"])
+    assert len(gaps) == 6 and gaps.loc[("F1", "F3"), "diff"] == pytest.approx(0.0098) == -gaps.loc[("F3", "F1"), "diff"]
+    assert gaps.loc[("F1", "F3"), "se"] == pytest.approx(mm.nadeau_bengio_se(np.tile(JITTER, 2), 800, 200))
+
+
+def test_leaderboard_leaves_out_families_that_failed(caplog):
+    """F4 has no setting that survived the tuning, F5 none that survived the final folds, and one of F6 did."""
+    small, large = ({"hidden_layer_sizes": [n], "alpha": 0.1, "max_iter": 50} for n in (32, 64))
+    failed = np.where(np.arange(5) == 2, np.nan, 0)
+    rows = final_rows([("F1", {}, 0), ("F2", {"C": 1, "l1_ratio": 0}, 0.01), ("F3", {"max_depth": 5, "min_samples_leaf": 1, "max_features": 0.3}, 0.02),
+                       ("F5", {"max_depth": 2, "min_child_weight": 1, "reg_lambda": 1, "gamma": 0}, failed), ("F6", small, failed), ("F6", large, 0.03),
+                       ("B1", {}, 0.1)])
+    with caplog.at_level(logging.WARNING):
+        board, pair_diff = tm.compare_families(rows, SPEC)
+    board = board.set_index("family")
+    assert board["valid"].to_dict() == {"F1": True, "F2": True, "F3": True, "F6": True, "B1": True, "F4": False, "F5": False, "B0": False, "B2": False}
+    assert "tuning" in board.loc["F4", "note"] and "final" in board.loc["F5", "note"] and board.loc[["F1", "F6"], "note"].eq("").all()
+    assert board.loc["F6", "setting_id"] == tm.setting_name("F6", large) and board.loc[["F4", "F5"], "rps"].isna().all()
+    assert not {"F4", "F5"} & set(pair_diff["a"]) and pair_diff.notna().all(axis=None) and len(pair_diff) == 5 * 4
+    assert "F4" in caplog.text and "F5" in caplog.text
+    assert [c["family"] for c in tm.choose_candidates(board.reset_index(), pair_diff, False)] == ["F1", "F3", "F2"]
+
+
+def test_finalists_are_scored_on_the_final_repeats_and_keep_the_predictions(dev, spec):
+    rows, proba = tm.score_finalists({"B1": [{}], "F4": [FEW_TREES, FEW_TREES | {"max_depth": 2}]}, spec, dev, [2, 3], jobs=2)
+    assert rows.groupby(["family", "setting_id", "repeat"], sort=False).size().tolist() == [5] * 6 and set(rows["stage"]) == {"final"}
+    assert list(rows) == CV_RESULTS_COLUMNS and set(proba) == set(rows["setting_id"])
+    by_hand, _ = tm.cv_predict(om.build_model("B1", {}, spec), dev, dev["y"], dev["group_id"], dev["cv_fold_r2"])
+    assert proba[tm.setting_name("B1", {})] == pytest.approx(by_hand)           # of repeat 2, the first one given
+
+
+# ---------------------------------------------------------------- calibration (stage 9)
+
+def made_up_probabilities(sharpen, n=4000):
+    """Probabilities, the classes drawn from them, and folds. The probabilities are then made too sure by `sharpen`."""
+    rng = np.random.default_rng(0)
+    proba = rng.dirichlet(np.ones(4), size=n)
+    y = (rng.random(n)[:, None] > proba.cumsum(axis=1)).sum(axis=1)
+    return om.apply_temperature(proba, 1 / sharpen), y, np.arange(n) % 5
+
+
+def test_calibrate_corrects_a_model_that_is_too_sure():
+    proba, y, fold = made_up_probabilities(sharpen=2)
+    temperature, facts = tm.calibrate(proba, y, fold)
+    assert temperature == pytest.approx(2, abs=0.15) == facts["temperature"] and facts["used"]
+    assert max(facts["before"][f"ece_{k}"] for k in range(3)) > 0.03 > max(facts["after"][f"ece_{k}"] for k in range(3))
+    assert facts["after"]["log_loss"] < facts["before"]["log_loss"] == pytest.approx(mm.all_metrics(y, proba)["log_loss"])
+
+
+def test_calibrate_leaves_a_calibrated_model_alone():
+    proba, y, fold = made_up_probabilities(sharpen=1)
+    temperature, facts = tm.calibrate(proba, y, fold)
+    assert temperature is None and not facts["used"] and facts["temperature"] == pytest.approx(1, abs=0.1)
+    assert tm.with_temperature(proba, None) is proba
+    assert tm.with_temperature(proba, 2.0) == pytest.approx(om.apply_temperature(proba, 2.0))
+
+
+def test_calibrate_needs_a_gain_on_runs_the_temperature_was_not_fitted_on():
+    """Every fold is off in another direction: one temperature for all cannot help, although the errors are large."""
+    proba, y, fold = made_up_probabilities(sharpen=1)
+    proba = np.where((fold % 2 == 0)[:, None], om.apply_temperature(proba, 0.4), om.apply_temperature(proba, 5))
+    worst = max(mm.all_metrics(y, proba)[f"ece_{k}"] for k in range(3))
+    temperature, facts = tm.calibrate(proba, y, np.where(fold % 2 == 0, 0, 1))
+    assert worst > 0.03 and temperature is None and facts["after"]["log_loss"] > facts["before"]["log_loss"]
+
+
+# ---------------------------------------------------------------- development figures (stages 10 and 11)
+
+def test_learning_curves_fit_on_a_growing_share_of_the_groups(dev, spec, monkeypatch):
+    fitted_on, fit_model = [], om.fit_model
+
+    def spy(model, X, y, groups):
+        fitted_on.append(set(X["group_id"]))
+        return fit_model(model, X, y, groups)
+
+    candidates = [{"slot": 1, "family": "B1", "params": {}}]
+    full = tm.score_config("B1", {}, spec, dev, [2, 3], jobs=1, stage="final")
+    monkeypatch.setattr(om, "fit_model", spy)
+    curve = tm.learning_curves(candidates, spec, dev, full, repeat=2, shares=(0.25, 0.5, 1), jobs=1)
+    assert curve["share"].tolist() == [0.25, 0.5, 1] and (curve["slot"] == 1).all() and (curve["family"] == "B1").all()
+    n = dev["group_id"].nunique()
+    assert curve["n_groups"].tolist() == [round(n / 4), round(n / 2), n] and curve["n_train"].is_monotonic_increasing
+    assert len(fitted_on) == 10                                                 # the whole set was fitted in stage 7 already
+    assert all(small <= large for small, large in zip(fitted_on[:5], fitted_on[5:]))
+    assert len(set.union(*fitted_on[:5])) == curve["n_groups"][0]
+    last = full[full["repeat"] == 2]
+    assert curve.loc[2, ["rps", "ar", "train_ar"]].tolist() == pytest.approx(last[["rps", "ar", "train_ar"]].mean().tolist())
+
+
+def test_fold_numbers_keep_groups_whole(dev):
+    fold = tm.fold_numbers(dev["trail_id"], 202)
+    assert set(fold) == set(range(5)) and pd.Series(fold).groupby(dev["trail_id"].to_numpy()).nunique().max() == 1
+    assert (fold == tm.fold_numbers(dev["trail_id"], 202)).all() and (fold != tm.fold_numbers(dev["trail_id"], 203)).any()
+
+
+def test_in_resort_cv_holds_out_trails_but_stops_early_on_groups(dev, spec, monkeypatch):
+    calls, cv_predict = [], tm.cv_predict
+
+    def spy(model, X, y, groups, folds, label="", fit_on=None):
+        calls.append((label, np.asarray(groups), folds))
+        return cv_predict(model, X, y, groups, folds, label, fit_on)
+
+    monkeypatch.setattr(tm, "cv_predict", spy)
+    entries = {"candidate_1": {"family": "F4", "params": FEW_TREES, "temperature": 1.5}, "B1": {"family": "B1", "params": {}, "temperature": None}}
+    grouped = {name: cv_predict(om.build_model(e["family"], e["params"], spec), dev, dev["y"], dev["group_id"], dev["cv_fold_r2"])[0]
+               for name, e in entries.items()}
+    result = tm.in_resort_cv(entries, grouped, spec, dev, jobs=1)
+    assert set(result) == set(entries) and set(result["B1"]) == {"accuracy", "ar", "rps", "rmse_score"}
+    for _, groups, fold in calls:
+        assert (groups == dev["group_id"]).all() and (fold == tm.fold_numbers(dev["trail_id"], 202)).all()
+        shared = pd.Series(fold).groupby(dev["group_id"].to_numpy()).nunique()
+        assert shared.max() == 5                                                # a resort is on both sides
+    for name, entry in entries.items():
+        proba, _ = cv_predict(om.build_model(entry["family"], entry["params"], spec), dev, dev["y"], dev["group_id"], calls[0][2])
+        for metric, facts in result[name].items():
+            both = [mm.all_metrics(dev["y"].to_numpy(), tm.with_temperature(p, entry["temperature"]))[metric] for p in (grouped[name], proba)]
+            assert [facts["grouped"], facts["in_resort"], facts["gap"]] == pytest.approx([*both, both[1] - both[0]]), (name, metric)
+
+
+def test_covariate_shift_tells_whether_the_unrated_runs_look_different(dev, spec):
+    rng = np.random.default_rng(1)
+    same = rng.random(len(dev)) < 0.3
+    assert tm.covariate_shift(spec, dev[~same], dev[same].assign(y=np.nan), FEW_TREES) == pytest.approx(0.5, abs=0.12)
+    longer = dev[same].assign(y=np.nan, length_m=lambda d: d["length_m"] + 20_000)
+    assert tm.covariate_shift(spec, dev[~same], longer, FEW_TREES) > 0.95
+
+
+def test_gates_label_what_failed():
+    rps = {"F1": 0.100, "F4": 0.080, "F5": 0.0952, "B1": 0.101}
+    board_ = board(rps, accuracy=[0.6, 0.76, 0.75, 0.59], ar=[.7, .8, .8, .69], train_ar=[.71, .95, .85, .69], ar_sd=[.01, .02, .03, .04])
+    candidates = [{"slot": 1, "family": "F1"}, {"slot": 2, "family": "F4"}, {"slot": 3, "family": "F5"}]
+    gates = tm.check_gates(candidates, board_, pairs(rps, 0.003))
+    checks = pd.DataFrame(gates["checks"]).set_index(["gate", "slot"])
+    slope, leak = (checks.loc[gate] for gate in ("better than the slope rule", "no sign of leakage"))
+    assert slope["passed"].tolist() == [False, True, False] and leak["passed"].tolist() == [True, False, True]      # F5: just under two SE
+    assert slope.loc[1, "message"] == "no better than the slope rule" and leak.loc[2, "message"] == "possible leakage, review before trusting"
+    assert slope.loc[2, "message"] == leak.loc[1, "message"] == "" and leak["value"].tolist() == [0.6, 0.76, 0.75]
+    info = pd.DataFrame(gates["info"]).set_index("slot")
+    assert info["train_ar_gap"].tolist() == pytest.approx([.01, .15, .05]) and info["ar_sd"].tolist() == [.01, .02, .03]
+    assert (info["b1_ar_sd"] == .04).all()
+
+
+def test_plain_makes_valid_json():
+    value = {"a": np.float64(1.5), "b": [np.int64(2), math.nan, (np.nan, True)], "c": {"d": None, "e": np.bool_(False), "f": "text"}}
+    assert json.loads(json.dumps(tm.plain(value), allow_nan=False)) == {"a": 1.5, "b": [2, None, [None, True]], "c": {"d": None, "e": False, "f": "text"}}
+
+
+# ---------------------------------------------------------------- the whole script
+
+def read_results(folder):
+    """development.json and candidates.json of a run. They must be valid JSON, which knows no NaN."""
+    def no_constant(name):
+        raise AssertionError(f"{name} is not JSON")
+    return tuple(json.loads((folder / name).read_text(), parse_constant=no_constant) for name in ("development.json", "candidates.json"))
+
+
+def test_quick_run_end_to_end(quick_model_dir):
+    q = quick_model_dir / "model" / "quick"
+    assert (q / "candidates.json").exists() and not (quick_model_dir / "model" / "candidates.json").exists()
+    c = json.loads((q / "candidates.json").read_text())
+    assert len(c["candidates"]) == 3 and len({x["family"] for x in c["candidates"]}) == 3 and c["openings"] == []
+    dev = json.loads((q / "development.json").read_text())
+    assert DEVELOPMENT_KEYS <= set(dev)
+    oof = pd.read_csv(q / "oof_predictions.csv")
+    assert set(oof["model"]) == {"candidate_1", "candidate_2", "candidate_3", "B0", "B1", "B2"}
+    assert {"p0", "p3", "raw_p0", "raw_p3", "y", "group_id"} <= set(oof.columns)
+    assert sorted(p.name for p in (q / "models").iterdir()) == sorted(MODEL_FILES)
+    for name in ("variable_analysis.csv", "binning.json", "correlation.csv", "selection_log.csv", "feature_spec.json", "cv_results.csv"):
+        assert (q / name).exists()
+    assert dev["recommended"] == c["recommended"] and dev["recommended"] in (1, 2, 3)
+
+
+def test_quick_run_leaves_out_its_stand_in_test_fold(quick_model_dir, model_frame):
+    oof = pd.read_csv(quick_model_dir / "model" / "quick" / "oof_predictions.csv", dtype={"osm_key": str})
+    held_out = set(model_frame.loc[tm.quick_standins(model_frame) != "", "osm_key"]) | set(model_frame.loc[model_frame["split"] != "dev", "osm_key"])
+    assert not held_out & set(oof["osm_key"])
+
+
+def test_final_tree_count_comes_from_the_folds(quick_model_dir):
+    q = quick_model_dir / "model" / "quick"
+    c = json.loads((q / "candidates.json").read_text())
+    assert all(x["n_trees"] for x in c["candidates"] if x["family"] in ("F4", "F5"))
+    assert all(x["n_trees"] is None for x in c["candidates"] if x["family"] not in ("F4", "F5"))
+    rows = pd.read_csv(q / "cv_results.csv").query("stage == 'final'")
+    for x in c["candidates"]:
+        if x["n_trees"]:
+            best = [json.loads(text) for text in rows.loc[rows["setting_id"] == tm.setting_name(x["family"], x["params"]), "best_iteration"].astype(str)]
+            assert np.shape(best)[0] == 4 and x["n_trees"] == np.rint(np.median(np.array(best) + 1, axis=0)).tolist()
+            fitted = joblib.load(q / "models" / f"candidate_{x['slot']}.joblib")["model"][-1].estimator_
+            boosters = getattr(fitted, "estimators_", [fitted])
+            assert [b.get_booster().num_boosted_rounds() for b in boosters] == np.atleast_1d(x["n_trees"]).tolist()
+
+
+def test_quick_run_writes_nothing_outside_its_folder(quick_model_dir):
+    model = quick_model_dir / "model"
+    assert {f.name for f in quick_model_dir.iterdir()} == {"model"}
+    assert {f.name for f in model.iterdir()} == {"quick", "difficulty_model_data.csv", "difficulty_cleaning.json", "difficulty_dataset.json"}
+    assert not list(model.rglob("tmp_*"))
+
+
+def test_quick_run_tries_a_quarter_of_the_settings(quick_model_dir):
+    rows = pd.read_csv(quick_model_dir / "model" / "quick" / "cv_results.csv")
+    assert list(rows) == CV_RESULTS_COLUMNS and set(rows["repeat"]) == {1} and set(rows["fold"]) == {1, 2, 3, 4}
+    tuned, final = (rows[rows["stage"] == stage] for stage in ("tune", "final"))
+    assert tuned.groupby("family")["setting_id"].nunique().to_dict() == {"F2": 9, "F3": 4, "F4": 5, "F5": 5, "F6": 4}
+    assert final.groupby("family")["setting_id"].nunique().to_dict() == dict.fromkeys(["F2", "F3", "F4", "F5", "F6"], 3) | dict.fromkeys(["F1", "B0", "B1", "B2"], 1)
+    assert not final.duplicated(["setting_id", "repeat", "fold"]).any() and final["rps"].notna().all()
+    for family, own in tuned.groupby("family"):
+        best = own.groupby("setting_id")["rps"].mean().nsmallest(3).index
+        assert set(final.loc[final["family"] == family, "setting_id"]) == set(best), family
+
+
+def test_out_of_fold_predictions_hold_every_run_once_per_model(quick_model_dir, model_frame):
+    q = quick_model_dir / "model" / "quick"
+    development, frozen = read_results(q)
+    oof = mc.read_table(q / "oof_predictions.csv")
+    assert list(oof) == ["osm_key", "group_id", "y", "model", "p0", "p1", "p2", "p3", "raw_p0", "raw_p1", "raw_p2", "raw_p3"]
+    train = model_frame[(model_frame["split"] == "dev") & (tm.quick_standins(model_frame) == "")]
+    rows = pd.read_csv(q / "cv_results.csv").query("stage == 'final'").groupby("setting_id")["accuracy"].apply(list)
+    settings = {f"candidate_{x['slot']}": (x["family"], x["params"], x["temperature"]) for x in frozen["candidates"]} | {b: (b, {}, None) for b in ("B0", "B1", "B2")}
+    for name, own in oof.groupby("model"):
+        family, params, temperature = settings[name]
+        assert own["osm_key"].tolist() == train["osm_key"].tolist() and own["y"].tolist() == train["y"].tolist()
+        raw, scaled = own[[f"raw_p{k}" for k in range(4)]].to_numpy(), own[[f"p{k}" for k in range(4)]].to_numpy()
+        assert raw.sum(axis=1) == pytest.approx(1) and scaled == pytest.approx(tm.with_temperature(raw, temperature))
+        right = pd.Series(raw.argmax(axis=1) == train["y"].to_numpy()).groupby(train["cv_fold_r1"].to_numpy()).mean()
+        assert right.tolist() == pytest.approx(rows[tm.setting_name(family, params)])           # the very predictions that were scored
+        grouped = development["in_resort_cv"][name]["rps"]["grouped"]
+        assert grouped == pytest.approx(mm.rps(train["y"].to_numpy(), scaled))
+
+
+def test_saved_models_are_the_frozen_candidates(quick_model_dir, model_frame):
+    q = quick_model_dir / "model" / "quick"
+    development, frozen = read_results(q)
+    spec = json.loads((q / "feature_spec.json").read_text())
+    train = mc.read_table(quick_model_dir / "model" / "difficulty_model_data.csv")
+    train = train[(train["split"] == "dev") & (tm.quick_standins(train) == "")]
+    for name in MODELS:
+        saved = joblib.load(q / "models" / (f"{name}.joblib" if name.startswith("c") else f"baseline_{name}.joblib"))
+        assert set(saved) == {"model", "temperature", "family", "columns"}
+        candidate = next((x for x in frozen["candidates"] if name == f"candidate_{x['slot']}"), {"family": name, "temperature": None})
+        assert (saved["family"], saved["temperature"]) == (candidate["family"], candidate["temperature"])
+        columns = spec[mc.FAMILY_LISTS[saved["family"]]]["columns"] if name.startswith("c") else {"B1": ["slope_p90_deg"], "B2": ["slope_p90_grp_rank"]}.get(name, [])
+        assert sorted(saved["columns"]) == sorted(columns)
+        proba = tm.with_temperature(saved["model"].predict_proba(train[saved["columns"]]), saved["temperature"])
+        assert mm.all_metrics(train["y"].to_numpy(), proba)["rps"] == pytest.approx(development["train_metrics"][name]["rps"], rel=1e-6)
+        assert set(development["train_metrics"][name]) == set(mm.METRIC_KEYS) and development["train_metrics"][name]["n"] == len(train)
+
+
+def test_development_figures_are_complete(quick_model_dir):
+    development, frozen = read_results(quick_model_dir / "model" / "quick")
+    leaders = pd.DataFrame(development["leaderboard"]).set_index("family")
+    assert set(leaders.index) == {*mc.FAMILY_SIMPLICITY, "B0", "B1", "B2"}
+    assert (leaders.drop("B0")["rps"].dropna() < leaders.loc["B0", "rps"]).all()            # everything beats the class shares
+    n_valid = leaders["valid"].sum()
+    assert len(development["pair_diff"]) == n_valid * (n_valid - 1) and set(development["pair_diff"][0]) == {"a", "b", "diff", "se"}
+    curves = pd.DataFrame(development["learning_curves"])
+    assert curves.groupby("slot")["share"].apply(list).to_dict() == {slot: [0.5, 1] for slot in (1, 2, 3)}
+    assert set(development["calibration"]) == {"candidate_1", "candidate_2", "candidate_3"} and 0 <= development["covariate_shift_auc"] <= 1
+    for x in frozen["candidates"]:
+        used = development["calibration"][f"candidate_{x['slot']}"]
+        assert x["temperature"] == (used["temperature"] if used["used"] else None)
+        assert set(x) == {"slot", "family", "params", "n_trees", "temperature", "reason"}
+        assert tm.setting_name(x["family"], x["params"]) == leaders.loc[x["family"], "setting_id"]
+    assert set(development["in_resort_cv"]) == set(development["train_metrics"]) == set(MODELS)
+    assert len(development["gates"]["checks"]) == 6 and len(development["gates"]["info"]) == 3
+    po = pd.DataFrame(development["proportional_odds"])
+    linear = json.loads((quick_model_dir / "model" / "quick" / "feature_spec.json").read_text())["linear"]
+    assert {"variable", "column", "slope_0", "se_2", "max_gap_se", "violates"} <= set(po) and set(po["variable"]) == set(linear["columns"])
+    cleaning = json.loads((quick_model_dir / "model" / "difficulty_cleaning.json").read_text())
+    assert development["splits"] == cleaning["splits"] and {"python", "scikit-learn", "xgboost", "statsmodels"} <= set(development["versions"])
+    data = quick_model_dir / "model" / "difficulty_model_data.csv"
+    assert development["inputs"]["difficulty_model_data"] == file_signature(data) and development["rules_hash"] == tm.rules_hash()
+    assert frozen["data_signature"] == tm.data_signature(mc.read_table(data))
+
+
+@pytest.fixture
+def finished(quick_model_dir, tmp_path):
+    """A data folder with a finished run that is not a quick one: the results of the quick run, moved to the real place.
+
+    Its development.json fits the copied dataset, so the run counts as up to date.
+    """
+    model = tmp_path / "model"
+    shutil.copytree(quick_model_dir / "model" / "quick", model)
+    for name in ("difficulty_model_data.csv", "difficulty_cleaning.json", "difficulty_dataset.json"):
+        shutil.copy(quick_model_dir / "model" / name, model / name)
+    edit_json(model / "development.json", inputs={name: file_signature(model / file) for name, file in (
+        ("difficulty_model_data", "difficulty_model_data.csv"), ("difficulty_cleaning", "difficulty_cleaning.json"))})
+    return tmp_path
+
+
+def edit_json(path, **changes):
+    """Replace some keys of a JSON file."""
+    path.write_text(json.dumps(json.loads(path.read_text()) | changes))
+
+
+def contents(folder):
+    """Every file under a folder with its bytes."""
+    return {f.relative_to(folder): f.read_bytes() for f in folder.rglob("*") if f.is_file()}
+
+
+class Trained(Exception):
+    """Raised in place of the training, to see whether it would have started and with what."""
+
+
+@pytest.fixture
+def no_training(monkeypatch):
+    """Replace the training by an exception that holds its arguments."""
+    def develop(*args):
+        raise Trained(*args)
+    monkeypatch.setattr(tm, "develop", develop)
+
+
+def test_main_does_nothing_when_up_to_date(finished, no_training, caplog, capsys):
+    before = contents(finished)
+    with caplog.at_level(logging.INFO):
+        tm.main(["--data-dir", str(finished)])
+    assert "up to date" in caplog.text and contents(finished) == before and capsys.readouterr().out == ""
+    open_once(finished / "model" / "candidates.json")           # freshness comes before the lock
+    tm.main(["--data-dir", str(finished)])
+
+
+def test_report_prints_the_stored_summary(finished, no_training, capsys):
+    before = contents(finished)
+    tm.main(["--data-dir", str(finished), "--report"])
+    text = capsys.readouterr().out
+    development, frozen = read_results(finished / "model")
+    assert all(x["reason"] in text for x in frozen["candidates"]) and "B0" in text and contents(finished) == before
+    assert f"recommended: candidate {development['recommended']}" in text
+    for check in development["gates"]["checks"]:
+        assert check["gate"] in text
+
+
+@pytest.mark.parametrize("change", ["data", "cleaning", "code", "force", "missing model", "missing candidates", "other candidates"])
+def test_main_trains_when_something_changed(finished, no_training, change):
+    model = finished / "model"
+    if change == "data":
+        mc.read_table(model / "difficulty_model_data.csv")[:-1].to_csv(model / "difficulty_model_data.csv", index=False)
+    elif change == "cleaning":
+        edit_json(model / "difficulty_cleaning.json", rows=1)
+    elif change == "code":
+        edit_json(model / "development.json", rules_hash="other")
+    elif change == "missing model":
+        (model / "models" / "candidate_2.joblib").unlink()
+    elif change == "missing candidates":
+        (model / "candidates.json").unlink()
+    elif change == "other candidates":          # a run that stopped between development.json and the freeze
+        edit_json(model / "candidates.json", candidates_md5="other")
+    with pytest.raises(Trained):
+        tm.main(["--data-dir", str(finished), *(["--force"] if change == "force" else [])])
+
+
+def test_training_gets_development_runs_only(finished, no_training, model_frame):
+    dev = model_frame[model_frame["split"] == "dev"]
+    for flags, keys in (["--force"], set(dev["osm_key"])), (["--quick"], set(dev.loc[tm.quick_standins(dev) == "", "osm_key"])):
+        with pytest.raises(Trained) as started:
+            tm.main(["--data-dir", str(finished), "--jobs", "3", *flags])
+        runs, score_only, jobs, quick = started.value.args
+        assert set(runs["osm_key"]) == keys and set(score_only["status"]) == {"score_only"} and (jobs, quick) == (3, flags == ["--quick"])
+    assert set(runs["cv_fold_r1"]) == {1, 2, 3, 4}
+
+
+def test_main_respects_the_lock(finished, no_training, monkeypatch, caplog):
+    """After the test sets were opened: quiet when only this script changed, an error otherwise, on with --refreeze."""
+    path, development = finished / "model" / "candidates.json", finished / "model" / "development.json"
+    open_once(path)
+    with pytest.raises(SystemExit, match="test set has been opened"):
+        tm.main(["--data-dir", str(finished), "--force"])               # nothing changed: no reason to train again
+    stored = json.loads(development.read_text())["rules"]
+    edit_json(development, rules_hash="other", rules=stored | {"script_md5": "other"})
+    before = contents(finished)
+    with caplog.at_level(logging.WARNING), pytest.raises(SystemExit) as stopped:
+        tm.main(["--data-dir", str(finished)])
+    assert stopped.value.code == 0 and "test set has been opened" in caplog.text and contents(finished) == before
+    with pytest.raises(Trained):
+        tm.main(["--data-dir", str(finished), "--refreeze"])
+    with pytest.raises(Trained):
+        tm.main(["--data-dir", str(finished), "--quick"])               # has a lock of its own
+    for rules in (stored | {"config_hash": "other"}, stored | {"script_md5": "other", "config_hash": "other"}):
+        edit_json(development, rules=rules)
+        with pytest.raises(SystemExit, match="test set has been opened"):
+            tm.main(["--data-dir", str(finished)])
+    edit_json(development, rules=stored | {"script_md5": "other"})
+    edit_json(finished / "model" / "difficulty_cleaning.json", rows=1)
+    with pytest.raises(SystemExit, match="test set has been opened"):
+        tm.main(["--data-dir", str(finished)])
+
+
+@pytest.fixture
+def results(quick_model_dir):
+    """What the training of the quick run returned, put together again from its files. Change only a copy."""
+    q = quick_model_dir / "model" / "quick"
+    development, frozen = read_results(q)
+    kept = set(development) - {"splits", "versions", "rules_hash", "rules", "script_md5", "inputs", "candidates_md5", "quick", "started", "finished"}
+    tables = {name: pd.read_csv(q / f"{name}.csv", index_col=0 if name == "correlation" else None) for name in ("variable_analysis", "correlation", "selection_log")}
+    return {"spec": json.loads((q / "feature_spec.json").read_text()), "cv_results": pd.read_csv(q / "cv_results.csv"),
+            "tables": tables | {name: json.loads((q / f"{name}.json").read_text()) for name in ("binning", "binning_base")},
+            "oof": mc.read_table(q / "oof_predictions.csv"), "candidates": frozen["candidates"],
+            "models": {name: joblib.load(q / tm.model_file(name)) for name in MODELS}, "development": {key: development[key] for key in kept}}
+
+
+def test_a_real_run_writes_results_and_the_history(finished, monkeypatch, results, caplog):
+    path = finished / "model" / "candidates.json"
+    open_once(path)
+    first = json.loads(path.read_text())
+    swapped = [c | {"reason": "another"} for c in results["candidates"]]
+    monkeypatch.setattr(tm, "self_checks", lambda *args: [])                # these are the results of the quick run
+    monkeypatch.setattr(tm, "develop", lambda *args: results | {"candidates": swapped})
+    before = contents(finished)
+    tm.main(["--data-dir", str(finished), "--refreeze", "--force", "--report"])
+    assert contents(finished) == before                                     # --report trains, but writes nothing
+    tm.main(["--data-dir", str(finished), "--refreeze", "--force"])
+    development, frozen = read_results(finished / "model")
+    assert frozen["candidates"] == swapped and len(frozen["openings"]) == 1 and frozen["refreezes"][0]["replaced_md5"] == first["candidates_md5"]
+    assert development["candidates_md5"] == frozen["candidates_md5"] != first["candidates_md5"] and not development["quick"]
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        tm.main(["--data-dir", str(finished)])
+    assert "up to date" in caplog.text
+
+
+def test_main_stops_when_the_data_change_while_it_trains(finished, monkeypatch, results):
+    data = finished / "model" / "difficulty_model_data.csv"
+
+    def develop(*args):
+        mc.read_table(data).assign(length_m=1.0).to_csv(data, index=False)
+        return results
+
+    monkeypatch.setattr(tm, "develop", develop)
+    monkeypatch.setattr(tm, "self_checks", lambda *args: [])
+    before = contents(finished)
+    with pytest.raises(SystemExit, match="changed while"):
+        tm.main(["--data-dir", str(finished), "--force"])
+    after = contents(finished)
+    assert {name for name in before if before[name] != after[name]} == {Path("model/difficulty_model_data.csv")} and set(after) == set(before)
+
+
+@pytest.mark.parametrize("name", ["difficulty_model_data.csv", "difficulty_cleaning.json"])
+def test_main_needs_the_cleaned_dataset(finished, no_training, name):
+    (finished / "model" / name).unlink()
+    with pytest.raises(SystemExit, match="clean_dataset.py first"):
+        tm.main(["--data-dir", str(finished)])
+
+
+def test_self_checks_find_what_must_not_be_written(finished, monkeypatch, results, model_frame, capsys):
+    train = model_frame[(model_frame["split"] == "dev") & (tm.quick_standins(model_frame) == "")]
+    assert tm.self_checks(results, train) == []
+    oof, spec = results["oof"], results["spec"]
+    stranger = oof.assign(osm_key=oof["osm_key"].mask(oof.index == 0, "w1"))
+    unfinished = results["models"] | {"B1": results["models"]["B1"] | {"model": om.build_model("B1", {}, {}).fit(train, train["y"])}}
+    unfinished["B1"]["model"][-1].converged_ = False
+    leaking = spec | {"tree": spec["tree"] | {"columns": [*spec["tree"]["columns"], "lat"]}}
+    for broken, message in [({"oof": oof[1:]}, "one prediction"), ({"oof": stranger}, "one prediction"), ({"oof": oof.assign(p0=np.nan)}, "add up"),
+                            ({"spec": leaking}, "lat"), ({"models": unfinished}, "B1")]:
+        failures = tm.self_checks(results | broken, train)
+        assert len(failures) == 1 and message in failures[0]
+    monkeypatch.setattr(tm, "develop", lambda *args: results | {"oof": oof[1:]})
+    before = contents(finished)
+    with pytest.raises(SystemExit, match="nothing written"):
+        tm.main(["--data-dir", str(finished), "--quick"])
+    assert contents(finished) == before and "SELF-CHECK FAILED" in capsys.readouterr().out
