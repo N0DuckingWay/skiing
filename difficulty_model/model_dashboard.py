@@ -157,6 +157,7 @@ DIRECTIONS = {1: "harder", -1: "easier", 0: "none"}     # sign of an effect -> w
 METRICS = {  # metric -> (name, format of its values, whether a higher or lower value is better; "" if neither)
     "accuracy": ("Accuracy", "share", "higher"),
     "within_one": ("Within one class", "share", "higher"),
+    "within_two": ("Within two classes", "share", "higher"),
     "ar": ("Accuracy ratio", "number", "higher"),
     "rmse_score": ("RMSE", "number", "lower"),
     "mse_score": ("MSE", "number", "lower"),
@@ -201,6 +202,7 @@ BIAS_MIN_RUNS = 5           # resorts with fewer test runs are only in its table
 FORMULAS = {  # metric -> how it is worked out, with the symbols explained above the table of section 14
     "accuracy": "share of runs with h = y",
     "within_one": "share of runs with |h − y| ≤ 1",
+    "within_two": "share of runs with |h − y| ≤ 2",
     "ar": "Somers' D of s given y: of all pairs of runs with different ratings, the share that s puts in the right order less "
           "the share it puts in the wrong one. Between two classes it is 2·AUC − 1",
     "rmse_score": "√ mean (y − s)²",

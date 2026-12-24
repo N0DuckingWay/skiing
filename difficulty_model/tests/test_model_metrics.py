@@ -97,6 +97,9 @@ def test_all_metrics_by_hand():
     m = mm.all_metrics(y, proba)
     assert m["accuracy"] == pytest.approx(3 / 6) and m["balanced_accuracy"] == pytest.approx((1 + 0 + 1 + 0.5) / 4)
     assert m["within_one"] == pytest.approx(5 / 6) and m["gross_error"] == pytest.approx(1 / 6)
+    assert m["within_two"] == 1
+    far = mm.all_metrics(np.array([0, 0, 3, 3]), 0.2 + 0.2 * np.eye(4)[[3, 3, 1, 1]])      # two runs off by 3, two by 2
+    assert far["within_two"] == pytest.approx(0.5) and far["within_one"] == 0
     assert m["over_rate"] == pytest.approx(1 / 6)       # run 2: called harder than it is rated
     assert m["under_rate"] == pytest.approx(2 / 6)      # runs 4 and 6: called easier
     f1 = np.array([2 / 3, 0, 2 / 3, 2 / 3])
@@ -160,6 +163,27 @@ def test_every_metric_is_nan_with_a_missing_probability():
     assert np.isnan([mm.weighted_kappa(y, proba, "quadratic"), mm.weighted_kappa(y, proba, "linear"), mm.rps(y, proba),
                      mm.mse_score(y, proba), mm.rmse_score(y, proba), *mm.threshold_ar(y, proba),
                      mm.accuracy_ratio(y, mm.expected_score(proba))]).all()
+
+
+def test_match_shares_by_hand():
+    counts = np.array([[2, 1, 0, 1], [1, 3, 0, 0], [0, 2, 4, 0], [0, 0, 1, 5]])      # row = official, column = model
+    got = mm.match_shares(counts)
+    assert got["n"] == 20
+    assert [got[k] for k in ("same", "harder", "easier")] == pytest.approx([0.7, 0.1, 0.2])
+    assert got["within_one"] == pytest.approx(0.95) and got["within_two"] == pytest.approx(0.95)    # one easy run called expert
+    easy = mm.match_shares(np.where(np.arange(4)[:, None] == 0, counts, 0))
+    assert easy["n"] == 4 and easy["easier"] == 0 and easy["same"] == pytest.approx(0.5)
+    assert np.isnan(mm.match_shares(np.zeros((4, 4), int))["same"])
+
+
+def test_match_shares_agree_with_all_metrics():
+    rng = np.random.default_rng(0)
+    y, proba = rng.integers(0, 4, 200), rng.dirichlet(np.ones(4), 200)
+    m, s = mm.all_metrics(y, proba), mm.match_shares(mm.confusion(y, proba))
+    for share, key in {"n": "n", "same": "accuracy", "harder": "over_rate", "easier": "under_rate",
+                       "within_one": "within_one", "within_two": "within_two"}.items():
+        assert s[share] == pytest.approx(m[key])
+    assert s["same"] + s["harder"] + s["easier"] == pytest.approx(1)
 
 
 def test_tables_of_no_runs_are_empty():

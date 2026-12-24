@@ -44,10 +44,10 @@ import model_config as mc
 HEADLINE_METRICS = ("accuracy", "within_one", "ar", "rmse_score", "mse_score", "qwk",
                     "rps")  # the metrics that get intervals and a place on the dashboard cards
 METRIC_KEYS = (             # everything all_metrics returns, in this order
-    "n", "accuracy", "balanced_accuracy", "f1_macro", "f1_weighted", "within_one", "gross_error", "under_rate",
-    "over_rate", "qwk", "lwk", "mcc", "kendall_tau", "ar", "ar_threshold_0", "ar_threshold_1", "ar_threshold_2",
-    "ks_0", "ks_1", "ks_2", "mse_score", "rmse_score", "mae_score", "r2_score", "mse_class", "rmse_class",
-    "mae_class", "rps", "rps_skill", "log_loss", "brier", "auc_ovr_macro", "ece_0", "ece_1", "ece_2")
+    "n", "accuracy", "balanced_accuracy", "f1_macro", "f1_weighted", "within_one", "within_two", "gross_error",
+    "under_rate", "over_rate", "qwk", "lwk", "mcc", "kendall_tau", "ar", "ar_threshold_0", "ar_threshold_1",
+    "ar_threshold_2", "ks_0", "ks_1", "ks_2", "mse_score", "rmse_score", "mae_score", "r2_score", "mse_class",
+    "rmse_class", "mae_class", "rps", "rps_skill", "log_loss", "brier", "auc_ovr_macro", "ece_0", "ece_1", "ece_2")
 
 
 # ---------------------------------------------------------------- figures taken from the probabilities
@@ -414,8 +414,9 @@ def all_metrics(y: np.ndarray, proba: np.ndarray) -> dict[str, float]:
     Returns:
         A value for each of METRIC_KEYS, in that order:
           n: number of runs.
-          accuracy, within_one, gross_error: share of runs whose most probable class is right,
-            at most one class off, or further off.
+          accuracy, within_one, within_two: share of runs whose most probable class is right, at
+            most one class off, or at most two.
+          gross_error: share of runs whose most probable class is more than one class off.
           under_rate, over_rate: share of runs called easier, or harder, than they are rated.
           balanced_accuracy: mean over the rated classes of the share called right.
           f1_macro, f1_weighted: mean F1 of the classes rated or predicted, each counting the
@@ -449,6 +450,7 @@ def all_metrics(y: np.ndarray, proba: np.ndarray) -> dict[str, float]:
         "balanced_accuracy": skm.recall_score(y, hard, labels=np.unique(y), average="macro"),
         "f1_macro": skm.f1_score(y, hard, average="macro"),
         "f1_weighted": skm.f1_score(y, hard, average="weighted"),
+        "within_two": np.mean(np.abs(hard - y) <= 2),
         "gross_error": np.mean(np.abs(hard - y) > 1),
         "under_rate": np.mean(hard < y),
         "over_rate": np.mean(hard > y),
@@ -518,6 +520,35 @@ def confusion(y: np.ndarray, proba: np.ndarray) -> np.ndarray:
     if not len(y):                                              # scikit-learn does not accept that
         return np.zeros((len(classes), len(classes)), dtype=int)
     return skm.confusion_matrix(y, hard_class(proba), labels=classes)
+
+
+def match_shares(counts: np.ndarray) -> dict[str, float]:
+    """Work out how often a model gives the official rating, and to which side it misses.
+
+    The scale limits the direction of a miss: an easy run cannot be called easier, and an expert
+    run cannot be called harder. So compare the shares harder and easier between models on the
+    same runs, not between the classes.
+
+    Args:
+        counts: (K, K) array of numbers of runs, as confusion returns it: row = official class,
+            column = most probable class. For the runs of one official class pass the same array
+            with the other rows set to 0, not the row alone.
+
+    Returns:
+        A dict with these keys:
+          n: number of runs.
+          same: share of runs given their official class.
+          harder, easier: share of runs given a class above, or below, the official one. With
+            same they add up to 1.
+          within_one, within_two: share of runs at most one, or two, classes off.
+        The shares are 0 to 1, and NaN without runs.
+    """
+    classes = np.arange(len(counts))
+    off = classes - classes[:, None]                            # classes too hard (above 0) or too easy (below 0)
+    kinds = {"same": off == 0, "harder": off > 0, "easier": off < 0, "within_one": np.abs(off) <= 1,
+             "within_two": np.abs(off) <= 2}
+    n = int(counts.sum())
+    return {"n": n} | {name: float(counts[which].sum() / n) if n else math.nan for name, which in kinds.items()}
 
 
 def decile_table(y: np.ndarray, proba: np.ndarray) -> pd.DataFrame:

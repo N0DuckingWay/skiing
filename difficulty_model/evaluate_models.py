@@ -625,7 +625,10 @@ def evaluate(predictions: pd.DataFrame, draws: int, jobs: int) -> tuple[dict, pd
 
 
 def print_summary(metrics: dict) -> None:
-    """Print the headline metrics of every model with their 95% intervals, for both test sets.
+    """Print the main results of every model, for both test sets.
+
+    Each test set gets two tables: the headline metrics with their 95% intervals, and below them how many runs were given
+    their official rating, a harder or an easier one, and one at most one or two classes off (model_metrics.match_shares).
 
     Args:
         metrics: The content of metrics.json, or what evaluate returned.
@@ -643,6 +646,11 @@ def print_summary(metrics: dict) -> None:
                               for name, values in by_model.items()})
         print(f"{TEST_SET_TITLES[test_set]}, {next(iter(by_model.values()))['n']:,} runs:")
         print(table.to_string())
+        counts = metrics["confusion"][test_set]
+        shares = pd.DataFrame([mm.match_shares(np.array(counts[name])) for name in by_model], index=list(by_model))
+        shares = shares.rename(columns={"n": "runs", "within_one": "within 1", "within_two": "within 2"})
+        print("The most probable class, compared with the official rating:")
+        print(shares.to_string(formatters={"runs": "{:,}".format}, float_format="{:.1%}".format))
 
 
 # ---------------------------------------------------------------- kinds of runs

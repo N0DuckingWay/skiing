@@ -971,6 +971,19 @@ def test_quick_evaluation_writes_every_key_and_file(quick_model_dir):
         assert m["notes"][key]
 
 
+def test_the_summary_says_how_often_the_official_rating_is_given(quick_model_dir, capsys):
+    metrics = read_metrics(quick_model_dir / "model" / "quick")
+    ev.print_summary(metrics)
+    lines = capsys.readouterr().out.splitlines()
+    heads = [i for i, line in enumerate(lines)
+             if all(words in line for words in ("same", "harder", "easier", "within 1", "within 2"))]
+    assert len(heads) == 2                                                          # one table per test set
+    for head, by_model in zip(heads, metrics["overall"].values(), strict=True):
+        for line, model in zip(lines[head + 1:head + 1 + len(MODELS)], MODELS, strict=True):        # one line per model
+            shares = [by_model[model][key] for key in ("accuracy", "over_rate", "under_rate", "within_one", "within_two")]
+            assert line.split() == [model, f"{by_model[model]['n']:,}", *(f"{100 * share:.1f}%" for share in shares)]
+
+
 def test_quick_errors_cover_all_rated_runs_with_the_recommended_model(quick_model_dir):
     q = quick_model_dir / "model" / "quick"
     errors = pd.read_csv(q / "difficulty_model_errors.csv")
