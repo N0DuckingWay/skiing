@@ -213,7 +213,7 @@ Puts the saved results on one page, `difficulty_model_dashboard.html`. It fits a
 python difficulty_model/model_dashboard.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 ```
 
-The page is a single file that opens in any browser without a network, in a light or a dark theme. Click a column heading to sort a table. Where results exist for both sets of test runs, a switch at the top of the section shows one or the other. Where there is a set of figures per candidate, metric or predictor, buttons or a list let you pick one.
+The page is a single file that opens in any browser without a network, in a light or a dark theme. Click a column heading to sort a table. A table that is wider than its box says so and scrolls sideways. Each section can be collapsed with the button beside its heading; the list at the side marks the section in view, and picking one there opens it again. Where results exist for both sets of test runs, a switch at the top of the section shows one or the other. Where there is a set of figures per candidate, metric or predictor, buttons or a list let you pick one.
 
 | Section | What it shows |
 |---|---|
@@ -223,7 +223,7 @@ The page is a single file that opens in any browser without a network, in a ligh
 | 4. Variable analysis | Every candidate predictor with what it says about the rating and why it was kept or dropped, a chart for each of them, which ones say the same, what each block of predictors is worth, and whether other runs would give the same choice |
 | 5. Transformation and normalization | What is done to each predictor before a model sees it, and why |
 | 6. Model development | The kinds of model and their settings, the comparison in cross-validation, learning curves, and how the candidates were chosen |
-| 7. Candidate specifications | Per candidate: its settings and predictors, the coefficients or the importance of the predictors, and how the score changes with them |
+| 7. Candidate specifications | Per candidate: its settings and predictors, the importance of the predictors, and how the score changes with them; for candidate 1, the benchmark, also its coefficients |
 | 8. Test results | All metrics with intervals, both test sets side by side, confusion matrices, ROC and CAP curves, and the spread of the scores |
 | 9. Calibration | Whether a probability of 70% comes true in 70% of the cases, predicted and rated class shares, and the temperature |
 | 10. Model comparison | The differences between the candidates with intervals and p values, how often they agree, and how far the results fall from the runs fitted on to the test runs |
@@ -232,7 +232,7 @@ The page is a single file that opens in any browser without a network, in a ligh
 | 13. Unlabelled and freeride runs | What the models call the runs without a rating, and whether those are like the rated ones |
 | 14. Limits, definitions and provenance | What the numbers do not show, the formula of every metric, and the data, settings, seeds and library versions behind the page |
 
-Before step 4 has run, the page shows the development and says "not available" where the test results will be. It is built again when a file it reads, the settings or the code changed. `--force` builds it anyway, `--report` prints the main results without writing, and `--quick` shows the smoke test of the other scripts (in `model/quick/`), whose results mean nothing. The quick page takes only the dataset files from `model/`; results that are missing in `model/quick/` are "not available", even when the full run has them. A page of more than 12 MB is not written.
+Before step 4 has run, the page shows the development and says "not available" or "not evaluated yet" where the test results will be. The same happens to results of an older `evaluate_models.py` that lack something the page needs: it names what is missing and asks you to run that script again. A group of runs without a resort name appears as "unnamed area near" its latitude and longitude, because the group ids are new with every build of the dataset. The page never shows where the files lie on your computer; the review files are links that work as long as the page stays in its folder. It is built again when a file it reads, the settings or the code changed. `--force` builds it anyway, `--report` prints the main results without writing, and `--quick` shows the smoke test of the other scripts (in `model/quick/`), whose results mean nothing. The quick page takes only the dataset files from `model/`; results that are missing in `model/quick/` are "not available", even when the full run has them. A page of more than 12 MB is not written.
 
 ## Settings
 `model_config.py` holds every setting that data, training and evaluation use: random seeds, the target classes, the lists of predictors a model may use, and the limits of the cleaning rules. What concerns only the dashboard (colours, names, the size limit) is at the top of `model_dashboard.py`, so that changing it never makes a new training necessary. The scripts record a hash of all of them, so they can tell when results were made with other settings.
