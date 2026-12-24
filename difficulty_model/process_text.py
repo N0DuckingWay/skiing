@@ -111,9 +111,10 @@ STEPS: tuple[Step, ...] = (
              "stream. OSM is OpenStreetMap, the free map that all of this starts from. A tag is a note that a mapper attached to "
              "a feature, such as `piste:difficulty=easy`. A way is a line in OSM, and a relation is a list of ways that belong "
              "together, such as a route."),
-            ("When a step is repeated", "The scripts can be run again at any time. One that finds its result up to date does "
-             "nothing. A result is first written under another name and gets its own name only when it is complete, so an "
-             "interrupted run never leaves half a file."),
+            ("When a step is repeated", "A script that finds its result up to date does nothing. The download is the exception: "
+             "it fetches a newer map, and then all that is made from the map has to be made again. Do not do that once the test "
+             "runs were opened; the page \"Data, settings and commands\" says why. A result is first written under another name "
+             "and gets its own name only when it is complete, so an interrupted run never leaves half a file."),
         )),
     Step(
         key="download", title="Download the map", scripts=("download_osm.py",),
@@ -1785,8 +1786,13 @@ WORDS: dict[str, str] = {
     "versions_note": "The models were trained with these. Load the saved models with the same ones.",
     "times_title": "How long each step took",
     "all_commands_title": "All commands, in order",
-    "all_commands_note": "Each needs the results of those before it. The command with `--final-test` is meant to be run once: "
-                         "it opens the test runs, and only the first look is blind. All others can be repeated at any time.",
+    "all_commands_note": "Each needs the results of those before it. A step that is started again does nothing while its files, "
+                         "settings and code are the same. The exception is the download, which fetches what has changed on the "
+                         "map since. When a step makes its files anew, the steps that use them must be run again as well. The "
+                         "command with `--final-test` is meant to be run once: it opens the test runs, and only the first look "
+                         "is blind. From then on the training refuses to train again, unless `--refreeze` forces it, which stays "
+                         "on record. And when the modelled runs have changed, they no longer fit the frozen models, and "
+                         "`evaluate_models.py` stops. So finish the download and every other change before the test.",
     "measures_title": "The measures",
     "symbols": "The symbols in the formulas: y is the official class as a number ({classes}), p_k the predicted probability of "
                "class k, s = Σ k·p_k the expected score, and h the class with the highest probability. P(y > k) is the sum of "

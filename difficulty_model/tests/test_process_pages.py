@@ -1223,7 +1223,20 @@ def test_provenance_lists_every_command_in_order_and_warns_of_the_test(quick_mod
              "evaluate_models.py", "model_dashboard.py"]
     assert [script for script in scripts if script in order] == order and "resort_viewer.py" in scripts
     assert "evaluate_models.py --data-dir \"<data folder>\" --final-test" in listed and listed.count("--final-test") == 1
-    assert "The command with --final-test is meant to be run once" in words_of(html)
+    words = words_of(html)
+    assert "The command with --final-test is meant to be run once" in words
+    assert "does nothing while its files, settings and code are the same" in words and "The exception is the download" in words
+    assert "the steps that use them must be run again as well" in words
+    assert "From then on the training refuses to train again" in words and "--refreeze" in words
+    assert "when the modelled runs have changed, they no longer fit the frozen models" in words
+
+
+def test_no_page_calls_it_harmless_to_repeat_a_step(quick_model_dir):
+    html = without_docstrings(process(quick_model_dir))
+    assert "at any time" not in words_of(html)                                # a finished test does not survive every repeat
+    overview, test = words_of(text_of(html, "overview")), words_of(text_of(html, "test"))
+    assert "The download is the exception" in overview and "once the test runs were opened" in overview
+    assert "the training refuses to train again" in test                                      # as the list of commands says it
 
 
 def test_provenance_says_from_what_the_results_were_made(quick_model_dir):
