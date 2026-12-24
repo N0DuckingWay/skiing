@@ -87,6 +87,7 @@ from load_database import ELEVATION_NAME, INPUT_NAME, LIFT_TYPES  # noqa: E402
 FOLDER_NAME = "resorts"                         # folder of the data files; with --resorts "_part" is added
 INDEX_NAME = "index.js"                         # the file about all resorts
 MANIFEST_NAME = "manifest.json"                 # the record of the build
+DATASET_NAME = "difficulty_dataset.csv"         # the dataset before the cleaning; only its size and time are looked at
 DATASET_RECORD = "difficulty_dataset.json"      # the record of build_dataset.py: which map the dataset was built from
 ALL_RUNS_NAME = "predictions_all_runs.csv"      # the predictions evaluate_models.py stores for every run
 STATES_NAME = "features_near_runs.gpkg"         # the only file with the outlines of the states and provinces
@@ -141,7 +142,7 @@ def input_files(data: Path, quick: bool) -> dict[str, Path]:
         quick: Whether to take the results of a quick run. The dataset itself has no quick version.
 
     Returns:
-        Every file that is read and exists, by its folder and name ("model/candidates.json"). The model files
+        Every file that is read or compared and exists, by its folder and name ("model/candidates.json"). The model files
         must exist too, but are not in the list: development.json holds their md5.
 
     Raises:
@@ -149,8 +150,8 @@ def input_files(data: Path, quick: bool) -> dict[str, Path]:
     """
     folder, out, dem = mc.model_dir(data, quick), data / "out", data / "dem"
     training = f"difficulty_model/train_models.py{' --quick' if quick else ''}"
-    needed = {mc.model_dir(data) / DATASET_RECORD: "difficulty_model/build_dataset.py",
-              mc.model_dir(data) / tm.DATA_NAME: "difficulty_model/clean_dataset.py",
+    needed = {**{mc.model_dir(data) / name: "difficulty_model/build_dataset.py" for name in (DATASET_NAME, DATASET_RECORD)},
+              **{mc.model_dir(data) / name: "difficulty_model/clean_dataset.py" for name in (tm.DATA_NAME, tm.CLEANING_NAME)},
               **{folder / name: training for name in ("candidates.json", "feature_spec.json", "development.json",
                                                       "oof_predictions.csv")},
               out / INPUT_NAME: "osm_data/merge_features.py", out / ELEVATION_NAME: "osm_data/elevation.py",
@@ -179,6 +180,23 @@ def check_map(data: Path) -> None:
     for path in (data / "out" / name for name in (INPUT_NAME, ELEVATION_NAME)):
         if record.get("inputs", {}).get(path.stem) != file_signature(path):
             sys.exit(f"The dataset was not built from {path.name} as it is now. Run difficulty_model/build_dataset.py first.")
+
+
+def check_cleaning(data: Path) -> None:
+    """Stop if the runs are not those of the present dataset. check_map comes first: a new dataset needs a new cleaning.
+
+    Without this, a map for which only build_dataset.py ran again would pass check_map, although the runs, their figures
+    and their predictions are still those of the old one.
+
+    Args:
+        data: The data directory.
+
+    Raises:
+        SystemExit: The dataset changed since clean_dataset.py read it.
+    """
+    record, dataset = read_json(mc.model_dir(data) / tm.CLEANING_NAME) or {}, mc.model_dir(data) / DATASET_NAME
+    if record.get("inputs", {}).get(dataset.stem) != file_signature(dataset):
+        sys.exit(f"{tm.DATA_NAME} was not made from {DATASET_NAME} as it is now. Run difficulty_model/clean_dataset.py first.")
 
 
 def write_js(path: Path, start: str, data: dict) -> None:
@@ -773,7 +791,7 @@ def run_facts(df: pd.DataFrame, proba: np.ndarray, nearby: pd.Series) -> dict[st
 
     Returns:
         osm_key -> the fields of the run in its file, all but l. c and p are None for a run that some candidate has
-        no prediction for.
+        no prediction for. twin says that the rating is kept back because the run may repeat a held-back one (drawn_twice).
     """
     predicted = np.isfinite(proba).all(axis=(0, 2))
     given, chances = [None] * len(df), [None] * len(df)
@@ -781,15 +799,17 @@ def run_facts(df: pd.DataFrame, proba: np.ndarray, nearby: pd.Series) -> dict[st
     for i, own, thousandths in zip(np.flatnonzero(predicted), classes, np.rint(1000 * proba[:, predicted]).swapaxes(0, 1)):
         given[i], chances[i] = own.tolist(), thousandths.astype(int).tolist()
     trained_on = set(df.loc[df["kind"] == "dev_unseen", "group_id"])
-    facts = {}
-    for row, own, thousandths, codes in zip(df.to_dict("records"), given, chances, rs.run_warnings(df, nearby, df["kind"])):
+    facts, twins = {}, drawn_twice(df, df["kind"] == "held_back")
+    for row, own, thousandths, codes, twin in zip(df.to_dict("records"), given, chances,
+                                                  rs.run_warnings(df, nearby, df["kind"]), twins.tolist()):
         pieces = (text(row["merged_ids"]) or "").split(";")
         facts[row["osm_key"]] = {
             "k": row["osm_key"], "n": text(row["name"]),
             "at": [round(row["lat"], PLACE_DIGITS), round(row["lon"], PLACE_DIGITS)], "kind": row["kind"],
             "y": None if pd.isna(row["y"]) else int(row["y"]), "raw": text(row["difficulty_raw"]), "c": own, "p": thousandths,
             "f": [short(row[column]) for column in rs.FIGURES], "w": codes, "seen": row["group_id"] in trained_on,
-            "drop": text(row["drop_rule"]), "also": text(row["label_conflict_values"]), "m": pieces if len(pieces) > 1 else None}
+            "drop": text(row["drop_rule"]), "twin": twin, "also": text(row["label_conflict_values"]),
+            "m": pieces if len(pieces) > 1 else None}
     return facts
 
 
@@ -1164,6 +1184,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(ev.refusal(problem, frozen, f"train_models.py{' --quick' if quick else ''}"))
     opened = tests_open(folder, frozen, data_path, quick)
     check_map(data)
+    check_cleaning(data)
 
     target = folder / (FOLDER_NAME + ("_part" if part else ""))
     facts = {"inputs": {name: file_signature(path) for name, path in files.items()}, "data_rules_hash": data_rules_hash(quick),

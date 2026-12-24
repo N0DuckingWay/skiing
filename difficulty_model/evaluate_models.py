@@ -1308,7 +1308,8 @@ def frozen_figures(candidate: dict, all_runs: pd.DataFrame, n_train: int, tests:
     Args:
         candidate: An entry of the candidates in candidates.json.
         all_runs: The table of predictions_all_runs.csv, by osm_key.
-        n_train: Number of runs the frozen candidate was fitted on.
+        n_train: Number of runs the frozen candidate was fitted on. Out-of-fold predictions in all_runs come from models
+            fitted on fewer (see leave_band_out in sensitivity).
         tests: The runs to measure it on, by test_set: those of refit.
 
     Returns:
@@ -1350,7 +1351,8 @@ def sensitivity(frozen: dict, frame: pd.DataFrame, spec: dict, all_runs: pd.Data
             candidate, so here the two are on different scales.
           leave_band_out: development and test runs together (test_set "pooled"), fitted on three longitude bands and
             measured on the fourth, named in left_out. The frozen row takes the out-of-fold predictions of its development
-            runs.
+            runs. Its n_train counts all development runs, as in the other frozen rows, but the models behind these
+            predictions were fitted without the fold of the run, on about 1 - 1 / N_FOLDS of them.
         constant_predictors were left out of the fit (without_constants). note says why figures are missing.
     """
     rated = frame[frame["status"] == "model"]

@@ -24,7 +24,7 @@ sys.path.insert(0, str(PACKAGE_DIR.parent / "osm_data"))
 import build_dataset as bd  # noqa: E402
 import model_config as mc  # noqa: E402
 import run_features as rf  # noqa: E402
-from elevation import BAND_COLUMNS, file_signature, sample_weights, slope_bands  # noqa: E402
+from elevation import BAND_COLUMNS, file_signature, line_flags, measure_line, sample_weights, slope_bands  # noqa: E402
 from merge_features import GEOD  # noqa: E402
 
 UTAH, WHISTLER = (-111.5, 40.6), (-122.9, 50.1)
@@ -128,6 +128,29 @@ def test_average_grade_does_not_depend_on_the_order_of_the_parts():
     # Drawn uphill, all of it: the same grade.
     uphill = swapped | {"n_parts": 2, "ascent_m": 122.0, "descent_m": 2.0}
     assert bd.derived_features(uphill)["avg_grade_pct"] == pytest.approx(20)
+
+
+def test_columns_that_depend_on_the_drawing_are_never_predictors():
+    """One run of two parts, measured as elevation.py does: drawn downhill, with its parts swapped, and drawn uphill.
+
+    Every dataset column that changes must stand in the second guard, NEVER_COLUMNS. drawn_uphill is what clean_dataset.py
+    makes of the ends, the climbs and the drops.
+    """
+    def columns(parts):
+        measured = measure_line([(np.linspace(0, 300, len(z)), np.array(z)) for z in parts], 600.0)
+        flags = line_flags("run", measured, 9, 9, {"usgs-1m"}, {"NAVD88"}, 1.0)
+        row = measured | {"elevation_flags": ";".join(flags), "length_m": 600.0, "n_parts": 2, "aspect_main_deg": 90.0,
+                          "forest_inside_pct": 0.0, "forest_near_pct": 0.0}
+        dataset = {bd.RENAMED.get(name, name): value for name, value in row.items()} | bd.derived_features(row)
+        return {name: value if isinstance(value, str) else round(value, 6) for name, value in dataset.items()}
+
+    upper, lower = [2120.0, 2070.0, 2030.0, 2036.0], [2030.0, 2020.0, 2000.0]
+    drawn = columns([upper, lower])
+    others = columns([lower, upper]), columns([upper[::-1], lower[::-1]])
+    changed = {name for name in drawn for other in others if other[name] != drawn[name]}
+    assert {"drop_m", "ele_start", "ele_end", "ascent_m", "descent_drawn_m", "avg_grade_drawn_pct",
+            "elevation_flags"} == changed
+    assert changed | {"drawn_uphill"} <= mc.NEVER_COLUMNS and not (changed | {"drawn_uphill"}) & set(mc.ALLOWLIST)
 
 
 def test_shape_features_sinuosity():

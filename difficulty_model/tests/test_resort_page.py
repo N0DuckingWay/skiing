@@ -163,12 +163,15 @@ def test_the_verdict(tmp_path):
         print(JSON.stringify([r("dev_unseen",1,[2],[[100,310,590,0]]),r("test_in",3,[3],[[0,0,300,700]]),
           r("dev_unseen",3,[0],[[998,0,0,2]],{raw:"extreme"}),r("unrated",null,[2],[[0,0,1000,0]]),
           r("freeride",null,[3],[[0,0,0,1000]],{raw:"freeride"}),r("held_back",null,null,null),r("dropped",2,null,null),
-          r("dropped",null,null,null),r("area",null,null,null)].map(run=>verdict(run,C,0))))""")
+          r("dropped",null,null,null),r("dropped",null,null,null,{twin:true}),r("area",null,null,null)]
+          .map(run=>verdict(run,C,0))))""")
     assert got == ["Official: Intermediate. Model: Advanced, one class harder. The model gave Intermediate 31%.",
                    "Official: Expert. Model: Expert, the same rating. The model gave Expert 70%.",
                    "Official: Expert (mapped as extreme). Model: Easy, three classes easier. The model gave Expert under 1%.",
                    "Official: none. Model: Advanced.", "Official: freeride. Model: Expert.", "",
-                   "Official: Advanced. No prediction.", "No prediction.", ""]      # the last but one: its rating may be hidden
+                   "Official: Advanced. No prediction.", "No prediction.",      # of a run without a rating
+                   "Official: not shown, because a run in or around this resort is held back for the final test, and this one "
+                   "may be a second drawing of it. No prediction.", ""]
 
 
 @needs_jsc

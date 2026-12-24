@@ -1,6 +1,7 @@
 """Tests of resort_viewer.py: what the data files hold, and that nothing about a held-back test run gets into them.
 
-Everything runs on a small made-up data folder (make_viewer_dir): twelve runs on a tilted plane.
+The tests run on a small made-up data folder (make_viewer_dir): twelve runs on a tilted plane. Its results are made up as well.
+Only test_the_readers_take_what_the_scripts_write takes what the scripts really write, from quick_model_dir (conftest.py).
 
     python -m pytest difficulty_model/tests/test_resort_viewer.py
 """
@@ -118,10 +119,13 @@ def make_maps(data_dir, lines):
 
 
 def record_inputs(data_dir):
-    """difficulty_dataset.json as build_dataset.py writes it for the map as it is now."""
-    paths = [data_dir / "out" / name for name in ("ski_nature_merged.gpkg", "ski_elevation.gpkg")]
+    """The records of build_dataset.py for the map as it is now and of clean_dataset.py for the dataset as it is now."""
+    paths, model = [data_dir / "out" / name for name in ("ski_nature_merged.gpkg", "ski_elevation.gpkg")], data_dir / "model"
     inputs = {path.stem: file_signature(path) for path in paths}
-    (data_dir / "model" / "difficulty_dataset.json").write_text(json.dumps({"inputs": inputs}))
+    (model / "difficulty_dataset.json").write_text(json.dumps({"inputs": inputs}))
+    (model / "difficulty_dataset.csv").write_text("only its size and time matter here")
+    cleaned = {"inputs": {"difficulty_dataset": file_signature(model / "difficulty_dataset.csv")}}
+    (model / "difficulty_cleaning.json").write_text(json.dumps(cleaned))
 
 
 def chances(keys, seed):
@@ -221,6 +225,7 @@ def test_before_the_opening_no_test_run_shows_a_rating_or_a_prediction(tmp_path,
     assert runs["w1"]["kind"] == "dev_unseen" and runs["w1"]["y"] == 1 and len(runs["w1"]["c"]) == 3
     assert runs["w5"]["c"] is runs["w5"]["p"] is runs["w6"]["c"] is runs["w6"]["p"] is None
     assert runs["w7"]["drop"] == "R05" and all(runs["w7"][f] is None for f in SECRET)        # any dropped run may be such a run
+    assert {key for key, run in runs.items() if run["twin"]} == {"w7", "w12"}                # so that the page can say why
 
 
 @pytest.mark.parametrize("state", ["closed", "open"])
@@ -241,6 +246,7 @@ def test_a_dropped_run_shows_its_rating_when_it_cannot_be_a_held_back_run_mapped
              "w2": (2, "advanced", "advanced;expert", True), "w10": (1, "intermediate", "advanced;expert", True)}
     nothing = dict.fromkeys(("w7", "w12", "w2"), (None, None, None, False))
     assert shown == (right if state == "open" else right | nothing)
+    assert {key for key, run in runs.items() if run["twin"]} == (set() if state == "open" else set(nothing))
 
 
 def test_ratings_of_held_back_runs_change_nothing_in_the_files(tmp_path):
@@ -376,10 +382,36 @@ def test_another_map_than_that_of_the_dataset_stops_the_build(tmp_path, monkeypa
     assert files == {p: p.stat().st_mtime_ns for p in (data_dir / "model" / "resorts").iterdir()}
 
 
-def test_without_the_record_of_the_dataset_nothing_is_built(tmp_path):
+def test_runs_that_were_not_cleaned_from_the_present_dataset_stop_the_build(tmp_path, monkeypatch):
+    """build_dataset.py ran for a new map and clean_dataset.py did not: the runs are then still those of the old map."""
     data_dir = make_viewer_dir(tmp_path)
-    (data_dir / "model" / "difficulty_dataset.json").unlink()
-    with pytest.raises(SystemExit, match=r"difficulty_dataset\.json\. Run difficulty_model/build_dataset\.py first"):
+    built(data_dir)
+    files = {p: p.stat().st_mtime_ns for p in (data_dir / "model" / "resorts").iterdir()}
+    dataset = data_dir / "model" / "difficulty_dataset.csv"
+    changed = dataset.stat().st_mtime_ns + 10 ** 9
+    os.utime(dataset, ns=(changed, changed))
+    monkeypatch.setattr(rv, "read_scenes", lambda *_: pytest.fail("the map was read"))
+    words = ("difficulty_model_data.csv was not made from difficulty_dataset.csv as it is now. "
+             "Run difficulty_model/clean_dataset.py first.")
+    for flags in ([], ["--report"], ["--force"]):
+        with pytest.raises(SystemExit, match=re.escape(words)):
+            rv.main(["--data-dir", str(data_dir), *flags])
+    change_json(data_dir / "model" / "difficulty_cleaning.json", inputs={})          # a record that does not say it
+    with pytest.raises(SystemExit, match=re.escape(words)):
+        rv.main(["--data-dir", str(data_dir)])
+    change_json(data_dir / "model" / "difficulty_dataset.json", inputs={})           # another map: the dataset comes first
+    with pytest.raises(SystemExit, match="Run difficulty_model/build_dataset.py first"):
+        rv.main(["--data-dir", str(data_dir)])
+    assert files == {p: p.stat().st_mtime_ns for p in (data_dir / "model" / "resorts").iterdir()}
+
+
+@pytest.mark.parametrize("name, script", [
+    ("difficulty_dataset.json", "build_dataset"), ("difficulty_dataset.csv", "build_dataset"),
+    ("difficulty_cleaning.json", "clean_dataset")])
+def test_without_the_records_of_the_dataset_nothing_is_built(tmp_path, name, script):
+    data_dir = make_viewer_dir(tmp_path)
+    (data_dir / "model" / name).unlink()
+    with pytest.raises(SystemExit, match=re.escape(f"{name}. Run difficulty_model/{script}.py first")):
         rv.main(["--data-dir", str(data_dir)])
 
 
@@ -467,7 +499,7 @@ def test_ground_under_half_of_the_vertices_is_enough(tmp_path, monkeypatch):
 # ---------------------------------------------------------------- what the files hold
 
 ENTRY = set("key label name region named lat lon step n nearby areas dev test same others runs".split())
-RUN = set("k n at kind y raw c p f w seen drop also m l".split())
+RUN = set("k n at kind y raw c p f w seen drop twin also m l".split())
 
 
 def test_the_files_hold_what_the_schema_says(tmp_path):

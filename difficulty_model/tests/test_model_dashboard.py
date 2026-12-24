@@ -862,6 +862,27 @@ def test_files_of_other_candidates_are_set_aside_when_they_are_read(built):
     assert md.drop_other_candidates(art) == art                                 # what was set aside stays so
 
 
+@pytest.mark.parametrize("lost", ["vs_baselines", "candidates_md5"])
+def test_outdated_results_of_other_candidates_are_theirs_all_the_same(built, lost):
+    """After a refreeze metrics.json is that of the old candidates. When it also lacks what the page reads now, the segments and
+    the largest misses must not stand under the present names. Without candidates_md5 nobody knows whose results they are."""
+    data_dir, path = built
+    metrics = json.loads(path.with_name("metrics.json").read_text())
+    path.with_name("metrics.json").write_text(json.dumps({key: value for key, value in metrics.items() if key != lost}))
+    for name in ("candidates.json", "development.json"):
+        content = json.loads(path.with_name(name).read_text())
+        path.with_name(name).write_text(json.dumps(content | {"candidates_md5": "of a newer training"}))
+    art = md.load_artifacts(path.parent)
+    assert {name for name in md.ARTIFACTS if art[name] is None} == set(md.EVALUATION_FILES) == set(art["other_candidates"])
+    assert art["outdated"] == {}
+    [banner] = [banner for banner in md.banners(art) if banner["title"] == md.BANNER_TITLES["results"]]
+    assert ("made for other candidates" in banner["text"]) == (lost != "candidates_md5")
+    assert ("no candidates_md5" in banner["text"]) == (lost == "candidates_md5")
+    assert section(art, "stability")["figures"] == section(art, "errors")["figures"] == []
+    build(data_dir)
+    assert md.BANNER_TITLES["results"] in visible(path.read_text(encoding="utf-8"))
+
+
 def test_development_figures_of_another_training_stand_beside_no_candidate(art):
     """The new leaderboard may lack what the old candidates need, so what needs both says so instead of an error."""
     board = [row | {"valid": False, "rps": None} for row in art["development"]["leaderboard"]]
@@ -925,6 +946,51 @@ def test_a_dataset_that_changed_after_the_results_is_announced(built):
     evaluated = changed(after, "metrics", inputs={"difficulty_model_data": metrics | {"size": size, "mtime_ns": changed_at}})
     assert title not in [banner["title"] for banner in md.banners(evaluated)]   # the evaluation has read the file as it is now
     assert title in [banner["title"] for banner in md.banners(evaluated | {"metrics": None})]
+
+
+@pytest.mark.parametrize("quick, openings, first, way_out", [
+    (True, [], "Run difficulty_model/evaluate_models.py --quick again", "run difficulty_model/train_models.py --quick again."),
+    (False, [], "Run difficulty_model/evaluate_models.py without --final-test", "run difficulty_model/train_models.py again."),
+    (False, [OPENING], "Run difficulty_model/evaluate_models.py --final-test again", "restore what was there at the freeze."),
+    (False, [OPENING | {"completed_at": None}], "Run difficulty_model/evaluate_models.py without --final-test", "restore what"),
+    (False, [OPENING | {"candidates_md5": "earlier"}], "Run difficulty_model/evaluate_models.py without --final-test",
+     "restore what")])
+def test_another_dataset_file_asks_for_the_mildest_step_first(quick, openings, first, way_out):
+    """Often the file was only written again. Training again, or a second look at the test runs, is no answer to that."""
+    frozen = {"candidates_md5": "a", "openings": openings}
+    training = {"quick": quick, "inputs": {"difficulty_model_data": {"size": 5, "mtime_ns": 7}}}
+    assert md.data_problem(frozen, training, None, [5, 7]) == "" == md.data_problem(frozen, training, None, None)
+    text = md.data_problem(frozen, training, None, [5, 8])
+    mild, only, strong = text.partition("Only if the modelled runs changed, ")
+    assert first in mild and only and strong.startswith(way_out)
+    assert "train_models.py" not in mild and "restore what" not in mild and "refreeze" not in mild
+    assert ("--final-test again" in mild) == (first.endswith("--final-test again")) and "--final-test" not in strong
+    if "--final-test again" in mild:                            # that opens nothing only while the predictions are there
+        assert "does not open the test sets again" in mild and "If test_predictions.csv is missing, restore it first" in mild
+    elif not quick:
+        assert "opens nothing" in mild
+    alone = md.data_problem(None, training, None, [5, 8])       # evaluate_models.py can't start without candidates.json
+    assert "evaluate_models.py" not in alone and "Run difficulty_model/train_models.py" in alone
+
+
+def test_the_first_step_after_another_dataset_file_is_the_right_one(built, capsys):
+    """Tried on the quick run: the file written again needs an evaluation, and changed runs need a training."""
+    data_dir, path = built
+    file = data_dir / "model" / "difficulty_model_data.csv"
+
+    def said():
+        return md.dataset_text(md.load_artifacts(path.parent))
+
+    assert said() == ""
+    with file.open("a") as table_file:
+        table_file.write("\n")                                 # another file with the same runs
+    assert "evaluate_models.py --quick again" in said()
+    ev.main(["--data-dir", str(data_dir), "--quick", "--jobs", "4"])
+    assert said() == ""
+    mc.read_table(file).assign(length_m=1.0).to_csv(file, index=False)
+    assert "train_models.py --quick again" in said()
+    with pytest.raises(SystemExit, match="modeling data changed .*; run train_models.py --quick again"):
+        ev.main(["--data-dir", str(data_dir), "--quick", "--jobs", "4"])
 
 
 # ---------------------------------------------------------------- the script of the page
@@ -2174,7 +2240,7 @@ def test_runs_without_a_name_beside_named_ones_go_by_that_resort(art, unnamed):
             for m, found in art["metrics"]["group_bias"].items()}
     errors = section(changed(art, "metrics", group_bias=bias), "errors")
     assert texts(table(errors, "Every resort of the out-of-resort test"), "Resort") == [words]
-    assert list(figure(errors, "Resorts that rate").layout.yaxis.ticktext) == [f"{words} (40)"]
+    assert list(figure(errors, "Resorts rated harder").layout.yaxis.ticktext) == [f"{words} (40)"]
     assert md.group_table(art).loc[group, "name"] == resort         # the group as a whole has the name of the resort
 
 
@@ -2184,7 +2250,7 @@ def test_the_habits_of_an_unnamed_group_go_by_its_place(art, unnamed):
     bias = {m: found | {"rows": [r for r in found["rows"] if r["unit"] != group] + [row]}
             for m, found in art["metrics"]["group_bias"].items()}
     errors = section(changed(art, "metrics", group_bias=bias), "errors")
-    chart, resorts = figure(errors, "Resorts that rate"), table(errors, "Every resort of the out-of-resort test")
+    chart, resorts = figure(errors, "Resorts rated harder"), table(errors, "Every resort of the out-of-resort test")
     assert f"{place} (40)" in chart.layout.yaxis.ticktext and len(set(chart.data[0].y)) == len(chart.data[0].y)
     assert [place, 40, group] in [list(entry) for entry in chart.data[0].customdata]
     assert dict(zip(texts(resorts, "Resort"), texts(resorts, "Group, if it has no name")))[place] == group
@@ -2225,6 +2291,8 @@ def test_every_refit_is_listed_with_both_test_sets(art):
     bands = table(stability, "Leaving out one longitude band")
     assert len(bands["rows"]) == (stored["check"] == "leave_band_out").sum()
     assert set(texts(bands, "Fitted")) == {"as frozen", "again, without this band"} and "out of fold" in bands["note"]
+    for quick, share in ((True, "75%"), (False, "80%")):           # fitted on three folds of four, and on four of five
+        assert f"about {share} of the runs" in md.bands_table(art | {"quick": quick})["note"]
     assert "fit" in md.NEEDED_COLUMNS["sensitivity"]
 
 
@@ -2258,14 +2326,15 @@ def test_largest_misses_link_to_the_map(art):
 def test_bias_of_resorts_is_the_rating_less_the_score(art):
     errors, name = section(art, "errors"), md.model_name(art, f"candidate_{art['candidates']['recommended']}")
     stored = art["metrics"]["group_bias"][f"candidate_{art['candidates']['recommended']}"]
-    [bars] = figure(errors, "Resorts that rate").data
+    [bars] = figure(errors, "Resorts rated harder").data
     assert sorted(bars.x) == pytest.approx(sorted(row["mean_residual"] for row in stored["rows"]), abs=1e-4)
     red, blue = md.ACCENT, "#257de0"
     assert list(bars.marker.color) == [red if x > 0 else blue for x in bars.x] and {red, blue} == set(bars.marker.color)
-    assert name in figure(errors, "Resorts that rate").layout.meta["title"]
-    habits = step(errors, "Habits of the resorts")
-    assert "opposite sign" in habits["text"]
-    spread = next(t for t in habits["items"] if isinstance(t, dict) and t["title"].startswith("Share of the misses"))
+    assert name in figure(errors, "Resorts rated harder").layout.meta["title"]
+    shared = step(errors, "What the misses of a resort have in common")
+    assert "opposite sign" in shared["text"] and "that the predictors miss" in shared["text"]
+    assert not any("habit" in shown(art, name).lower() for name in ("summary", "errors"))
+    spread = next(t for t in shared["items"] if isinstance(t, dict) and t["title"].startswith("Share of the misses"))
     assert [c["sort"] for c in column(spread, "Intraclass correlation")] == [
         art["metrics"]["group_bias"][m]["icc"] for m in CANDIDATES]
 
@@ -2433,9 +2502,10 @@ NAN = float("nan")
     ({"hovertemplate": f"RPS {-np.inf:.4f}<extra></extra>"}, True), ({"customdata": [["Peak", NAN]]}, True),
     ({"error_x": {"array": [NAN]}}, True), ({"y": [1, None], "text": ["Infinity Bowl", "NaN Ridge"]}, False),
     ({"y": np.array([1.0, 2.0]), "customdata": [["Nan Tucket", None], ["Information", 3]]}, False),
-    ({"name": "Banana", "text": "infant slope, Nankai"}, False)])
+    ({"name": "Banana", "text": "infant slope, Nankai"}, False), ({"text": ["2", f"{NAN:.0f}"]}, True),
+    ({"text": ["Piste inf.", "Le nan", "nan de Haut, inf. 2"], "customdata": [["Combe inf.", 1]]}, False)])
 def test_self_check_finds_values_that_are_no_numbers(trace, wrong):
-    """In a JSON text a NaN is null and an array is packed, so the check has to look at the values."""
+    """In a JSON text a NaN is null and an array is packed, so the check has to look at the values. A word is none."""
     fig = md.go.Figure(md.go.Scatter(x=[1, 2], **trace), layout={"meta": {"title": "Shares", "how": "x"}})
     fails = md.page_problems("<html></html>", [{"title": "T", "intro": "", "figures": [fig], "tables": []}])
     assert fails == (["T, Shares: a value is not a number"] if wrong else [])
@@ -2443,7 +2513,7 @@ def test_self_check_finds_values_that_are_no_numbers(trace, wrong):
 
 def test_self_check_reads_a_heatmap_and_the_texts_around_a_figure():
     grid = md.go.Figure(md.go.Heatmap(z=np.array([[1, 2], [3, NAN]])), layout={"meta": {"title": "Grid", "how": "x"}})
-    label = md.go.Figure(md.go.Scatter(x=[1]), layout={"meta": {"title": "Label", "how": f"{NAN:.1f} runs"}})
+    label = md.go.Figure(md.go.Scatter(x=[1]), layout={"meta": {"title": "Label", "how": f"{NAN:.0%} of the runs"}})
     axis = md.go.Figure(md.go.Scatter(x=[1]), layout={"meta": {"title": "Axis", "how": "x"}, "xaxis": {"range": [0, NAN]}})
     fails = md.page_problems("<html></html>", [{"title": "T", "intro": "", "figures": [grid, label, axis], "tables": []}])
     assert [fail.partition(":")[0] for fail in fails] == ["T, Grid", "T, Label", "T, Axis"]

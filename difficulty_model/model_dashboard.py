@@ -92,7 +92,9 @@ MAX_TABS = 8                # a choice with more options than this is a list to 
 TOP_MISSES = 50             # largest errors listed on the page; the file has more
 TOP_PAIRS = 50              # pairs of predictors listed with the heatmap, the most alike ones
 DASH = "–"                  # shown where there is no value
-NAN_TEXT = re.compile(r"(?<![\w'’-])[+-]?(nan|inf)(?![\w'’-])")      # a number written out that is none, such as "nan%"; no name
+# A number written out that is none: the whole text, or one with a sign or as a percentage ("easier nan%"). A word in a text is
+# no such number, because a name can hold it ("Piste inf.").
+NAN_TEXT = re.compile(r"^(nan|inf)$|(?<![\w'’-])([+-](nan|inf)(?![\w'’-])|(nan|inf)%)")
 
 TRAINING_FILES = {  # name in the sections -> file that train_models.py writes
     "candidates": "candidates.json", "development": "development.json", "cv_results": "cv_results.csv",
@@ -242,7 +244,7 @@ CHART_METRICS = ("accuracy", "ar", "rmse_score", "rps")     # headline metrics d
 SCORE_BINS = np.linspace(0, len(mc.CLASS_NAMES) - 1, 31)    # edges of the bars of the expected score
 SCORE_QUANTILES = {"5%": 0.05, "25%": 0.25, "Median": 0.5, "75%": 0.75, "95%": 0.95}    # columns of its table
 GROUP_SIZES = (1, 2, 5, 10, 20, 50, 100, 200, 500)          # smallest number of runs of each bar of the group sizes
-BIAS_BARS = 15              # resorts drawn at each end of the chart of their habits
+BIAS_BARS = 15              # resorts drawn at each end of the chart of what their misses have in common
 BIAS_MIN_RUNS = 5           # resorts with fewer test runs are only in its table, if any has more
 
 FORMULAS = {  # metric -> how it is worked out, with the symbols explained above the table of section 14
@@ -486,9 +488,15 @@ def results_problem(frozen: dict | None, metrics: dict | None) -> str:
         metrics: The content of metrics.json, or None.
 
     Returns:
-        A sentence, or "" when the two belong together or one of them is missing.
+        A sentence, or "" when the two belong together or one of them is missing. Two that can't be compared, because one has
+        no candidates_md5, never count as belonging together.
     """
-    if frozen is None or metrics is None or metrics["candidates_md5"] == frozen["candidates_md5"]:
+    if frozen is None or metrics is None:
+        return ""
+    for name, content in (("metrics.json", metrics), ("candidates.json", frozen)):
+        if content.get("candidates_md5") is None:
+            return f"Nobody can tell which models the test numbers are about, because {name} has no candidates_md5."
+    if metrics["candidates_md5"] == frozen["candidates_md5"]:
         return ""
     return ("The test numbers come from an earlier freeze: metrics.json was made for other candidates than those now in "
             "candidates.json.")
@@ -542,8 +550,12 @@ def training_problem(frozen: dict | None, development: dict | None) -> str:
 def data_problem(frozen: dict | None, development: dict | None, metrics: dict | None, signature: list[int] | None) -> str:
     """Say so when the dataset is not the one the results were made from. Its groups then have other ids than theirs.
 
+    Size and time can't tell whether the modelled runs are other ones too, but evaluate_models.py can (freeze_problem), and it
+    goes on without a training and without another look at the test runs when they are the same. So that is the first
+    advice, and what costs more comes with its condition.
+
     Args:
-        frozen: The content of candidates.json, or None. Uses openings, for the way out.
+        frozen: The content of candidates.json, or None. Uses candidates_md5 and openings, for the way out.
         development: The content of development.json, or None. Uses inputs and quick, when there are no metrics.
         metrics: The content of metrics.json, or None. Uses inputs. It counts before development: evaluate_models.py
             goes on only with a dataset whose modelled runs are those of the training.
@@ -555,10 +567,26 @@ def data_problem(frozen: dict | None, development: dict | None, metrics: dict | 
     recorded = (metrics or development or {}).get("inputs", {}).get(Path(tm.DATA_NAME).stem)
     if recorded is None or signature is None or [recorded["size"], recorded["mtime_ns"]] == signature:
         return ""
-    way_out = ev.refusal(f"{tm.DATA_NAME} is not the file the results were made from", frozen or {"openings": []},
-                         train_command((metrics or development).get("quick", False))).removesuffix(".")
-    return (f"{way_out}. Until then, what the page says about the data can be about other runs than the results, and groups go "
-            "by their id alone, because every build of the dataset numbers them anew.")
+    quick = (metrics or development).get("quick", False)
+    problem, training = f"{tm.DATA_NAME} is not the file the results were made from", train_command(quick)
+    same = f"If {tm.DATA_NAME} was only written again, with the same modelled runs, "
+    if frozen is None:
+        advice = f"Run {training} again."                       # evaluate_models.py can't start without candidates.json
+    else:
+        if quick:
+            advice = f"Run difficulty_model/evaluate_models.py --quick again. {same}nothing else is needed."
+        elif ev.was_scored(frozen):
+            advice = (f"Run difficulty_model/evaluate_models.py --final-test again. If {ev.PREDICTIONS_NAME} is missing, "
+                      "restore it first, because without it the test sets would be opened again. "
+                      f"{same}nothing else is needed: it works on from the stored predictions and does not open the test sets "
+                      "again.")
+        else:
+            advice = (f"Run difficulty_model/evaluate_models.py without --final-test: it opens nothing. {same}it finds no "
+                      "fault with the models, and they can be tested as they are.")
+        way_out = ev.refusal(problem, frozen, training).removeprefix(f"{problem}; ").removesuffix(".")
+        advice += f" Only if the modelled runs changed, {way_out}."
+    return (f"{problem}. {advice} Until then, what the page says about the data can be about other runs than the results, and "
+            "groups go by their id alone, because every build of the dataset numbers them anew.")
 
 
 def opening_words(frozen: dict, metrics: dict | None, quick: bool) -> str:
@@ -702,9 +730,10 @@ def load_artifacts(model_dir: Path) -> dict:
 
     Returns:
         One entry per name in ARTIFACTS: the content of the JSON file, the table of the CSV file, or None
-        when there is no such file, it is outdated, or it is about other candidates. Also:
-          outdated: The results of an older evaluate_models.py, which lack something the page reads: name ->
-            the first key or column that is missing (missing_key).
+        when there is no such file, it is about other candidates, or it is outdated. Results of other candidates count as
+        such, whatever else they lack. Also:
+          outdated: The results of an older evaluate_models.py for the present candidates, which lack something the page
+            reads: name -> the first key or column that is missing (missing_key).
           other_candidates: What drop_other_candidates set aside: name -> why.
           folder: model_dir.
           quick: Whether these are the results of a quick run.
@@ -726,13 +755,16 @@ def load_artifacts(model_dir: Path) -> dict:
             continue
         art[name] = read_json(path) if path.suffix == ".json" else mc.read_table(path)
         art["signatures"][file_name] = [path.stat().st_size, path.stat().st_mtime_ns]
-        missing = missing_key(name, art[name]) if name in EVALUATION_FILES else None
-        if missing is not None:
-            art["outdated"][name], art[name] = missing, None
     record = model_dir / VIEWER_RECORD
     signature = [record.stat().st_size, record.stat().st_mtime_ns] if record.exists() else None
-    return drop_other_candidates(
+    # Whose results they are is asked first: only metrics.json tells, and it would be set aside if it lacked a key.
+    art = drop_other_candidates(
         art | {"found": sorted(art["signatures"]), "viewer": read_json(record), "viewer_signature": signature})
+    for name in EVALUATION_FILES:
+        missing = None if art[name] is None else missing_key(name, art[name])
+        if missing is not None:
+            art["outdated"][name], art[name] = missing, None
+    return art
 
 
 def drop_other_candidates(art: dict) -> dict:
@@ -743,8 +775,8 @@ def drop_other_candidates(art: dict) -> dict:
 
     Returns:
         A copy with other_candidates (name -> a text that says why and what to run). The artifacts named there are None: all
-        results of evaluate_models.py when metrics.json is that of other candidates (results_problem), and WITH_CANDIDATES
-        when development.json is from another training (training_problem).
+        results of evaluate_models.py when metrics.json is that of other candidates or does not say whose it is
+        (results_problem), and WITH_CANDIDATES when development.json is from another training (training_problem).
     """
     aside = dict(art.get("other_candidates", {}))
     problem = results_problem(art["candidates"], art["metrics"])
@@ -1439,8 +1471,9 @@ def section_summary(art: dict) -> dict:
         cards_how (how to read them), recommendation (a text) and caveats (a list of texts).
     """
     caveats = [
-        "The ratings are not one scale. Every resort rates its runs by its own convention, so part of the disagreement between "
-        "a model and a rating is the resort's habit and not an error of the model.",
+        "The ratings are not one scale. Every resort rates its runs by its own convention, which no model can know at a resort "
+        "it never saw. So what the misses of a resort have in common can be its way of rating, or something about the resort "
+        "that the predictors miss. These results cannot tell the two apart.",
         "The two test sets answer two questions. Out-of-resort numbers say how a model does at a resort it never saw; in-resort "
         "numbers say how it does on unseen trails at resorts it knows. The models were chosen on the first question.",
         "MSE and RMSE take the step between any two neighbouring classes to be the same size. Ratings only promise an order."]
@@ -2461,10 +2494,10 @@ def section_transforms(art: dict) -> dict:
               "Everything is then scaled to mean 0 and standard deviation 1, so that coefficients can be compared. A text "
               "becomes one 0/1 column per value but the first."]
     texts = {"points": points, "text": (
-        "The random forest and the XGBoost models (F3, F4 and F5) use the raw values, and a text as one column with its values "
-        "numbered in alphabetical order: a tree only asks whether a value is above a limit, so none of this would change it. "
-        "The logits (F1 and F2) and the neural network (F6), which shares the list of the tree models, get their predictors "
-        "prepared, in this order and each step only where it applies:")}
+        "The random forest and the XGBoost models (F3, F4 and F5) use the raw values: a tree only asks whether a value is above "
+        "a limit, so caps, logarithms and scaling would not change it. A text is one column there, with its values numbered in "
+        "alphabetical order. The logits (F1 and F2) and the neural network (F6), which shares the list of the tree models, get "
+        "their predictors prepared, in this order and each step only where it applies:")}
     if art["development"] is None:
         return make_section(5, intro, [part("What is done", gap(art, "development", "The steps of each predictor"), **texts)])
     spec, facts = art["feature_spec"], art["variable_analysis"]
@@ -4298,6 +4331,7 @@ def bands_table(art: dict) -> dict:
         A table (make_table) with two lines per longitude band and candidate, one frozen and one fitted without the band.
     """
     rows = beside_the_frozen(art["sensitivity"].query("check == 'leave_band_out'"), "left_out")
+    folds = mc.N_FOLDS - 1 if art["quick"] else mc.N_FOLDS          # a quick run holds one fold back as its test
     return make_table(
         "Leaving out one longitude band", "Two lines per band of longitude and candidate, both tested on the runs of the band, "
         "development and test runs together (leave_band_out): the frozen model, and the candidate fitted on the other bands, "
@@ -4308,9 +4342,9 @@ def bands_table(art: dict) -> dict:
          ("Left out, same value for all", "constant_predictors", "text"), ("Note", "note", "text")],
         [row | {"who": model_cell(art, row["model"]),
                 "fit": "as frozen" if row["fit"] == "frozen" else "again, without this band"} for row in rows.to_dict("records")],
-        note="The frozen lines take the saved predictions of the runs, for development runs those out of fold. A difference "
-             "between the two lines of a band comes from the runs fitted on: without the band, but with the test runs of the "
-             "other bands.")
+        note="The frozen lines take the saved predictions of the runs, for development runs those out of fold, which come from "
+             f"models fitted on about {1 - 1 / folds:.0%} of the runs under \"Fitted on\". A difference between the two lines "
+             "of a band comes from the runs fitted on: without the band, but with the test runs of the other bands.")
 
 
 def refits_part(art: dict) -> dict:
@@ -4502,8 +4536,8 @@ def direction_table(art: dict, test_set: str) -> dict:
                       "1, for all ratings together; Rated easier, Rated harder and Within 2 have none.")
 
 
-def habits_part(art: dict) -> dict:
-    """Show which resorts rate their runs harder or easier than the terrain suggests.
+def shared_misses_part(art: dict) -> dict:
+    """Show at which resorts the ratings are harder or easier than the model expects from the terrain.
 
     Args:
         art: The artifacts (load_artifacts). Needs metrics (group_bias); uses candidates for the recommended model, and
@@ -4527,7 +4561,7 @@ def habits_part(art: dict) -> dict:
                       "classes<extra></extra>"))
     which = (f"The {BIAS_BARS} resorts at each end" if len(drawn) < len(large) else "Each bar is a resort")
     chart = describe(
-        fig, f"Resorts that rate harder or easier than their terrain, {name}", f"{which}, with its number of test runs"
+        fig, f"Resorts rated harder or easier than the model expects, {name}", f"{which}, with its number of test runs"
         + (f"; only those with {BIAS_MIN_RUNS} or more" if len(large) < len(rows) else "") + ". Right of 0 (red) the resort "
         "rates its runs harder than the model expects from their terrain, left of 0 (blue) easier. A tenth is a tenth of a "
         "class.",
@@ -4543,7 +4577,7 @@ def habits_part(art: dict) -> dict:
             by_unit.setdefault(unit, {"name": areas.get(unit, unit), "group": unit if unit in areas else None,
                                       "n": row["n"]})[candidate] = row["mean_residual"]
     return part(
-        "Habits of the resorts", chart,
+        "What the misses of a resort have in common", chart,
         make_table("Every resort of the out-of-resort test", "Rating less score, as a mean over the test runs of the resort: "
                    "above 0 it rates harder than the model, below 0 easier. A mean of a few runs says little.",
                    [("Resort", "name", "text"), ("Group, if it has no name", "group", "text"), ("Runs", "n", "count"),
@@ -4554,10 +4588,11 @@ def habits_part(art: dict) -> dict:
                    [("Candidate", "who", "text"), ("Intraclass correlation", "icc", "number")],
                    [{"who": model_cell(art, m), "icc": bias[m]["icc"]} for m in ev.CANDIDATES]),
         text="A resort rates its runs against each other, so one resort's advanced run can be another's intermediate one. No "
-             "model can know this habit at a resort it never saw. But what the misses of a resort have in common need not be its "
-             "habit: it can also be something about the resort that the predictors miss, such as coarse heights or a resort that "
-             "is only half mapped. These figures cannot tell the two apart. Mind the signs: here and in the list above it is the "
-             "rating less the score, while the bias in section 11 is the score less the rating, with the opposite sign.")
+             "model can know its way of rating at a resort it never saw. But what the misses of a resort have in common need not "
+             "come from that: it can also be something about the resort that the predictors miss, such as coarse heights or a "
+             "resort that is only half mapped. These figures cannot tell the two apart. Mind the signs: here and in the list "
+             "above it is the rating less the score, while the bias in section 11 is the score less the rating, with the "
+             "opposite sign.")
 
 
 def conflict_table(art: dict, test_set: str) -> dict:
@@ -4608,18 +4643,18 @@ def section_errors(art: dict) -> dict:
         art: The artifacts (load_artifacts). Uses difficulty_model_errors, metrics, segments and candidates.
 
     Returns:
-        A section (make_section) with the parts of misses_part, the direction of the errors, habits_part, and the doubtful
-        and merged ratings. Gaps for what is missing.
+        A section (make_section) with the parts of misses_part, the direction of the errors, shared_misses_part, and the
+        doubtful and merged ratings. Gaps for what is missing.
     """
     parts, metrics = [misses_part(art)], art["metrics"]
     if metrics is None:
         parts.append(part("Direction of the misses",
-                          gap(art, "metrics", "The direction of the misses and the habits of the resorts")))
+                          gap(art, "metrics", "The direction of the misses and what those of a resort have in common")))
     else:
         parts += [part("Too easy or too hard?", *for_both(direction_chart, art), *for_both(direction_table, art), text=(
             f"{RATING_NOTE} The scale limits the direction of a miss: an easy run cannot be rated easier, an expert run cannot "
             "be rated harder. So compare the models with each other, not the ratings.")),
-                  habits_part(art)]
+                  shared_misses_part(art)]
     doubtful = (for_both(conflict_table, art) if art["segments"] is not None else
                 [gap(art, "segments", "The runs whose pieces disagree")])
     parts.append(part("Doubtful and merged ratings", *doubtful, *([] if metrics is None else [merged_ratings_table(art)])))
@@ -5176,8 +5211,9 @@ def has_nan(fig: go.Figure) -> bool:
         fig: The figure. Its template is not looked at.
 
     Returns:
-        True for a NaN or an infinite value, in a list or an array, and for a text that holds one written out (NAN_TEXT). A
-        value that is None is a gap and no problem.
+        True for a NaN or an infinite value, in a list or an array, and for a text that holds one written out (NAN_TEXT). The
+        words "nan" and "inf." inside a text are none, because they can be part of a name. A value that is None is a gap and
+        no problem.
     """
     def broken(value: object) -> bool:
         """The same for one value, or for all that a list, an array or a dict holds."""

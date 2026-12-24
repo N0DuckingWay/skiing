@@ -534,10 +534,11 @@ STEPS: tuple[Step, ...] = (
              "value of its own, `untagged`."),
             ("What may never be a predictor", "A model must judge the terrain. It must not recognise the run or read its rating. "
              "So these columns are never offered to one: {model_config.NEVER_COLUMNS}. Names, numbers and places would let a "
-             "model learn resorts by heart. The rating, and what was made from it, would give the answer away. And some figures "
-             "depend on the direction in which a mapper drew the line. Tags whose name speaks of a difficulty, a colour or a "
-             "symbol can give the rating away as well, so a run that has one is marked and the tag is not read. What the place "
-             "and the words in a name would be worth is measured on the page about choosing the predictors. No model uses them."),
+             "model learn resorts by heart. The rating, and what was made from it, would give the answer away. And some columns "
+             "depend on the direction in which a mapper drew the line, or on the order in which the parts of a run are stored. "
+             "Tags whose name speaks of a difficulty, a colour or a symbol can give the rating away as well, so a run that has "
+             "one is marked and the tag is not read. What the place and the words in a name would be worth is measured on the "
+             "page about choosing the predictors. No model uses them."),
         )),
     Step(
         key="cleaning", title="Clean the dataset", scripts=("clean_dataset.py",),
@@ -1048,6 +1049,8 @@ STEPS: tuple[Step, ...] = (
             "glance whether a prediction makes sense, and whether a rating does.",
         reads=(("model/difficulty_model_data.csv", "the runs with their figures and ratings"),
                ("model/difficulty_dataset.json", "the record of the dataset: from which map and heights it was made"),
+               ("model/difficulty_cleaning.json", "the record of the cleaning: from which dataset the runs were made"),
+               ("model/difficulty_dataset.csv", "that dataset; only its size and time are looked at"),
                ("model/candidates.json", "the frozen candidates, and how far their test is"),
                ("model/feature_spec.json", "the predictors each candidate uses"),
                ("model/development.json", "the fingerprints of the model files and of the out-of-fold predictions"),
@@ -1078,6 +1081,8 @@ STEPS: tuple[Step, ...] = (
                ("Size of the data files", "bytes")),
         checks=("The map and the heights must be the ones that the dataset was made from. Otherwise the page would show new "
                 "lines with the figures of the old ones.",
+                "The runs must have been cleaned from the dataset as it is now. Otherwise they would still be those of an older "
+                "map.",
                 "As long as the final test is not finished, no file may hold the rating of a test run, a prediction for it or "
                 "anything else that gives them away. A run that was left out may not show its rating either when its group "
                 "holds test runs, whatever rule left it out: it may be a test run mapped a second time.",
@@ -1117,9 +1122,9 @@ STEPS: tuple[Step, ...] = (
              "ground."),
             ("What the page keeps back", "Until the final test of the candidates is finished, the page shows neither the "
              "rating of a test run nor a prediction for it. A run that the cleaning dropped shows no rating either when its "
-             "group holds test runs. It may be one of them, mapped a second time, and which run it repeats is not stored. None "
-             "of this is in the files, because whoever has a file can read it. The page of a quick run keeps the real test runs "
-             "back for good."),
+             "group holds test runs. It may be one of them, mapped a second time, and which run it repeats is not stored. Its "
+             "panel says why the rating is missing. No such rating or prediction is in the files, because whoever has a file can "
+             "read it. The page of a quick run keeps the real test runs back for good."),
             ("How to run it for real", "The ground is measured as in the elevation step, so this script needs the same "
              "correction grids from the internet. Activate the conda env before you run it (`conda activate "
              "coding-projects`; it sets `PROJ_NETWORK=ON`), and make sure that `cdn.proj.org` can be reached. Otherwise "
@@ -1491,6 +1496,8 @@ WORDS: dict[str, str] = {
     "review_of_others": "belongs to other candidates",
     "commands_note": "Run it from the main folder of the project, with the Python of the `coding-projects` environment.",
     "docstring": "{script}, as its code describes it",
+    "docstrings_quick": "These texts are quoted as they are written, so they describe the full run too. A command with "
+                        "`--final-test` opens the real test sets, which a quick run never does.",
     "command": 'python {folder}/{script} --data-dir "<data folder>"',
     "command_elevation.py": 'PROJ_NETWORK=ON python {folder}/{script} --data-dir "<data folder>"',
     "command_resort_viewer.py": 'PROJ_NETWORK=ON python {folder}/{script} --data-dir "<data folder>"',
@@ -1502,7 +1509,8 @@ WORDS: dict[str, str] = {
     "no_record": "No record of this step was found ({path}).",
     "other_candidates": "The record of this step belongs to other candidates ({path}).",
     "tables_missing": "The tables of this step are not shown, because a file that they are made from lacks a part that they "
-                      "need. Run {script} again, and then the steps after it.",
+                      "need",                   # the way out follows: the next text, or that of evaluate_models.refusal
+    "run_script_again": "Run {script} again, and then the steps after it.",
     "from_manifest": "the record of the data",
     "from_code": "from today's code; the data file does not record it",
     "mark_note": "from today's code; the data file does not record it",
@@ -1519,6 +1527,10 @@ WORDS: dict[str, str] = {
     "stale": "{script}: this script changed since this text was last checked, so the text may be out of date.",
     "took": "The last run took {time} and finished {finished}.",
     "took_unknown": "Finished {finished}, run time not recorded.",
+    "opened_and_took": "The test runs were opened {opened}, and their predictions were saved {saved}. The last run that worked "
+                       "out results from these predictions took {time} and finished {finished}.",
+    "opened_and_took_unknown": "The test runs were opened {opened}, and their predictions were saved {saved}. The last run that "
+                               "worked out results from these predictions finished {finished}; how long it took is not recorded.",
     "yes": "yes",
     "no": "no",
     "skipped": "skipped in quick mode",
@@ -1832,6 +1844,8 @@ WORDS: dict[str, str] = {
     "versions_title": "Versions of the libraries",
     "versions_note": "The models were trained with these. Load the saved models with the same ones.",
     "times_title": "How long each step took",
+    "times_note": "Each record holds the times of the last run of its script. For metrics.json that can be a run that worked on "
+                  "from the saved predictions; the page about the test says when the test runs were opened.",
     "all_commands_title": "All commands, in order",
     "all_commands_note": "Each needs the results of those before it. A step that is started again does nothing while its files, "
                          "settings and code are the same. The exception is the download, which fetches what has changed on the "
@@ -1889,8 +1903,9 @@ WORDS: dict[str, str] = {
     "result:config_hash": "The hash of the settings with which the results were worked out.",
     "result:rules_hash": "The hash of the settings and of the code.",
     "result:quick": "Whether this was a smoke test.",
-    "result:started": "When the script started.",
-    "result:finished": "When the script finished.",
+    "result:started": "When the run that worked out these results started. It can be a later one than the run that opened the "
+                      "test runs; when that was stands in `candidates.json`.",
+    "result:finished": "When the run that worked out these results finished.",
     # more names in the tables of the analyses than the dashboard has
     "segment:resort": "Every resort with enough test runs",
     "segment:all runs": "All test runs together: once every run counts the same, and once every group does",
@@ -2097,13 +2112,13 @@ CHECKED: dict[str, str] = {
     "clean_dataset.py": "0718ac9c996685f42523287548e4ebd6",
     "variable_analysis.py": "f4ba1a55040f7ed96ae402e4c7d3fb98",
     "ordinal_models.py": "554738ca1b06ea94787816ecf6cbe43b",
-    "train_models.py": "c8ca96f59d6aacb60bcf66e56a1f1e3f",
+    "train_models.py": "fe9b92e0a80c324a1726e0a2b0f24827",
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
-    "evaluate_models.py": "81c72bcb8aafb7126a91ed1bea149dee",
-    "model_dashboard.py": "df00e1a25d914da1a562571253af09cb",
-    "resort_viewer.py": "62a96cd56e0f03183cb1f83dbd955b9d",
+    "evaluate_models.py": "858bbed69828119943b42c30bcc99f52",
+    "model_dashboard.py": "f227a4b03d4116c8304793f1dbf35de1",
+    "resort_viewer.py": "4149ccb8be72b7125c92eb9b4560839c",
     "resort_shapes.py": "97efd5ff8e7850a483c9eeca858d1ddc",
-    "resort_page.py": "8ab9ee537c999fb1975ad5f62a7c4114",
-    "model_config.py": "a375e60d8d07abdc895876edb788edcd",
-    "process_pages.py": "a8ac8b7a59efc3f9f504b65cb2934c10",
+    "resort_page.py": "f1cf2f6f154f9f285de633e77b237bbe",
+    "model_config.py": "ac2cd12011718ffaced1f67707a622bb",
+    "process_pages.py": "84089ca1e403df782b8890a4dcfc4131",
 }

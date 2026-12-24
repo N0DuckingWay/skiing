@@ -77,6 +77,8 @@ MORE_RECORDS = (CANDIDATES, TRAINING, RESULTS)                  # read besides t
 TABLE_FILES = (SELECTION_LOG, ANALYSIS, FITS)                   # read as tables
 TIMES_FROM = {LISTS: TRAINING, CANDIDATES: TRAINING}            # record without a time -> that of the training behind it
 UNTIMED = {"provenance"}                # steps that say nothing about a time, because that of their record is another step's
+TIMED_BY_OPENING = {"test", "match"}    # steps about the test: metrics.json has the times of the last evaluation, which can be a
+                                        # later run that worked on from the stored predictions
 TEST_NOTES = ("rps_skill", "mcnemar", "paired", "vs_baselines")     # the notes of evaluate_models.py on the page of the test;
                                                                     # the others are on that of the analyses
 QUICK_SKIPS = {"spline/linear"}         # stages of the selection that a quick run leaves out, as "stage/list"
@@ -199,7 +201,8 @@ def load_records(data_dir: Path, quick: bool) -> dict:
     Returns:
         The content of every record that exists, by its path below the data folder as the steps name it: a dict, or a
         DataFrame for TABLE_FILES. metrics.json is left out when it was made for other candidates than the present
-        ones. Beside them, under names that are no paths:
+        ones, or when nobody can tell, because it or candidates.json has no candidates_md5. Beside them, under names that
+        are no paths:
             quick             as given
             results_problem   a sentence that says so when metrics.json was left out, else ""
             links             path of each review file that exists and is not empty -> its address from the page, or None for
@@ -592,12 +595,19 @@ def run_time(step: pt.Step, records: dict) -> str:
 
     Returns:
         A sentence; only the end when the record does not hold both ends of the run, and "" when it holds no time at all or
-        the step is one of UNTIMED.
+        the step is one of UNTIMED. A step of TIMED_BY_OPENING first says when the test runs were opened and their
+        predictions saved, as candidates.json has it, unless that was never done for these candidates, as in a quick run.
     """
     took, ended = times_of(records.get(TIMES_FROM.get(step.manifest, step.manifest), {}))
     if ended is None or step.key in UNTIMED:
         return ""
-    return pt.WORDS["took" if took else "took_unknown"].format(time=took, finished=ended)
+    frozen = records.get(CANDIDATES, {}) if step.key in TIMED_BY_OPENING else {}
+    opening = next((look for look in reversed(frozen.get("openings", []))
+                    if look.get("completed_at") and look.get("candidates_md5") == frozen.get("candidates_md5")), None)
+    if opening is None:
+        return pt.WORDS["took" if took else "took_unknown"].format(time=took, finished=ended)
+    return pt.WORDS["opened_and_took" if took else "opened_and_took_unknown"].format(
+        opened=format_time(opening["opened_at"]), saved=format_time(opening["completed_at"]), time=took, finished=ended)
 
 
 def opening_line(step: pt.Step, records: dict) -> str:
@@ -1269,7 +1279,7 @@ def provenance_tables(step: pt.Step, records: dict) -> Markup:
                     "hashes_note")
             + table("versions_title", [("col_library", "text"), ("col_version", "text")], list(versions.items()), "versions_note")
             + table("times_title", [("col_record", "text"), ("col_steps_of", "text"), ("col_took", "text"),
-                                    ("col_finished", "text")], times)
+                                    ("col_finished", "text")], times, "times_note")
             + commands)
 
 
@@ -1372,6 +1382,9 @@ SECTION = TEMPLATES.from_string("""\
 {% endif %}
 {% if docstrings %}
 <h3>{{ words.head_docstring }}</h3>
+{% if docstrings_note %}
+<p>{{ docstrings_note }}</p>
+{% endif %}
 {% for summary, text in docstrings %}
 <details class="docstring"><summary>{{ summary }}</summary><pre>{{ text }}</pre></details>
 {% endfor %}
@@ -1506,7 +1519,8 @@ def tables_of(step: pt.Step, records: dict) -> Markup:
 
     Returns:
         HTML; nothing for a step without tables. When a file that they are made from lacks a part of an entry, or a column, a
-        note stands in their place, and the log warns.
+        note stands in their place, and the log warns. The note says which script to run again. Once the test sets were
+        opened, train_models.py refuses that, so it then gives the way out of evaluate_models.refusal, as the dashboard does.
 
     Raises:
         KeyError, ValueError: No file is behind these tables, so it is a mistake in the code.
@@ -1520,7 +1534,10 @@ def tables_of(step: pt.Step, records: dict) -> Markup:
         if script is None:
             raise
         log.warning("%s: no tables, because a file that they are made from lacks a part (%r)", step.key, error)
-        return Markup('<p class="warn">{}</p>\n').format(said("tables_missing", script=script))
+        problem, frozen = pt.WORDS["tables_missing"], records.get(CANDIDATES) or {}
+        refused = script == "train_models.py" and frozen.get("openings")        # a quick run never has an opening
+        note = ev.refusal(problem, frozen) if refused else f"{problem}. {pt.WORDS['run_script_again'].format(script=script)}"
+        return Markup('<p class="warn">{}</p>\n').format(note)
 
 
 def step_html(step: pt.Step, records: dict) -> str:
@@ -1555,6 +1572,7 @@ def step_html(step: pt.Step, records: dict) -> str:
         "checks": [filled(check) for check in step.checks], "review": review_lines(step, records),
         "more": [(heading, filled(text)) for heading, text in step.more],
         "commands": commands_of(step, bool(records.get("quick"))), "commands_note": filled(pt.WORDS["commands_note"]),
+        "docstrings_note": filled(pt.WORDS["docstrings_quick"]) if records.get("quick") else "",
         "docstrings": [(pt.WORDS["docstring"].format(script=script), docstring_of(script)) for script in step.scripts]}
     marked = any('class="mark"' in str(part) for part in parts.values())
     return SECTION.render(step=step, words=pt.WORDS, marked=marked, before=pt.STEPS[place - 1] if place else None,
@@ -1704,7 +1722,9 @@ def rules_hash(records: dict | None = None) -> str:
 
 
 def banners(records: dict) -> list[tuple[str, str]]:
-    """The warnings above all pages. The dashboard gives the same ones, in the same words but for the first.
+    """The warnings above all pages: those of md.BANNER_TITLES, in the dashboard's words but for the first.
+
+    The dashboard has further warnings of its own, such as the one about a test that was repeated.
 
     Args:
         records: What load_records read.

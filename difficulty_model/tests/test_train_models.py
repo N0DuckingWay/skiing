@@ -1541,13 +1541,17 @@ def test_covariate_shift_tells_whether_the_unrated_runs_look_different(dev, spec
 
 
 def test_covariate_shift_is_missing_when_a_fold_has_no_unrated_run_to_fit_on(dev, spec, caplog):
-    """No unrated run at all, or all of them in one group: the fold with that group is then fitted on rated runs only."""
+    """No unrated run at all, or all of them in one group: the fold with that group is then fitted on rated runs only.
+
+    The warning says which of the two it is.
+    """
     one_group = dev["group_id"] == dev["group_id"].iloc[0]
-    for score_only in (dev[:0], dev[one_group].assign(y=np.nan)):
+    for score_only, reason in ((dev[:0], "there are no runs without a rating"),
+                               (dev[one_group].assign(y=np.nan), f"all {one_group.sum()} runs without a rating are in one fold")):
         caplog.clear()
         assert math.isnan(tm.covariate_shift(spec, dev[~one_group], score_only, FEW_TREES))
         [warning] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-        assert "without a rating" in warning
+        assert warning.startswith(reason) and "(0)" not in warning
 
 
 def test_gates_label_what_failed():

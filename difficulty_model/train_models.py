@@ -1640,8 +1640,9 @@ def covariate_shift(spec: dict, data: pd.DataFrame, score_only: pd.DataFrame, pa
     runs = pd.concat([part[[*spec["tree"]["columns"], "group_id"]] for part in (data, score_only)], ignore_index=True)
     unrated, folds = np.repeat([0, 1], [len(data), len(score_only)]), fold_numbers(runs["group_id"], mc.SEED)
     if not all(unrated[folds != fold].any() for fold in np.unique(folds)):
-        log.warning("the runs without a rating (%d) are none or all in one fold, so nothing can tell whether they look different",
-                    len(score_only))
+        log.warning("%s, so nothing can tell whether they look different from the rated ones",
+                    f"all {len(score_only)} runs without a rating are in one fold" if len(score_only)
+                    else "there are no runs without a rating")
         return math.nan
     proba, _ = cv_predict(om.build_model("F4", params, spec), runs, unrated, runs["group_id"], folds,
                           label="the model that tells unrated runs from rated ones")

@@ -274,8 +274,10 @@ function kindText(run, kinds, drops) {          // what the prediction for a run
 function verdict(run, classes, m) {             // the official rating beside that of the model; "" where neither is shown
   if (run.kind === "held_back" || run.kind === "area") return "";
   const mapped = run.y !== null && run.raw && run.raw.trim().toLowerCase() !== classes[run.y] ? ` (mapped as ${run.raw})` : "";
-  const official = run.y !== null ? capital(classes[run.y]) + mapped : run.raw || (run.kind === "unrated" ? "none" : null);
-  const parts = official ? [`Official: ${official}.`] : [];     // of a run that is left out, the file may hold no rating back
+  const official = run.y !== null ? capital(classes[run.y]) + mapped : run.raw || (run.kind === "unrated" ? "none"
+    : run.twin ? "not shown, because a run in or around this resort is held back for the final test, and this one may be a "
+      + "second drawing of it" : null);         // twin: a run that was left out, whose rating the file keeps back
+  const parts = official ? [`Official: ${official}.`] : [];
   if (!run.c) return [...parts, "No prediction."].join(" ");
   const by = difference(run, m), model = `Model: ${capital(classes[run.c[m]])}`;
   if (by === null) return [...parts, `${model}.`].join(" ");

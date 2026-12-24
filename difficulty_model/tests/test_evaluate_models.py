@@ -25,6 +25,7 @@ sys.path.insert(0, str(PACKAGE_DIR))
 import clean_dataset as cd  # noqa: E402
 import evaluate_models as ev  # noqa: E402
 import model_config as mc  # noqa: E402
+import model_dashboard as md  # noqa: E402
 import model_metrics as mm  # noqa: E402
 import ordinal_models as om  # noqa: E402
 import train_models as tm  # noqa: E402
@@ -1333,6 +1334,36 @@ def assert_refused(data_dir, message, capsys):
     opened = bool(openings(data_dir / "model" / "candidates.json"))
     assert ("; run train_models.py again" in str(stop.value)) is not opened
     assert ("restore" in str(stop.value) and "--refreeze" in str(stop.value)) is opened
+
+
+def test_a_dataset_written_again_needs_no_training_and_no_second_look(trained, capsys):
+    """The advice of the pages (model_dashboard.data_problem) for a file with other times but the same modelled runs."""
+    model, argv = trained / "model", ["--data-dir", str(trained), "--jobs", "1"]
+
+    def advice():
+        frozen, development, metrics = (ev.read_json(model / name) for name in (
+            "candidates.json", "development.json", "metrics.json"))
+        found = (model / tm.DATA_NAME).stat()
+        return md.data_problem(frozen, development, metrics, [found.st_size, found.st_mtime_ns])
+
+    def write_again():
+        with (model / tm.DATA_NAME).open("a") as file:
+            file.write("\n")
+
+    edit_json(model / "development.json", quick=False)          # the models of the quick run stand for those of a full one
+    write_again()
+    assert "evaluate_models.py without --final-test: it opens nothing" in advice()
+    before = contents(trained)
+    ev.main(argv)
+    assert "would stop" not in capsys.readouterr().out and contents(trained) == before      # the models can be tested as they are
+    ev.main([*argv, "--final-test"])
+    assert advice() == ""
+    write_again()
+    assert "evaluate_models.py --final-test again" in advice()
+    scored = (model / "test_predictions.csv").read_bytes()
+    ev.main([*argv, "--final-test"])
+    assert advice() == "" and len(openings(model / "candidates.json")) == 1
+    assert (model / "test_predictions.csv").read_bytes() == scored
 
 
 def change_code(model, *names):

@@ -64,9 +64,14 @@ def without_docstrings(html):
     return re.sub(r'<details class="docstring">.*?</details>', "", html, flags=re.S)
 
 
-def page_of(data_dir, quick=False):
+def whole_page_of(data_dir, quick=False):
+    """The page as it is, with the docstrings."""
     folder = data_dir / "model" / "quick" if quick else data_dir / "model"
-    return without_docstrings((folder / "difficulty_model_process.html").read_text(encoding="utf-8"))
+    return (folder / "difficulty_model_process.html").read_text(encoding="utf-8")
+
+
+def page_of(data_dir, quick=False):
+    return without_docstrings(whole_page_of(data_dir, quick))
 
 
 def process(quick_model_dir):
@@ -571,6 +576,26 @@ def test_the_pages_of_the_test_say_how_long_it_took(quick_model_dir):
         assert pt.WORDS["took"].format(time=took, finished=ended) in page and "run time not recorded" not in page, key
 
 
+def test_a_later_evaluation_is_not_shown_as_the_time_of_the_test():
+    """A run that works on from the stored predictions has its own times in metrics.json; the test is timed by its opening."""
+    old = {"opened_at": "2026-12-01T08:00:00+00:00", "completed_at": "2026-12-01T08:01:00+00:00", "candidates_md5": "earlier"}
+    frozen = {"candidates_md5": "now", "openings": [old, OPENED | {"candidates_md5": "now"}]}
+    later = {"candidates_md5": "now", "started": "2026-12-26T09:00:00+00:00", "finished": "2026-12-26T09:12:00+00:00"}
+    records = {pp.CANDIDATES: frozen, pp.RESULTS: later}
+    for key in ("test", "match"):
+        said = pp.run_time(STEP[key], records)
+        assert said.index("opened 2026-12-24 10:00 UTC") < said.index("saved 2026-12-24 10:05 UTC") < said.index("12 min"), key
+        assert "2026-12-26 09:12 UTC" in said and "2026-12-01" not in said, key
+        assert pt.WORDS["took"].format(time="12 min", finished="2026-12-26 09:12 UTC") not in said, key
+        without = pp.run_time(STEP[key], records | {pp.RESULTS: {"finished": later["finished"]}})
+        assert "opened 2026-12-24 10:00 UTC" in without and "2026-12-26 09:12 UTC" in without and "not recorded" in without
+    assert pp.run_time(STEP["analyses"], records) == pt.WORDS["took"].format(time="12 min", finished="2026-12-26 09:12 UTC")
+    # No finished opening of these candidates, as in a quick run: the run scored its test runs itself.
+    for openings in ([], [old], [OPENED | {"candidates_md5": "now", "completed_at": None}]):
+        said = pp.run_time(STEP["test"], records | {pp.CANDIDATES: frozen | {"openings": openings}})
+        assert said == pt.WORDS["took"].format(time="12 min", finished="2026-12-26 09:12 UTC")
+
+
 def test_a_record_without_times_has_no_line_on_them():
     assert pp.run_time(STEP["merge"], {"out/ski_nature_merged.json": {"rules": {}}}) == "" == pp.run_time(STEP["merge"], {})
     step = dataclasses.replace(STEP["merge"], manifest="model/feature_spec.json")
@@ -635,6 +660,21 @@ def test_a_record_that_lacks_what_a_banner_asks_for_does_not_stop_the_build(quic
         html = pp.render(records | {name: {key: value for key, value in records[name].items() if key != lost}})
         assert pp.page_problems(html) == [] and list(banners_of(html)) == [md.BANNER_TITLES["quick"]]
         assert "candidates_md5" in caplog.text                  # the record of the 3D page has none
+
+
+@pytest.mark.parametrize("name", ["metrics.json", "candidates.json"])
+def test_results_that_do_not_say_whose_they_are_are_left_out(copy_of_quick, monkeypatch, name):
+    """Nobody can tell that they are the results of the present candidates, so they are treated as those of others."""
+    folder, rebuilt = copy_of_quick
+    monkeypatch.setattr(pt, "STEPS", (STEP["test"],))
+    content = json.loads((folder / name).read_text())
+    del content["candidates_md5"]
+    (folder / name).write_text(json.dumps(content))
+    html = rebuilt()
+    assert f"{name} has no candidates_md5" in banners_of(html)[md.BANNER_TITLES["results"]]
+    assert pt.WORDS["other_candidates"].format(path="model/quick/metrics.json") in html
+    records = pp.load_records(folder.parents[1], quick=True)
+    assert pp.RESULTS not in records and set(records["links"].values()) == {None}
 
 
 def test_results_of_unknown_candidates_do_not_stop_the_build(copy_of_quick, monkeypatch):
@@ -846,7 +886,7 @@ def test_tables_that_lack_an_inner_part_are_replaced_by_a_note(quick_model_dir, 
     records = pp.load_records(quick_model_dir, quick=True)
     assert "lacks a part that they need" not in pp.step_html(STEP[key], records)
     html = pp.step_html(STEP[key], records | {name: less(records[name])})
-    note = pt.WORDS["tables_missing"].format(script=script)
+    note = f'{pt.WORDS["tables_missing"]}. {pt.WORDS["run_script_again"].format(script=script)}'
     assert f'<p class="warn">{note}</p>' in html and script in note
     assert STEP[key].title in html and STEP[key].more[0][0] in html                     # the rest of the page is there
     assert key in caplog.text and "lacks a part" in caplog.text
@@ -872,6 +912,20 @@ def test_the_note_on_missing_tables_names_the_script_that_makes_the_record(monke
         **dict.fromkeys(("selection", "transforms", "models", "tuning", "candidates", "calibration", "provenance"),
                         "train_models.py"),
         **dict.fromkeys(("test", "analyses", "match"), "evaluate_models.py")}
+
+
+def test_after_the_opening_no_page_advises_to_train_again(quick_model_dir):
+    """train_models.py refuses that then. The dashboard gives the same way out (evaluate_models.refusal)."""
+    records = pp.load_records(quick_model_dir, quick=True) | {"quick": False}
+    records[pp.TRAINING] = without(records[pp.TRAINING], "block_ablation", 0, "change")
+    records[pp.CLEANING] = without(records[pp.CLEANING], "funnel", 0, "rule")
+    before = words_of(pp.tables_of(STEP["selection"], records))
+    assert "Run train_models.py again, and then the steps after it." in before and "restore" not in before
+    records[pp.CANDIDATES] = records[pp.CANDIDATES] | {"openings": [OPENED | {"candidates_md5": "of earlier candidates"}]}
+    after = words_of(pp.tables_of(STEP["selection"], records))
+    assert after == ev.refusal(pt.WORDS["tables_missing"], records[pp.CANDIDATES])
+    assert "restore what was there at the freeze" in after and "train_models.py refuses to train again" in after
+    assert "Run clean_dataset.py again" in words_of(pp.tables_of(STEP["cleaning"], records))         # that script does not refuse
 
 
 def test_no_page_of_a_whole_run_lacks_its_tables(quick_model_dir, tmp_path):
@@ -1440,7 +1494,14 @@ def all_commands(html):
 def test_the_commands_are_those_of_the_run_that_the_pages_are_about(tmp_path, quick):
     (tmp_path / "model").mkdir()
     pp.main(["--data-dir", str(tmp_path), *(["--quick"] if quick else [])])
-    html = page_of(tmp_path, quick)
+    whole, quoted = whole_page_of(tmp_path, quick), 0
+    warning = str(pp.fill(pt.WORDS["docstrings_quick"], STEP["test"], {}))
+    for step in pt.STEPS:                                       # a docstring is quoted as it is, --final-test included
+        above, *docstrings = text_of(whole, step.key).split('<details class="docstring">')
+        assert (warning in above) == (quick and bool(docstrings))
+        quoted += any("--final-test" in text for text in docstrings)
+    assert quoted > 1 and "--final-test" in warning and "never" in warning
+    html = without_docstrings(whole).replace(warning, "")
     listed = all_commands(html)
     lines = {re.search(r"/(\w+\.py)", line)[1]: line for line in listed.splitlines()}
     with_quick = {name for name, line in lines.items() if line.endswith(" --quick")}

@@ -156,7 +156,8 @@ ALLOWLIST = [c for block, columns in BLOCKS.items() if not block.startswith("X")
 LINEAR_EXCLUDE = RANGE_BAND_COLUMNS + ["slope_0_10_pct", "along_under_10_pct"]  # linear models use the "over" shares
 NEVER_COLUMNS = {"name", "resort", "lat", "lon", "country", "feature_id", "osm_key", "group_id", "merge_conflicts",
                  "merged_ids", "merged_count", "y", "y6", "difficulty_raw", "drop_m", "ele_start", "ele_end",
-                 "heading_reversed", "ascent_m"}  # identifiers, labels, and figures that depend on drawing direction
+                 "heading_reversed", "ascent_m", "descent_drawn_m", "avg_grade_drawn_pct", "elevation_flags",
+                 "drawn_uphill"}  # identifiers, labels, and what depends on drawing direction or the order of the parts
 MONOTONE_UP = (  # steepness predictors: more of one never lowers the expected difficulty in F5 (before a temperature); the
                  # rating can still become easier
     [c for c in BLOCKS["A"] if c != "cross_p90_deg"]
