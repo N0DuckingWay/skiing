@@ -43,6 +43,13 @@ const GROUPS = { diff: ["easier2", "easier1", "same", "harder1", "harder2", "non
   official: CLASS_GROUPS, model: CLASS_GROUPS };          // the colour groups of each mode, in the order of the legend
 const NO_CLASS = { unrated: "no rating", freeride: "freeride", held_back: "rating held back", dropped: "left out",
   area: "mapped as an area" };                  // kind of run -> what its label says instead of a class
+const FEW_FOR_SHARE = 8, FEW_FOR_RESORT = 20;   // with fewer runs there is no share in percent, and no judgement of a resort
+const ONE_WAY = 0.3;                            // an average difference beyond this many classes is worth a sentence
+const COARSE_M = 30;                            // spacing of heights that hides most of what makes a run steep
+const EXTRAPOLATED = ["unrated", "freeride"];   // kinds with a prediction, though no run like them has a rating
+const RANKS = { slope_p90_grp_rank: "Steepest tenth", steepest_100m_grp_rank: "Steepest 100 m" };      // ranks beside other runs
+const MAX_RATIO = 5, LINE_POINTS = 500;         // of the height profile: how much larger heights are at most; points of its line
+const OSM = "https://www.openstreetmap.org";
 
 // ---------- one resort
 
@@ -167,9 +174,264 @@ function evidenceCounts(runs) {
 const legendCounts = (runs, mode, m) => Object.fromEntries(
   GROUPS[mode].map(group => [group, evidenceCounts(runs.filter(run => groupOf(run, mode, m) === group))]));
 const thousands = number => String(Math.round(number)).replace(/\B(?=(\d{3})+$)/g, ",");
+const howMany = n => n === 1 ? "1 run" : `${thousands(n)} runs`;
 const countWords = counts => [["dev", "development"], ["test", "test"], ["other", "without a comparison"]]
   .filter(([evidence]) => counts[evidence])
   .map(([evidence, words]) => `${thousands(counts[evidence])} ${words}`).join(", ") || "no runs";
+
+// ---------- how often a model gives the official rating. evidence: "dev" or "test"; the two are never added up
+
+const compared = (runs, m, evidence) => runs.filter(run => run.evidence === evidence && difference(run, m) !== null);
+
+function counts(runs, m, evidence) {            // numbers of runs, by the rules of model_metrics.match_shares
+  const off = compared(runs, m, evidence).map(run => difference(run, m)), which = test => off.filter(test).length;
+  return { n: off.length, same: which(by => by === 0), harder: which(by => by > 0), easier: which(by => by < 0),
+    within_one: which(by => Math.abs(by) <= 1), within_two: which(by => Math.abs(by) <= 2) };
+}
+
+function crossTable(runs, m, evidence) {        // a row per official class, in it a number of runs per class of the model
+  const table = [0, 1, 2, 3].map(() => [0, 0, 0, 0]);
+  for (const run of compared(runs, m, evidence)) table[run.y][run.c[m]] += 1;
+  return table;
+}
+
+function averageDifference(runs, m, evidence) { // in classes, above 0 if the model rates harder; null if there is no run
+  const off = compared(runs, m, evidence).map(run => difference(run, m));
+  return off.length ? off.reduce((a, b) => a + b) / off.length : null;
+}
+
+const shareText = (k, n) => n < FEW_FOR_SHARE ? `${k} of ${howMany(n)}`
+  : `${Math.round(100 * k / n)}% (${thousands(k)} of ${howMany(n)})`;
+
+function signed(value) {
+  const text = Math.abs(value).toFixed(2);
+  return Number(text) === 0 ? text : (value > 0 ? "+" : "\u2212") + text;
+}
+
+function judgement(n, average) {                // what to make of the shares of a resort; "" if there is nothing to say
+  if (!n) return "There is nothing to compare here: no such run has both an official rating and a prediction.";
+  if (n < FEW_FOR_RESORT) return "There are too few runs to judge this resort.";
+  if (Math.abs(average) <= ONE_WAY) return "";
+  return `Most differences here go one way. The resort may simply rate ${average > 0 ? "softer" : "harder"} than others.`;
+}
+
+function disagreements(runs, m, evidence) {     // keys; first those most classes apart, then the least sure of the official class
+  const far = run => Math.abs(difference(run, m)), given = run => run.p[m][run.y];
+  return compared(runs, m, evidence).filter(run => difference(run, m)).sort((a, b) => far(b) - far(a) || given(a) - given(b))
+    .map(run => run.k);
+}
+
+function listRows(runs, m, evidence, figures) { // what the list of disagreements() shows; by: classes, given: thousandths
+  const own = new Map(runs.map(run => [run.k, run]));
+  return disagreements(runs, m, evidence).map(key => {
+    const run = own.get(key);
+    return { key, name: run.n, official: run.y, model: run.c[m], by: difference(run, m), given: run.p[m][run.y],
+      steepest: figureOf(run, "p90_grade_pct", figures) }; });
+}
+
+function sorted(rows, sort) {                   // sort: [column, 1 or -1], or null for no change; empty cells come last
+  if (!sort) return rows;
+  const [column, way] = sort, words = new Intl.Collator("en", { numeric: true }).compare;
+  const order = (a, b) => typeof a === "string" ? words(a, b) : a - b;
+  return [...rows].sort((a, b) => a[column] === null || b[column] === null ? (a[column] === null) - (b[column] === null)
+    : way * order(a[column], b[column]));
+}
+
+function stepped(keys, key, by) {               // the next key (by = 1) or the one before (-1); it stops at both ends
+  const at = keys.indexOf(key);
+  if (at < 0) return (by > 0 ? keys[0] : keys[keys.length - 1]) ?? null;
+  return keys[Math.min(keys.length - 1, Math.max(0, at + by))];
+}
+
+// ---------- what the panel says about a run
+
+const figureOf = (run, column, figures) => run.f ? run.f[figures.findIndex(figure => figure.column === column)] ?? null : null;
+const capital = text => text[0].toUpperCase() + text.slice(1);
+const byWords = by => by === 0 ? "the same rating"
+  : `${["one class", "two classes", "three classes"][Math.abs(by) - 1]} ${by > 0 ? "harder" : "easier"}`;
+
+function percent(thousandths) {                 // a probability; it says 0% and 100% only where the file does
+  if (thousandths > 0 && thousandths < 5) return "under 1%";
+  return thousandths < 1000 && thousandths >= 995 ? "over 99%" : `${Math.round(thousandths / 10)}%`;
+}
+
+function linksOf(run) {                         // own: its page, its history and the map; pieces: the ways it was joined from
+  const page = key => `${OSM}/${key[0] === "w" ? "way" : "relation"}/${key.slice(1)}`, [lat, lon] = run.at;
+  return { own: [{ text: "OpenStreetMap", href: page(run.k) }, { text: "history", href: `${page(run.k)}/history` },
+    { text: "map", href: `${OSM}/?mlat=${lat}&mlon=${lon}#map=16/${lat}/${lon}` }],
+    pieces: (run.m || []).map(key => ({ text: key, href: page(key) })) };
+}
+
+function kindText(run, kinds, drops) {          // what the prediction for a run is worth, or why it has none
+  const { text } = kinds[run.kind];
+  if (run.kind === "dropped") return `${text} ${drops[run.drop]}.`;
+  if (!EXTRAPOLATED.includes(run.kind)) return text;
+  return `${text} ${run.seen ? "The model trained on other runs of this resort." : "The model never saw this resort."}`;
+}
+
+function verdict(run, classes, m) {             // the official rating beside that of the model; "" where neither is shown
+  if (run.kind === "held_back" || run.kind === "area") return "";
+  const mapped = run.y !== null && run.raw && run.raw.trim().toLowerCase() !== classes[run.y] ? ` (mapped as ${run.raw})` : "";
+  const official = run.y !== null ? capital(classes[run.y]) + mapped : run.raw || (run.kind === "unrated" ? "none" : null);
+  const parts = official ? [`Official: ${official}.`] : [];     // of a run that is left out, the file may hold no rating back
+  if (!run.c) return [...parts, "No prediction."].join(" ");
+  const by = difference(run, m), model = `Model: ${capital(classes[run.c[m]])}`;
+  if (by === null) return [...parts, `${model}.`].join(" ");
+  const given = `The model gave ${capital(classes[run.y])} ${percent(run.p[m][run.y])}.`;
+  return [...parts, `${model}, ${byWords(by)}.`, given].join(" ");
+}
+
+function betweenModels(run, classes) {          // whether the three candidates give a run the same class
+  if (!run.c) return "";
+  const times = classes.map((name, level) => [run.c.filter(own => own === level).length, capital(name)])
+    .filter(([n]) => n).sort((a, b) => b[0] - a[0]);
+  if (times.length === 1) return `All three models say ${times[0][1]}.`;
+  return "The models disagree with each other: "
+    + (times.length === 2 ? `two say ${times[0][1]}, one says ${times[1][1]}.` : "each gives another rating.");
+}
+
+function trustText(trust, m, run) {             // how often development runs as sure as this one got their official rating
+  if (!run.p) return "";
+  if (EXTRAPOLATED.includes(run.kind)) return "Extrapolation: there are no comparable runs with a rating.";
+  const sure = Math.max(...run.p[m]) / 1000, { n, same } = trust[m].filter(band => band.from <= sure).pop() || trust[m][0];
+  if (!n) return "";
+  const share = n < FEW_FOR_SHARE ? `${same}` : `${Math.round(100 * same / n)}%`;
+  return `On development runs, predictions this sure matched the official rating in ${share} of ${howMany(n)}.`;
+}
+
+const warningTexts = (run, warnings) => run.w.map(code => warnings[code]
+  + (code === "mixed_rating" && run.also ? ` Ratings of the pieces: ${run.also.split(";").join(", ")}.` : ""));
+
+function figureText(value, { column, unit, digits }) {
+  if (value === null) return "not available";
+  if (column === "gladed") return value ? "yes" : "no";
+  if (digits === null) return value === "untagged" ? "no tag (unknown)" : value;        // not the same as "not groomed"
+  return (digits ? value.toFixed(digits) : thousands(value)) + (unit === "m" ? " m" : unit);
+}
+
+// The figures of a run: {column, label, value, strip, usual}. usual: the middle 80% of the development runs of each class, as
+// text. strip: the same as {from, to} in percent of the width, and `at`, the place of this run. Both are null if there are none.
+function figureRows(run, figures, ranges) {
+  const around = figureOf(run, "grp_n_runs", figures);
+  return figures.filter(({ column }) => column !== "grp_n_runs").map(figure => {        // that number is in the ranks
+    const { column } = figure, value = figureOf(run, column, figures);
+    const row = { column, value: figureText(value, figure), strip: null, usual: null };
+    row.label = figure.label.replace(" (1 = yes)", "");
+    if (RANKS[column] && value !== null && around) {    // the rank counts the run itself, which is not steeper than itself
+      row.value = `${Math.max(0, Math.round(100 * (value - 1 / around)))}%`;
+      row.label = `${RANKS[column]}: steeper than ${row.value} of the ${howMany(around)} in and around this resort`;
+    }
+    const usual = column === "dem_res_m" ? null : ranges[column];       // the spacing says nothing about a run
+    if (!usual || value === null) return row;
+    const ends = usual.filter(Boolean).flat().concat(value, 0), low = Math.min(...ends), wide = Math.max(...ends) - low;
+    if (!wide) return row;
+    const place = own => 100 * (own - low) / wide;
+    row.strip = { at: place(value), bars: usual.map(range => range && { from: place(range[0]), to: place(range[1]) }) };
+    const show = own => RANKS[column] ? percent(1000 * own) : figureText(own, figure);
+    row.usual = usual.map(range => range ? range.map(show).join(" to ") : "not available");
+    return row; });
+}
+
+// ---------- what to know about a resort before judging the model by it: a list of {text, banner}
+
+function notesOf(entry, runs, areas, figures) {
+  const number = (...kinds) => runs.filter(run => kinds.includes(run.kind)).length, notes = [];
+  const add = (text, banner = false) => notes.push({ text, banner });
+  const count = (n, one, many) => { if (n) add(`${howMany(n)} ${n === 1 ? one : many}`); };
+  const held = number("held_back"), tested = number("test_out", "test_in")      // or held back at a resort that no model saw
+    + runs.filter(run => run.kind === "held_back" && !run.seen).length;
+  if (tested) add(`${howMany(tested)} here ${tested === 1 ? "belongs" : "belong"} to the final test. `
+    + "Look, but do not tune the model from what you see here.", true);
+  if (2 * runs.filter(run => figureOf(run, "dem_res_m", figures) >= COARSE_M).length > runs.length)
+    add(`Most runs here rest on heights that are ${COARSE_M} m apart: short steep pitches are missing.`, true);
+  add("Where the ground is cut away, no heights were fetched; it is not flat.");
+  count(held, "is kept for the final test: its rating and predictions are held back.",
+    "are kept for the final test: their ratings and predictions are held back.");
+  if (entry.others.length) add("The model compares these runs with those of the whole area: "
+    + `${["this resort", ...entry.others].join("; ")}.`);
+  if (!entry.named) add("No resort name in OpenStreetMap; called after "
+    + `${entry.label.startsWith("Runs near") ? "its position" : "a mapped place nearby"}.`);
+  count(number("unrated"), "has no official rating.", "have no official rating.");
+  count(number("freeride"), "is mapped as freeride, which is not a step on the scale.",
+    "are mapped as freeride, which is not a step on the scale.");
+  count(number("dropped"), "is left out of the modeling; choose it to see why.",
+    "are left out of the modeling; choose one to see why.");
+  count(areas.length, "is mapped only as an area; the models rate lines.", "are mapped only as areas; the models rate lines.");
+  count(entry.nearby, "has no resort name in OpenStreetMap and is shown here because this is the nearest resort.",
+    "have no resort name in OpenStreetMap and are shown here because this is the nearest resort.");
+  return notes;
+}
+
+// ---------- the height profile: per part of the run its stretches {from, to, z0, z1, degrees}. The parts follow each other.
+
+function profileOf(run) {                       // from, to: metres along the run; degrees: how steep it goes down (below 0: up)
+  let along = 0;
+  return run.l.map(part => {
+    const stretches = [];
+    for (let i = 3; i < part.length; i += 3) {
+      const far = Math.hypot(part[i] - part[i - 3], part[i + 1] - part[i - 2]), z0 = part[i - 1], z1 = part[i + 2];
+      stretches.push({ from: along, to: along + far, z0, z1, degrees: Math.atan2(z0 - z1, far) * 180 / Math.PI });
+      along += far;
+    }
+    return stretches; });
+}
+
+const bandOf = degrees => degrees < 0 ? -1 : Math.min(4, Math.floor(degrees / 10));
+const steepText = degrees => Math.round(degrees) === 0 ? "level"
+  : degrees > 0 ? `${Math.round(degrees)}\u00B0 down` : `climbs ${Math.round(-degrees)}\u00B0`;
+
+function bandLengths(profile) {                 // metres of each band, and last those that climb
+  const metres = [0, 0, 0, 0, 0, 0];
+  for (const { from, to, degrees } of profile.flat()) metres[bandOf(degrees) < 0 ? 5 : bandOf(degrees)] += to - from;
+  return metres;
+}
+
+function profileSize(profile) {
+  const all = profile.flat(), heights = all.flatMap(({ z0, z1 }) => [z0, z1]);
+  return { length: all.length ? all[all.length - 1].to : 0, low: Math.min(...heights), high: Math.max(...heights) };
+}
+
+function distances(length) {                    // round distances for the axis, at most six
+  const least = Math.max(1, length / 5), power = 10 ** Math.floor(Math.log10(least));
+  const step = [1, 2, 5, 10].map(times => times * power).find(own => own >= least);
+  return Array.from({ length: Math.floor(length / step) + 1 }, (_, i) => i * step);
+}
+
+// How much larger than distances the heights are drawn: as much as a picture of width x height pixels has room for, in halves.
+function profileRatio({ length, low, high }, width, height) {
+  const room = high > low ? (height / (high - low)) / (width / length) : MAX_RATIO;
+  return Math.max(1, Math.min(MAX_RATIO, Math.floor(2 * room) / 2));
+}
+
+const scaleText = ratio => ratio === 1 ? "Heights and distances are drawn to the same scale."
+  : `Heights are drawn ${ratio} times as large as distances.`;
+
+// What is drawn: areas: per band the outline of all its stretches down to the height `floor`; line: the profile with a point
+// about every metre and the stretch it lies on, so that the pointer finds the steepness anywhere. Both have null between two
+// pieces. Two parts stand `gap` metres apart, so ticks says where on the drawing a distance is, and end where it stops.
+function profileShapes(profile, gap, floor) {
+  const areas = new Map(), line = { x: [], y: [], steps: [] }, { length } = profileSize(profile);
+  const spacing = Math.max(1, length / LINE_POINTS);
+  profile.forEach((part, i) => {
+    let last = null;                            // the band of the stretch before this one
+    for (const step of part.filter(own => own.to > own.from)) {
+      const band = bandOf(step.degrees), from = step.from + i * gap, to = step.to + i * gap;
+      const area = areas.get(band) || areas.set(band, { band, x: [], y: [] }).get(band);
+      if (band === last) { area.x.splice(-2); area.y.splice(-2); }              // goes on with the shape instead of closing it
+      else { area.x.push(from, from); area.y.push(floor, step.z0); }
+      area.x.push(to, to, null); area.y.push(step.z1, floor, null);
+      const pieces = Math.ceil((to - from) / spacing);
+      for (let k = last === null ? 0 : 1; k <= pieces; k += 1) {
+        line.x.push(from + (to - from) * k / pieces); line.y.push(step.z0 + (step.z1 - step.z0) * k / pieces);
+        line.steps.push(step); }
+      last = band;
+    }
+    line.x.push(null); line.y.push(null); line.steps.push(null); });
+  const shift = along => gap * Math.max(0, profile.findIndex(part => part.length && part[part.length - 1].to >= along));
+  const marks = distances(length);
+  return { areas: [...areas.values()], line, end: length + gap * (profile.length - 1),
+    ticks: { at: marks.map(along => along + shift(along)), text: marks.map(along => `${thousands(along)} m`) } };
+}
 
 // ---------- the view. Plotly draws the ground in a box: its middle is 0, its sides are aspect(), and the camera is given in it.
 
@@ -288,11 +550,10 @@ function runMeant(text, items, known) {         // the key of a run: an id of an
 }
 
 function runLabels(runs, figures, classes) {
-  const place = column => figures.findIndex(figure => figure.column === column), times = new Map();
+  const times = new Map();
   for (const run of runs) if (run.n) times.set(plain(run.n), (times.get(plain(run.n)) || 0) + 1);
-  const figure = (run, column) => run.f ? run.f[place(column)] ?? null : null;
   return runs.map(run => {
-    const parts = [run.n || "Unnamed"], length = figure(run, "length_m"), top = figure(run, "ele_max");
+    const parts = [run.n || "Unnamed"], length = figureOf(run, "length_m", figures), top = figureOf(run, "ele_max", figures);
     if (!run.n || times.get(plain(run.n)) > 1) {    // the name alone does not tell which run it is
       if (length !== null) parts.push(`${thousands(length)} m`);
       if (top !== null) parts.push(`top ${thousands(top)} m`);
@@ -347,6 +608,15 @@ const NAMES = { easier2: "Rated easier by two or more", easier1: "Rated easier b
 const NO_GROUP = { diff: "Nothing to compare", official: "No official rating shown", model: "No prediction" };
 const SIGNS = { easier2: "\u25BC\u25BC", easier1: "\u25BC", same: "=", harder1: "\u25B2", harder2: "\u25B2\u25B2" };
 const HINT = "Click a run, or choose one by name.";
+const KEYS = "The keys n and p step through the runs that the model rates differently, Esc clears the choice.";
+const TILES = { same: "Same rating", harder: "Rated harder", easier: "Rated easier", within_one: "Within 1",
+  within_two: "Within 2" };                     // of counts(), in the order of the tiles
+const COLUMNS = { name: ["Run", 1], official: ["Official", 1], model: ["Model", 1], by: ["Difference", -1],
+  given: ["Given to the official rating", 1], steepest: ["Steepest tenth", -1] };       // of the list: heading, first direction
+const BANDS = ["Under 10\u00B0", "10\u00B0 to 20\u00B0", "20\u00B0 to 30\u00B0", "30\u00B0 to 40\u00B0", "40\u00B0 or more",
+  "Climbs"];                                    // of the profile, in the order of bandLengths()
+const CLIMB = "#8f8c86";                        // grey in both themes, and striped: some eyes see one of the bands as this grey
+const PROFILE = { height: 170, width: 340, margin: { l: 58, r: 22, t: 6, b: 24 } };     // pixels; width: before there is a page
 const DARKEST = 0.3;                            // shade that gets the darkest colour; level ground has 0.7
 
 const holders = new Map();                      // key of a run -> the resort that holds it
@@ -356,11 +626,29 @@ let wanted = null;                              // what was asked for last; diff
 let ticket = 0;                                 // number of the last request; an answer to an earlier one is dropped
 let moves = 0;                                  // how often the page itself moved the camera
 let handled = null;                             // the address that was dealt with last
+let evidence = "dev";                           // the runs that the tiles, the table and the list are about: "dev" or "test"
+let sorting = null;                             // how the list is sorted, for sorted()
+let listed = { what: "", keys: [], tags: new Map() };   // the list on the page: what it is of, and its rows by key
 
 function make(tag, text = "", kind = "") {
   const made = document.createElement(tag);
   made.textContent = text; made.className = kind;
   return made;
+}
+
+function option(value, text, disabled = false) {
+  const made = make("option", text);
+  made.value = value; made.disabled = disabled;
+  return made;
+}
+
+function tableRow(cells, tag = "td") {          // a cell is a text, or a tag that goes into the cell
+  const row = make("tr");
+  row.append(...cells.map(cell => {
+    const made = make(tag, typeof cell === "string" ? cell : "");
+    if (typeof cell !== "string") made.append(cell);
+    return made; }));
+  return row;
 }
 
 function say(text, problem = false) {
@@ -492,7 +780,190 @@ function fill() {                               // sets every control to what is
   byId("exaggeration-note").textContent = exaggerationNote(state.x);
   byId("ground-note").textContent = `Ground drawn every ${Math.round(view.step * 10) / 10} m; `
     + "shorter steep pitches are smoothed. Judge steepness by the profile.";
-  fillLegend();
+  fillLegend(); fillPanel(); fillNotes(); fillTiles(); fillList();
+}
+
+// ---------- the panel of the chosen run
+
+function fillPanel() {
+  const run = state.run === null ? null : view.ways.get(state.run), rated = run && run.kind !== "area";
+  const parts = !run ? [make("h2", "No run is chosen"), make("p", `${HINT} ${KEYS}`, "small")]
+    : [make("h2", run.n || "Unnamed run"), linkLine(run), kindLine(run), ...(rated ? [...ratings(run), ...looks(run)] : [])];
+  byId("panel-run").replaceChildren(...parts);
+  byId("panel-warnings").replaceChildren(...(rated ? warningTexts(run, INDEX.warnings) : [])
+    .map(text => make("p", `\u26A0 ${text}`, "warn")));
+  fillProfile();
+}
+
+function linkLine(run) {
+  const { own, pieces } = linksOf(run), line = make("p", "", "small links");
+  const link = ({ text, href }) => Object.assign(make("a", text), { href, target: "_blank", rel: "noopener" });
+  line.append(...own.map(link), ...(pieces.length ? [make("span", "joined from"), ...pieces.map(link)] : []));
+  return line;
+}
+
+function kindLine(run) {
+  const line = make("p", "", "kind");
+  line.append(make("span", INDEX.kinds[run.kind].badge, "badge"));
+  if (run.kind !== "area") line.append(make("span", ` ${kindText(run, INDEX.kinds, INDEX.drops)}`));
+  return line;
+}
+
+function ratings(run) {                         // the verdict, and what each candidate says; on the colour of the ground, where
+  const parts = [], said = verdict(run, INDEX.classes, candidate());            // every class colour is clear in both themes
+  if (said) parts.push(make("p", said, "verdict"));
+  if (!run.c) return parts;
+  const box = make("div", "", "lit");
+  INDEX.models.forEach((model, i) => {
+    const bar = make("div", "", "odds"), numbers = make("div", "", "numbers"), name = make("div", `${model.title}: `);
+    name.append(make("strong", capital(INDEX.classes[run.c[i]])), make("span", i === candidate() ? " (shown in the view)" : ""));
+    run.p[i].forEach((share, level) => {
+      const part = make("span", "", level === run.y ? "official" : ""), chip = make("span", "", "chip"), item = make("span");
+      part.style.flexGrow = String(share); part.style.background = chip.style.background = COLORS.classes[level];
+      item.append(chip, make("span", `${INDEX.classes[level]} ${percent(share)}`));
+      bar.append(part); numbers.append(item); });
+    box.append(name, bar, numbers); });
+  if (run.y !== null) box.append(make("div", "Outlined: the official rating.", "outlined"));
+  const trust = trustText(INDEX.trust, candidate(), run);
+  return [...parts, box, make("p", betweenModels(run, INDEX.classes)), ...(trust ? [make("p", trust)] : [])];
+}
+
+function looks(run) {                           // the figures, each beside what is usual for the runs of every class
+  const table = make("table", "", "figures"), rows = figureRows(run, INDEX.figures, INDEX.ranges);
+  table.append(tableRow(["Figure", "This run", "Usual"], "th"), ...rows.map(({ label, value, strip, usual }) =>
+    tableRow([label, value, strip ? stripOf(strip, usual) : ""])));
+  return [make("h3", "What this run looks like"), table, make("p", "Usual: the middle 80% of the development runs of each class, "
+    + `from top to bottom ${INDEX.classes.join(", ")}. The upright line is this run.`, "small")];
+}
+
+function stripOf({ at, bars }, usual) {
+  const strip = make("div", "", "strip"), mark = make("span", "", "mark");
+  const text = INDEX.classes.map((name, level) => `${name}: ${usual[level]}`).join("; ");
+  strip.title = text; strip.setAttribute("role", "img"); strip.setAttribute("aria-label", `Usual for ${text}`);
+  bars.forEach((bar, level) => {
+    if (!bar) return;
+    const part = make("span");
+    Object.assign(part.style, { left: `${bar.from}%`, width: `${bar.to - bar.from}%`, top: `${4 + 5 * level}px`,
+      background: COLORS.classes[level] });
+    strip.append(part); });
+  mark.style.left = `${at}%`;
+  strip.append(mark);
+  return strip;
+}
+
+async function fillProfile() {                  // drawn again when the theme changes, as its colours are those of the theme
+  const run = state.run === null ? null : view.ways.get(state.run), profile = run && run.kind !== "area" ? profileOf(run) : [];
+  const size = profileSize(profile), box = byId("profile"), { height, margin } = PROFILE;
+  byId("profile-part").hidden = !size.length;
+  if (!size.length) return;
+  const metres = bandLengths(profile), colors = COLORS.bands[isDark() ? "dark" : "light"];
+  const room = Math.max(1, 0.06 * (size.high - size.low)), gap = 0.03 * size.length, floor = size.low - room;
+  const { areas, line, end, ticks } = profileShapes(profile, gap, floor), high = size.high + room;
+  const width = (box.clientWidth || PROFILE.width) - margin.l - margin.r, plot = height - margin.t - margin.b;
+  const ratio = profileRatio({ length: end, low: floor, high }, width, plot);
+  byId("profile-note").textContent = `Downhill to the right. ${scaleText(ratio)} `
+    + "The 3D view smooths short steep pitches; judge steepness here.";
+  byId("profile-bands").replaceChildren(tableRow(["Steepness along the run", "Length", "Share"], "th"),
+    ...metres.map((own, band) => {
+      const name = make("span"), chip = make("span", "", "chip");
+      chip.style.background = colors[band] || `repeating-linear-gradient(-45deg, ${CLIMB} 0 2px, transparent 2px 4px)`;
+      name.append(chip, make("span", BANDS[band]));
+      return tableRow([name, `${thousands(own)} m`, percent(1000 * own / size.length)]); }));
+  const css = getComputedStyle(document.documentElement), color = name => css.getPropertyValue(name).trim();
+  const axis = more => ({ fixedrange: true, constrain: "domain", zeroline: false, gridcolor: color("--grid"), ...more });
+  const stripes = { shape: "/", fgcolor: CLIMB, bgcolor: "rgba(0,0,0,0)", size: 5, solidity: 0.45 };
+  const traces = areas.map(({ band, x, y }) => ({ type: "scatter", mode: "lines", x, y, fill: "toself", hoverinfo: "skip",
+    line: { width: 0 }, ...(band < 0 ? { fillcolor: CLIMB, fillpattern: stripes } : { fillcolor: colors[band] }) }));
+  const about = (step, i) => step ? `${thousands(line.y[i])} m high<br>${steepText(step.degrees)}` : "";
+  traces.push({ type: "scatter", mode: "lines", x: line.x, y: line.y, line: { color: color("--ink"), width: 2 },
+    hoverinfo: "text", text: line.steps.map(about) });
+  try {
+    await Plotly.react(box, traces, { margin, showlegend: false, hovermode: "x", paper_bgcolor: "rgba(0,0,0,0)",
+      plot_bgcolor: "rgba(0,0,0,0)", font: { size: 12, color: color("--ink-2") },
+      height: margin.t + margin.b + Math.min(plot, Math.max(40, Math.round((high - floor) * ratio * width / end))),
+      hoverlabel: { bgcolor: color("--surface"), bordercolor: color("--axis"), font: { color: color("--ink") } },
+      xaxis: axis({ range: [0, end], tickvals: ticks.at, ticktext: ticks.text, showgrid: false, constraintoward: "left" }),
+      yaxis: axis({ range: [floor, high], nticks: 4, ticksuffix: " m", tickformat: ",.0f", scaleanchor: "x", scaleratio: ratio,
+        constraintoward: "bottom" })            // one scale for both: a narrower window shrinks the picture, not its slopes
+    }, { responsive: true, displayModeBar: false });
+  } catch (error) { byId("profile-note").textContent = `The profile could not be drawn: ${error.message}`; }
+}
+
+// ---------- the resort: what to know about it, how often the model gives the official rating, and where it does not
+
+function fillNotes() {
+  const notes = notesOf(view.entry, view.runs, view.areas, INDEX.figures), list = make("ul", "", "small");
+  list.append(...notes.filter(note => !note.banner).map(note => make("li", note.text)));
+  byId("note").replaceChildren(...notes.filter(note => note.banner).map(note => {
+    const banner = make("div", "", "banner");
+    banner.setAttribute("role", "note"); banner.append(make("p", note.text));
+    return banner; }), list);
+}
+
+function fillTiles() {                          // of the chosen model and one kind of evidence
+  const m = candidate(), own = counts(view.runs, m, evidence), average = averageDifference(view.runs, m, evidence);
+  const names = { dev: "Development runs", test: INDEX.quick ? "Test runs (pretend)" : "Test runs" };
+  byId("evidence").replaceChildren(...Object.entries(names).map(([which, name]) => {
+    const { n } = counts(view.runs, m, which);
+    return option(which, `${name}: ${thousands(n)}`, !n); }));
+  byId("evidence").value = evidence;
+  byId("tiles-title").textContent = `${INDEX.models[m].title} at ${view.entry.label}: ${names[evidence].toLowerCase()} only.`;
+  const tiles = Object.entries(TILES).map(([part, name]) => [name, shareText(own[part], own.n)]);
+  byId("tiles").replaceChildren(...(own.n ? [...tiles, ["Average difference", `${signed(average)} classes`]] : [])
+    .map(([name, text]) => {
+      const tile = make("div", "", "tile");
+      tile.append(make("div", name, "small"), make("strong", text));
+      return tile; }));
+  byId("judgement").textContent = judgement(own.n, average);
+  byId("cross").replaceChildren(tableRow(["Official rating", ...INDEX.classes.map(name => `Model: ${name}`)], "th"),
+    ...crossTable(view.runs, m, evidence).map((row, level) => tableRow([INDEX.classes[level], ...row.map(thousands)])));
+}
+
+function fillList() {                           // its rows stay when only the choice changes, so that the focus stays as well
+  const m = candidate(), what = [view.key, m, evidence, sorting].join(" ");
+  if (listed.what !== what) {
+    const rows = sorted(listRows(view.runs, m, evidence, INDEX.figures), sorting);
+    const steepest = INDEX.figures.find(figure => figure.column === "p90_grade_pct");
+    listed = { what, keys: rows.map(row => row.key), tags: new Map(rows.map(row => {
+      const tag = tableRow([row.name || "Unnamed", INDEX.classes[row.official], INDEX.classes[row.model], byWords(row.by),
+        percent(row.given), figureText(row.steepest, steepest)]), choose = () => show({ ...wanted, run: row.key }, "close");
+      tag.tabIndex = 0;
+      tag.addEventListener("click", choose);
+      tag.addEventListener("keydown", event => { if (event.key === "Enter") choose(); });
+      return [row.key, tag]; })) };
+    byId("list").replaceChildren(...listed.tags.values());
+    byId("list-note").textContent = rows.length ? `${howMany(rows.length)}. Click one to go there. ${KEYS}` : "There is none.";
+    for (const head of byId("list-head").children) head.setAttribute("aria-sort", !sorting || head.dataset.column !== sorting[0]
+      ? "none" : sorting[1] > 0 ? "ascending" : "descending");
+  }
+  for (const [key, tag] of listed.tags) {
+    const chosen = key === state.run, box = byId("list-box");
+    tag.setAttribute("aria-current", String(chosen));
+    if (!chosen) continue;                      // scrolls the list only, never the page: the reader looks at the view
+    if (tag.offsetTop < box.scrollTop + 40) box.scrollTop = tag.offsetTop - 40;         // 40: the heading, which stays on top
+    else if (tag.offsetTop + tag.offsetHeight > box.scrollTop + box.clientHeight)
+      box.scrollTop = tag.offsetTop + tag.offsetHeight - box.clientHeight;
+  }
+}
+
+function listHead() {                           // a click sorts, a second one the other way round, a third one not at all
+  byId("list-head").replaceChildren(...Object.entries(COLUMNS).map(([column, [name, way]]) => {
+    const head = make("th"), button = make("button", name);
+    button.type = "button"; head.dataset.column = column;
+    button.addEventListener("click", () => {
+      const now = sorting && sorting[0] === column ? sorting[1] : 0;
+      sorting = !now ? [column, way] : now === way ? [column, -way] : null;
+      if (state) fillList(); });
+    head.append(button);
+    return head; }));
+}
+
+function pressed(event) {                       // n, p and Esc, unless someone is typing or a file is on its way
+  const typing = event.target.tagName === "INPUT" && event.target.type !== "checkbox";
+  if (typing || event.ctrlKey || event.metaKey || event.altKey || !state || wanted.resort !== state.resort) return;
+  if (event.key === "Escape" && state.run !== null) show({ ...wanted, run: null });
+  const by = { n: 1, p: -1 }[event.key], key = by ? stepped(listed.keys, state.run, by) : null;
+  if (key !== null && key !== state.run) show({ ...wanted, run: key }, "close", true);
 }
 
 // ---------- the camera, through plotly's own scene: a private field, so the page brings its version of plotly along
@@ -519,8 +990,9 @@ function cameraFor(now, next, asked, aim) {     // returns `now` itself when the
 // ---------- one way for every change: the boxes, the controls, a click and the address
 
 // aim: "shift" (a click: the view only moves sideways), "close" (go up to the run, even if it is the chosen one already),
-// "whole", or nothing: go up to the run if it is another one. Screen and address stay as they are until the file is there.
-async function show(asked, aim = "", fromAddress = false) {
+// "whole", or nothing: go up to the run if it is another one. sameStep: Back passes over it, even if the run is another one.
+// Screen and address stay as they are until the file is there.
+async function show(asked, aim = "", sameStep = false) {
   const mine = ++ticket;
   let note = "", entry = holders.get(asked.run);
   if (asked.run !== null && !entry) note = `No resort holds the run ${asked.run}.`;
@@ -545,8 +1017,9 @@ async function show(asked, aim = "", fromAddress = false) {
   const now = cameraNow(), camera = cameraFor(now, next, asked, aim);
   if (camera !== now) moves += 1;
   const another = !state || state.resort !== asked.resort || state.run !== asked.run;
+  if (next !== view) evidence = next.runs.some(run => run.evidence === "dev") ? "dev" : "test";
   view = next; state = asked;
-  saveAddress(another && !fromAddress);
+  saveAddress(another && !sameStep);
   fill();
   tip.hidden = true;
   try { await draw(camera); } catch (error) {
@@ -670,7 +1143,6 @@ function watchPointer() {
 
 function start() {
   for (const entry of INDEX.resorts) for (const key of entry.runs.split(" ")) holders.set(key, entry);
-  const option = (value, text) => { const made = make("option", text); made.value = value; return made; };
   byId("model").replaceChildren(...INDEX.models.map((model, i) =>
     option(String(i + 1), model.title + (model.recommended ? ", recommended" : ""))));
   byId("official-class").replaceChildren(option("", "all"), ...INDEX.classes.map((name, i) => option(String(i), name)));
@@ -686,7 +1158,11 @@ function start() {
   onChange("official-class", box => ({ cls: box.value === "" ? null : Number(box.value) }));
   onChange("exaggeration", box => ({ x: Number(box.value) }));
   byId("reset").addEventListener("click", () => show({ ...wanted, run: null }, "whole"));
+  byId("evidence").addEventListener("change", () => { evidence = byId("evidence").value; fillTiles(); fillList(); });
+  listHead();
   watchPointer();
+  window.addEventListener("keydown", pressed);
+  document.addEventListener("themechange", () => { if (state) fillProfile(); });
   window.addEventListener("popstate", readAddress);
   window.addEventListener("hashchange", readAddress);
   show(readHash(location.hash), "", true);
@@ -704,7 +1180,7 @@ PAGE = """<!doctype html>
 <title>3D resorts</title>
 <style>
 {{ css }}
-main { max-width: 1440px; margin: 0 auto; padding: 20px 24px 60px; }
+main { max-width: 1640px; margin: 0 auto; padding: 20px 24px 60px; }
 .banner { margin: 12px 0 0; }
 .controls { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: end; margin: 16px 0 8px; }
 .field { position: relative; display: flex; flex-direction: column; gap: 3px; font-size: 13px; color: var(--ink-2); }
@@ -736,6 +1212,46 @@ main { max-width: 1440px; margin: 0 auto; padding: 20px 24px 60px; }
 .count::before { content: "("; }
 .count::after { content: ")"; }
 .under { margin: 10px 0 0; }
+.columns { display: grid; grid-template: "stage panel" auto "resort panel" 1fr / minmax(0, 1fr) 420px; gap: 16px; }
+.stage { grid-area: stage; }
+#panel { grid-area: panel; align-self: start; min-width: 0; margin: 0; }
+.resort { grid-area: resort; min-width: 0; }
+@media (max-width: 1100px) { .columns { grid-template: "stage" "panel" "resort" / minmax(0, 1fr); } }
+#panel h2 { overflow-wrap: anywhere; }
+#panel h3 { margin: 18px 0 6px; }
+.links { display: flex; flex-wrap: wrap; gap: 0 10px; margin: 4px 0 10px; }
+.kind .badge { margin-left: 0; }
+.verdict { font-weight: 600; }
+.lit { margin: 0 0 10px; padding: 10px 12px; border-radius: 6px; font-size: 13px; color: {{ scene.ink }};
+  background: {{ scene.lit }}; }
+.odds { display: flex; gap: 2px; height: 14px; margin: 6px 0 5px; }
+.odds span { flex: 0 1 0; }
+.odds .official { min-width: 4px; margin: 0 3px; outline: 2px solid {{ scene.ink }}; outline-offset: 1px; }
+.numbers { display: flex; flex-wrap: wrap; gap: 0 12px; margin: 0 0 12px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.numbers .chip { margin-right: 5px; }
+.outlined { font-size: 12px; }
+#panel th, #panel td { padding: 4px 6px 4px 0; }
+.figures td:nth-child(2) { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.strip { position: relative; width: 110px; height: 26px; background: {{ scene.lit }}; border-radius: 3px; overflow: hidden; }
+.strip span { position: absolute; height: 3px; min-width: 2px; }
+.strip .mark { top: 0; width: 2px; height: 100%; margin-left: -1px; background: {{ scene.ink }}; }
+.warn { margin: 10px 0 0; }
+#note { margin: 0 0 16px; }
+#note ul { margin: 0; padding-left: 18px; }
+.resort h2 { margin: 0 0 6px; }
+.resort .field { display: inline-flex; margin: 0 0 8px; }
+#tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; margin: 0 0 10px; }
+.tile { padding: 8px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--page); }
+#judgement:empty { display: none; }
+#judgement { font-weight: 600; }
+summary { cursor: pointer; margin: 0 0 8px; }
+.scroll { position: relative; max-height: 440px; overflow: auto; }
+#list-head button { padding: 0; border: 0; background: none; font-weight: 500; text-align: left; cursor: pointer; }
+#list-head [aria-sort="ascending"] button::after { content: " \25B2"; }
+#list-head [aria-sort="descending"] button::after { content: " \25BC"; }
+#list tr { cursor: pointer; }
+#list tr:hover { background: var(--page); }
+#list tr[aria-current="true"] { background: var(--page); box-shadow: inset 4px 0 0 var(--ink); }
 footer { margin-top: 28px; padding-top: 12px; border-top: 1px solid var(--grid); }
 </style>
 <script>
@@ -775,11 +1291,44 @@ footer { margin-top: 28px; padding-top: 12px; border-top: 1px solid var(--grid);
 <button type="button" id="reset">Whole resort</button>
 </div>
 <p id="message" class="small" role="status">Loading ...</p>
+<div class="columns">
+<section class="stage" aria-label="3D view">
 <div class="view"><div id="plot" role="img" aria-label="3D view of the resort: its ground, runs and lifts"></div>
 <div id="exaggeration-note"></div><div id="tip" hidden></div></div>
 <div id="legend"></div>
 <p class="small under"><span id="ground-note"></span> Drag to turn the view, drag with the right button to move it, scroll to
  zoom.</p>
+</section>
+<section id="panel" class="box" aria-label="The chosen run">
+<div id="panel-run"></div>
+<div id="profile-part" hidden>
+<h3>Height profile</h3>
+<div id="profile" role="img" aria-label="Height over the distance along the run; the table below has its steepness"></div>
+<p id="profile-note" class="small"></p>
+<table id="profile-bands"></table>
+</div>
+<div id="panel-warnings"></div>
+</section>
+<section class="resort" aria-label="The resort">
+<div id="note"></div>
+<div class="box">
+<h2>The model beside the official rating</h2>
+<div class="field"><label for="evidence">Counted here</label><select id="evidence" autocomplete="off"></select></div>
+<p id="tiles-title" class="small"></p>
+<div id="tiles"></div>
+<p id="judgement"></p>
+<details><summary>Every official rating against every rating by the model</summary>
+<div class="scroll"><table id="cross"></table></div></details>
+<p class="small">Harder (higher) = the most probable class of the model is above the official rating; easier (lower) = below it.
+ Within 1 and within 2 include the runs rated the same.</p>
+</div>
+<div class="box">
+<h2>Runs that the model rates differently</h2>
+<p id="list-note" class="small"></p>
+<div class="scroll" id="list-box"><table><thead><tr id="list-head"></tr></thead><tbody id="list"></tbody></table></div>
+</div>
+</section>
+</div>
 <footer class="small" id="credits"></footer>
 </main>
 <script>{{ plotly }}</script>

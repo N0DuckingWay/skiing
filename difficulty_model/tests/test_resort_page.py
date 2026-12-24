@@ -12,13 +12,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import plotly.graph_objects as go
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import model_dashboard as md  # noqa: E402
+import model_metrics as mm  # noqa: E402
 import resort_page as rp  # noqa: E402
+import resort_shapes as rs  # noqa: E402
 
 JSC = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"     # the JavaScript engine of macOS
 needs_jsc = pytest.mark.skipif(not Path(JSC).exists(), reason="needs the JavaScript engine of macOS")
@@ -67,6 +70,230 @@ def test_filters(tmp_path):
     got = run_js(tmp_path, RUNS_JS + """const kept=(only,cls)=>R.filter(r=>isKept(r,only,cls,0)).map(r=>r.k);
         print(JSON.stringify([kept(0,null).length,kept(1,null),kept(0,1),kept(1,1)]))""")
     assert got == [8, ["w1", "w3", "w4", "w8"], ["w1", "w2"], ["w1"]]       # w7 was left out, so it is no intermediate run here
+
+
+# ---------------------------------------------------------------- how often a model gives the official rating
+
+@needs_jsc
+def test_counting_and_ordering(tmp_path):
+    got = run_js(tmp_path, RUNS_JS + """
+        print(JSON.stringify([counts(R,0,"dev"),counts(R,0,"test"),disagreements(R,0,"dev"),disagreements(R,0,"test"),
+          shareText(41,61),shareText(5,7),shareText(2114,3410)]))""")
+    assert got[0] == {"n": 4, "same": 1, "harder": 1, "easier": 2, "within_one": 3, "within_two": 4}    # w5, w6 and w7 have
+    assert got[1] == {"n": 1, "same": 0, "harder": 1, "easier": 0, "within_one": 1, "within_two": 1}    # nothing to compare
+    assert got[2:4] == [["w3", "w1", "w4"], ["w8"]]             # two classes apart; then 31% before 45% for the official class
+    assert got[4:] == ["67% (41 of 61 runs)", "5 of 7 runs", "62% (2,114 of 3,410 runs)"]
+
+
+@needs_jsc
+def test_the_counts_are_those_of_the_results(tmp_path):
+    """The page counts by itself; the dashboard and the self-check of the data files use model_metrics.match_shares."""
+    rng = np.random.default_rng(1)
+    y, given = rng.integers(0, 4, 300), rng.integers(0, 4, 300)
+    table = np.zeros((4, 4), dtype=int)
+    np.add.at(table, (y, given), 1)
+    runs = [{"k": f"w{i}", "evidence": "dev", "y": a, "c": [None, b]} for i, (a, b) in enumerate(zip(y.tolist(), given.tolist()))]
+    got = run_js(tmp_path, f"""const R={json.dumps(runs)};
+        print(JSON.stringify([counts(R,1,"dev"),crossTable(R,1,"dev"),averageDifference(R,1,"dev"),crossTable(R,1,"test")]))""")
+    shares = mm.match_shares(table)
+    assert got[0].pop("n") == shares.pop("n") == 300 and {name: k / 300 for name, k in got[0].items()} == pytest.approx(shares)
+    assert got[1] == table.tolist() and got[2] == pytest.approx((given - y).mean()) and got[3] == [[0] * 4] * 4
+
+
+@needs_jsc
+def test_what_a_resort_can_tell(tmp_path):
+    got = run_js(tmp_path, RUNS_JS + """
+        print(JSON.stringify([averageDifference(R,0,"dev"),averageDifference(R,0,"test"),averageDifference(R,0,""),
+          [[0,null],[1,1],[19,-.9],[20,.3],[20,.31],[20,-.31]].map(([n,by])=>judgement(n,by)),
+          [.123,-.4,0,-.001].map(signed),[1,8].map(n=>shareText(n,n))]))""")
+    assert got[:3] == [pytest.approx(-0.5), 1, None]                            # 1, 0, -2 and -1; w8 alone; nothing to compare
+    none, one, few, usual, soft, hard = got[3]
+    assert "nothing to compare" in none and "too few runs to judge this resort" in one and few == one and usual == ""
+    assert soft == "Most differences here go one way. The resort may simply rate softer than others."   # the model is above
+    assert hard == "Most differences here go one way. The resort may simply rate harder than others."
+    assert got[4] == ["+0.12", "\u22120.40", "0.00", "0.00"] and got[5] == ["1 of 1 run", "100% (8 of 8 runs)"]
+
+
+@needs_jsc
+def test_the_list_can_be_sorted_and_stepped_through(tmp_path):
+    got = run_js(tmp_path, RUNS_JS + """const F=[{column:"p90_grade_pct"}];
+        R.forEach((r,i)=>{r.n=[null,"b","Run 10","Run 9"][i%4]; r.f=[[40,1,null,30][i%4]];});
+        const rows=listRows(R,0,"dev",F), order=(...sort)=>sorted(rows,sort.length?sort:null).map(row=>row.key);
+        const step=(run,by)=>stepped(["a","b","c"],run,by);
+        print(JSON.stringify([rows[0],order(),order("name",1),order("name",-1),order("by",1),order("given",-1),
+          order("steepest",1),order("steepest",-1),
+          [[null,1],[null,-1],["a",1],["c",1],["a",-1],["c",-1],["x",1]].map(([run,by])=>step(run,by)),
+          stepped([],null,1),stepped([],"a",-1)]))""")
+    assert got[0] == {"key": "w3", "name": "Run 10", "official": 3, "model": 1, "by": -2, "given": 100, "steepest": None}
+    assert got[1] == ["w3", "w1", "w4"]                         # as disagreements() has them
+    assert got[2] == ["w4", "w3", "w1"] and got[3] == ["w3", "w4", "w1"]        # 9 before 10; a run without a name is always last
+    assert got[4] == ["w3", "w4", "w1"] and got[5] == ["w4", "w1", "w3"]
+    assert got[6] == ["w4", "w1", "w3"] and got[7] == ["w1", "w4", "w3"]        # and so is one without the figure
+    assert got[8] == ["a", "c", "b", "c", "a", "b", "a"] and got[9] is None and got[10] is None         # it stops at both ends
+
+
+# ---------------------------------------------------------------- what the panel says about a run
+
+PANEL_JS = """const C=["easy","intermediate","advanced","expert"];
+const r=(kind,y,c,p,more)=>({kind,y,c,p,raw:y===null?null:C[y],f:null,w:[],seen:true,drop:null,also:null,...more});
+"""
+
+
+@needs_jsc
+def test_how_far_a_prediction_can_be_trusted(tmp_path):
+    got = run_js(tmp_path, """
+        const T=[[{from:0.25,to:0.6,n:10,same:4},{from:0.6,to:0.7,n:3410,same:2114},{from:0.7,to:1,n:0,same:0}]];
+        const r=(kind,p,c)=>({kind,c,p:p&&[p]});
+        print(JSON.stringify([trustText(T,0,r("dev_unseen",[100,650,200,50],[1])),trustText(T,0,r("freeride",[0,0,300,700],[3])),
+          trustText(T,0,r("test_out",[0,0,0,1000],[3])),trustText(T,0,r("held_back",null,null)),
+          trustText(T,0,r("unrated",null,null)),trustText(T,0,r("dev_unseen",[600,400,0,0],[0])),
+          trustText(T,0,r("dev_unseen",[599,401,0,0],[0]))]))""")
+    assert got[:5] == ["On development runs, predictions this sure matched the official rating in 62% of 3,410 runs.",
+                       "Extrapolation: there are no comparable runs with a rating.", "", "", ""]
+    assert "3,410" in got[5] and "40% of 10 runs" in got[6]                     # a band holds its lower limit
+
+
+@needs_jsc
+def test_the_verdict(tmp_path):
+    got = run_js(tmp_path, PANEL_JS + """
+        print(JSON.stringify([r("dev_unseen",1,[2],[[100,310,590,0]]),r("test_in",3,[3],[[0,0,300,700]]),
+          r("dev_unseen",3,[0],[[998,0,0,2]],{raw:"extreme"}),r("unrated",null,[2],[[0,0,1000,0]]),
+          r("freeride",null,[3],[[0,0,0,1000]],{raw:"freeride"}),r("held_back",null,null,null),r("dropped",2,null,null),
+          r("dropped",null,null,null),r("area",null,null,null)].map(run=>verdict(run,C,0))))""")
+    assert got == ["Official: Intermediate. Model: Advanced, one class harder. The model gave Intermediate 31%.",
+                   "Official: Expert. Model: Expert, the same rating. The model gave Expert 70%.",
+                   "Official: Expert (mapped as extreme). Model: Easy, three classes easier. The model gave Expert under 1%.",
+                   "Official: none. Model: Advanced.", "Official: freeride. Model: Expert.", "",
+                   "Official: Advanced. No prediction.", "No prediction.", ""]      # the last but one: its rating may be hidden
+
+
+@needs_jsc
+def test_whether_the_models_agree_and_what_a_run_can_tell(tmp_path):
+    kinds = {code: {"text": text} for code, (_, _, text) in rs.KINDS.items()}
+    got = run_js(tmp_path, PANEL_JS + f"""const K={json.dumps(kinds)}, W={json.dumps(rs.WARNINGS)}, D={{R05:"not in use"}};
+        print(JSON.stringify([[[2,2,2],[1,2,1],[2,1,1],[0,1,2],null].map(c=>betweenModels(r("dev_unseen",1,c,null),C)),
+          kindText(r("unrated",null,null,null),K,D),kindText(r("freeride",null,null,null,{{seen:false}}),K,D),
+          kindText(r("dropped",1,null,null,{{drop:"R05"}}),K,D),kindText(r("held_back",null,null,null),K,D),
+          warningTexts(r("dev_unseen",1,null,null,{{w:["tiny_group","mixed_rating"],also:"easy;intermediate"}}),W),
+          linksOf({{k:"w12",at:[40.5,-111],m:null}}),linksOf({{k:"r7",at:[1,2],m:["r7","w8"]}})]))""")
+    assert got[0] == ["All three models say Advanced.",
+                      "The models disagree with each other: two say Intermediate, one says Advanced.",
+                      "The models disagree with each other: two say Intermediate, one says Advanced.",
+                      "The models disagree with each other: each gives another rating.", ""]
+    assert got[1].startswith("OpenStreetMap has no rating") and got[1].endswith("The model trained on other runs of this resort.")
+    assert got[2].startswith("Mapped as freeride") and got[2].endswith("The model never saw this resort.")
+    assert got[3] == "Left out of the modeling: not in use." and got[4] == rs.KINDS["held_back"][2]
+    assert got[5] == [rs.WARNINGS["tiny_group"], rs.WARNINGS["mixed_rating"] + " Ratings of the pieces: easy, intermediate."]
+    page = "https://www.openstreetmap.org"
+    own = {"OpenStreetMap": "way/12", "history": "way/12/history", "map": "?mlat=40.5&mlon=-111#map=16/40.5/-111"}
+    assert got[6] == {"own": [{"text": text, "href": f"{page}/{path}"} for text, path in own.items()], "pieces": []}
+    assert got[7]["own"][1]["href"] == f"{page}/relation/7/history"
+    assert got[7]["pieces"] == [{"text": "r7", "href": f"{page}/relation/7"}, {"text": "w8", "href": f"{page}/way/8"}]
+
+
+@needs_jsc
+def test_figures_beside_what_is_usual(tmp_path):
+    values = {"p90_grade_pct": 45.6, "slope_p90_deg": 24.26, "slope_p90_grp_rank": 0.82, "steepest_100m_grp_rank": 1,
+              "grp_n_runs": 143, "length_m": 1234.5, "gladed": 1, "grooming_cat": "untagged", "dem_source": "usgs-1m",
+              "dem_res_m": 1}
+    figures = [{"column": column, "label": label, "unit": unit, "digits": digits}
+               for column, (label, unit, digits) in rs.FIGURES.items()]
+    ranges = {"p90_grade_pct": [[10, 29], [18, 44], None, [36, 90]], "slope_p90_grp_rank": [[0, 0.5]] * 4,
+              "dem_res_m": [[1, 5]] * 4}
+    got = run_js(tmp_path, f"""const F={json.dumps(figures)}, U={json.dumps(ranges)}, V={json.dumps(values)};
+        const rows=own=>Object.fromEntries(figureRows({{f:F.map(f=>own[f.column]??null)}},F,U).map(row=>[row.column,row]));
+        print(JSON.stringify([rows(V),rows({{}}),rows({{...V,slope_p90_grp_rank:.125,grp_n_runs:8}}).slope_p90_grp_rank.label]))
+        """)
+    rows, missing, last = got
+    assert rows["p90_grade_pct"]["value"] == "46%" and rows["slope_p90_deg"]["value"] == "24.3°"
+    assert rows["length_m"]["value"] == "1,235 m" and rows["dem_source"]["value"] == "usgs-1m"
+    assert (rows["gladed"]["label"], rows["gladed"]["value"]) == ("Tagged as gladed", "yes")
+    assert rows["grooming_cat"]["value"] == "no tag (unknown)" and "grp_n_runs" not in rows             # it is in the ranks
+    assert rows["slope_p90_grp_rank"]["label"] == "Steepest tenth: steeper than 81% of the 143 runs in and around this resort"
+    assert rows["steepest_100m_grp_rank"]["label"].startswith("Steepest 100 m: steeper than 99% of the 143 runs")
+    assert last.startswith("Steepest tenth: steeper than 0% of the 8 runs")     # the gentlest is steeper than none of them
+    strip = rows["p90_grade_pct"]["strip"]
+    assert strip["bars"][0] == {"from": pytest.approx(100 / 9), "to": pytest.approx(290 / 9)} and strip["bars"][2] is None
+    assert strip["at"] == pytest.approx(45.6 / 0.9) and rows["length_m"]["strip"] is None
+    assert rows["dem_res_m"]["strip"] is None         # how good the heights are says nothing about a run
+    assert rows["p90_grade_pct"]["usual"] == ["10% to 29%", "18% to 44%", "not available", "36% to 90%"]
+    assert rows["slope_p90_grp_rank"]["usual"][0] == "0% to 50%"
+    assert missing["p90_grade_pct"]["value"] == "not available" == missing["slope_p90_grp_rank"]["value"]
+    assert missing["p90_grade_pct"]["strip"] is None and "steeper than" not in missing["slope_p90_grp_rank"]["label"]
+
+
+@needs_jsc
+def test_the_notes_of_a_resort(tmp_path):
+    entry_js = """const F=[{column:"dem_res_m"}], E={named:true,nearby:0,others:[]};
+        const run=(kind,res=1,seen=true)=>({kind,f:[res],seen});
+        const say=(entry,runs,areas=[])=>notesOf({...E,...entry},runs,areas,F);"""
+    got = run_js(tmp_path, entry_js + """
+        print(JSON.stringify([say({},[run("dev_unseen")]),say({},[run("dev_unseen",30),run("unrated",30),run("dev_unseen")]),
+          say({},[run("dev_unseen",30),run("dev_unseen")]),
+          say({named:false,label:"Near Mount X, UT"},[run("pretend_test"),run("held_back")]),
+          say({named:false,label:"Runs near 45.12, -110.50"},[]),
+          say({nearby:12,others:["Brighton Resort, UT","Solitude, UT"]},[...Array(12).fill(run("held_back")),run("unrated"),
+            run("freeride"),run("freeride"),run("dropped"),run("test_in")],[1,2,3]),
+          say({nearby:1},[run("held_back"),run("test_out"),run("test_in")]),say({},[run("held_back",1,false)])]
+          .map(notes=>notes.map(note=>(note.banner?"! ":"")+note.text))))""")
+    ground = "Where the ground is cut away, no heights were fetched; it is not flat."
+    coarse = "! Most runs here rest on heights that are 30 m apart: short steep pitches are missing."
+    assert got[0] == got[2] == [ground] and got[1] == [coarse, ground, "1 run has no official rating."]
+    held = "1 run is kept for the final test: its rating and predictions are held back."
+    assert got[3] == [ground, held, "No resort name in OpenStreetMap; called after a mapped place nearby."]     # a known resort
+    assert got[4] == [ground, "No resort name in OpenStreetMap; called after its position."]
+    assert got[5] == [
+        "! 1 run here belongs to the final test. Look, but do not tune the model from what you see here.", ground,
+        "12 runs are kept for the final test: their ratings and predictions are held back.",
+        "The model compares these runs with those of the whole area: this resort; Brighton Resort, UT; Solitude, UT.",
+        "1 run has no official rating.", "2 runs are mapped as freeride, which is not a step on the scale.",
+        "1 run is left out of the modeling; choose it to see why.", "3 runs are mapped only as areas; the models rate lines.",
+        "12 runs have no resort name in OpenStreetMap and are shown here because this is the nearest resort."]
+    assert got[6][0].startswith("! 2 runs here belong to the final test.")
+    assert got[6][2:] == [held, "1 run has no resort name in OpenStreetMap and is shown here because this is the nearest resort."]
+    look = "Look, but do not tune the model from what you see here."
+    assert got[7] == [f"! 1 run here belongs to the final test. {look}", ground, held]          # a resort that no model saw
+
+
+# ---------------------------------------------------------------- the height profile
+
+@needs_jsc
+def test_profile_and_steepness_bands(tmp_path):
+    got = run_js(tmp_path, """const P=profileOf({l:[[0,0,100,30,40,50,30,80,60],[0,0,40,0,10,40]]});
+        print(JSON.stringify([P.map(part=>part.map(s=>[s.from,s.to,Math.round(s.degrees*10)/10,bandOf(s.degrees)])),
+          [9.9,10,39.9,40,90].map(bandOf)]))""")
+    assert got == [[[[0, 50, 45, 4], [50, 90, -14, -1]], [[90, 100, 0, 0]]], [0, 1, 3, 4, 4]]       # 50 m along and 50 m down;
+                                                                                                    # then a climb
+
+@needs_jsc
+def test_what_is_drawn_of_a_profile(tmp_path):
+    got = run_js(tmp_path, """const P=profileOf({l:[[0,0,100,30,40,50,30,40,49,60,80,0,60,120,10],[0,0,40,0,10,40]]});
+        const D=profileShapes(P,8,-5);
+        print(JSON.stringify([profileSize(P),bandLengths(P),D.areas,D.line.x.indexOf(null),D.line.x.length,
+          D.line.steps[0].degrees,D.ticks,D.end,profileShapes(profileOf({l:[[0,0,5,0,0,4]]}),8,0).areas]))""")
+    assert got[0] == {"length": 150, "low": 0, "high": 100}
+    assert got[1] == [10, 0, 0, 0, 100, 40]                     # metres per band, and last those that climb
+    steep, climb, flat = (next(area for area in got[2] if area["band"] == band) for band in (4, -1, 0))
+    assert steep["x"] == [0, 0, 50, 100, 100, None] and steep["y"] == [-5, 100, 50, 0, -5, None]        # two stretches, one shape
+    assert climb["x"] == [100, 100, 140, 140, None] and climb["y"] == [-5, 0, 10, -5, None]
+    assert flat["x"] == [148, 148, 158, 158, None]              # the second part stands apart, by 8 m more than it lies on
+    assert 140 < got[3] < 160 and got[4] > got[3] and got[5] == pytest.approx(45)       # a point per metre, so that hovering hits
+    assert got[6] == {"at": [0, 50, 100, 158], "text": ["0 m", "50 m", "100 m", "150 m"]} and got[7] == 158
+    assert got[8] == []                                         # two vertices at one place make no stretch
+
+
+@needs_jsc
+def test_the_scale_of_a_profile(tmp_path):
+    """Heights are drawn larger than distances as far as the picture allows, but not more than 5 times and never smaller."""
+    got = run_js(tmp_path, """const size=(length,drop)=>({length,low:0,high:drop});
+        print(JSON.stringify([[400,100],[4000,200],[1000,3],[1000,0],[100,80]]
+          .map(([length,drop])=>profileRatio(size(length,drop),350,170)).concat([1,2.5].map(scaleText),
+            [24.4,-3.2,0].map(steepText),[437,2160,90].map(distances))))""")
+    assert got[:5] == [1.5, 5, 5, 5, 1]                         # 1.94 would fit; 9.7; a flat run stays flat; a level one; 0.6
+    assert got[5:7] == ["Heights and distances are drawn to the same scale.",
+                        "Heights are drawn 2.5 times as large as distances."]
+    assert got[7:10] == ["24° down", "climbs 3°", "level"]
+    assert got[10:] == [[0, 100, 200, 300, 400], [0, 500, 1000, 1500, 2000], [0, 20, 40, 60, 80]]
 
 
 # ---------------------------------------------------------------- the ground and what lies on it
@@ -340,6 +567,17 @@ def test_the_page_has_every_control_and_loads_nothing_from_the_network():
                                            *md.BAND_COLORS["light"], *md.BAND_COLORS["dark"]))
 
 
+def test_the_page_has_the_panel_and_its_notes():
+    html = html_of()
+    assert all(f'id="{name}"' in html for name in ("panel", "profile", "tiles", "evidence", "list", "note"))
+    for words in ("no heights were fetched", "do not tune the model", "kept for the final test", "too few runs to judge",
+                  "What this run looks like", "compares these runs with those of the whole area",
+                  "The model never saw this resort", "The model trained on other runs of this resort"):
+        assert words in html
+    assert ("Harder (higher) = the most probable class of the model is above the official rating; easier (lower) = below it. "
+            "Within 1 and within 2 include the runs rated the same.") in re.sub(r"\s+", " ", html)
+
+
 def test_the_parts_of_the_page_fit_together():
     html = html_of("resorts_part")
     assert re.findall(r'<script[^>]+src="([^"]+)"', html) == ["resorts_part/index.js"]
@@ -355,8 +593,8 @@ def test_the_parts_of_the_page_fit_together():
 BROWSER = """
 globalThis.window = globalThis;
 class Tag {
-  constructor(name) { Object.assign(this, { name, children: [], heard: {}, style: {}, dataset: {}, attributes: {}, hidden: false,
-    value: "", checked: false, textContent: "", className: "" }); }
+  constructor(name, kind = name) { Object.assign(this, { name, tagName: kind.toUpperCase(), children: [], heard: {}, style: {},
+    dataset: {}, attributes: {}, hidden: false, value: "", checked: false, textContent: "", className: "" }); }
   append(...tags) { this.children.push(...tags); for (const tag of tags) if (tag.name === "script") load(tag); }
   replaceChildren(...tags) { this.children = []; this.append(...tags); }
   remove() {}
@@ -371,13 +609,18 @@ class Tag {
   scrollIntoView() {}
   select() { this.selected = true; }
   blur() { this.fire("blur"); }
-  get text() { return this.textContent + this.children.map(tag => tag.text).join(" "); }
+  get text() { return [this.textContent, ...this.children.map(tag => tag.text)].join(" ").replace(/\\s+/g, " ").trim(); }
+  all(kind) { return [this, ...this.children.flatMap(tag => tag.all(""))].filter(tag => ` ${tag.className} `.includes(kind)); }
 }
-const TAGS = Object.fromEntries(IDS.map(id => [id, new Tag(id)])), page = new Tag("window"), root = new Tag("html");
+const TAGS = Object.fromEntries(IDS.map(([kind, id]) => [id, new Tag(id, kind)]));
+const page = new Tag("window"), root = new Tag("html"), told_all = new Tag("document");       // where events are listened to
 for (const id of HIDDEN) TAGS[id].hidden = true;
-const SAVED = [], DRAWN = [], LOADED = [];
+const SAVED = [], DRAWN = [], LOADED = [], PROFILES = [];
 globalThis.document = { documentElement: root, head: new Tag("head"), getElementById: id => TAGS[id] || null,
-  createElement: name => new Tag(name), addEventListener() {}, dispatchEvent() {} };
+  createElement: name => new Tag(name), addEventListener: (name, act) => told_all.addEventListener(name, act),
+  dispatchEvent: event => told_all.fire(event.type) };
+globalThis.Event = class { constructor(type) { this.type = type; } };
+globalThis.getComputedStyle = () => ({ getPropertyValue: () => root.dataset.theme === "dark" ? " #eeeeee" : " #111111" });
 globalThis.addEventListener = (name, act) => page.addEventListener(name, act);
 globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
 globalThis.requestAnimationFrame = act => act();
@@ -392,6 +635,7 @@ function load(tag) {                    // what a browser does with a new script
 }
 const ONE = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
 globalThis.Plotly = { react(box, data, layout, config) {
+  if (box === TAGS.profile) { PROFILES.push(JSON.parse(JSON.stringify({ data, layout }))); return Promise.resolve(box); }
   DRAWN.push({ data, layout: JSON.parse(JSON.stringify(layout)), config });
   box.data = data; box.layout = layout;
   const ranges = ["x", "y", "z"].map(axis => layout.scene[axis + "axis"].range), size = ranges.map(([low, high]) => high - low);
@@ -399,7 +643,7 @@ globalThis.Plotly = { react(box, data, layout, config) {
   box._fullLayout = { scene: { _scene: { getCamera: () => box.layout.scene.camera, dataScale: [1, 1, 1],
     glplot: { cameraParams: { projection: ONE, view: ONE, model: flat } } } } };
   return Promise.resolve(box); } };
-"""         # what the scripts of the page use of a browser and of plotly; needs IDS, HASH, FILES and INDEX before it
+"""         # what the scripts of the page use of a browser and of plotly; needs the names that visit() sets before it
 STORY = """
 const shown = () => { const last = DRAWN[DRAWN.length - 1]; return last && { names: last.data.map(trace => trace.name),
   camera: last.layout.scene.camera, revision: last.layout.uirevision, aspect: last.layout.scene.aspectratio }; };
@@ -411,32 +655,12 @@ const type = async (id, text) => { TAGS[id].fire("focus"); TAGS[id].value = text
   TAGS[id].fire("keydown", { key: "Enter" }); await wait(); };
 const click = async (x, y) => { TAGS.plot.fire("mousedown", { clientX: x, clientY: y });
   page.fire("mouseup", { clientX: x, clientY: y }); await wait(); };
+const press = async (key, more = {}) => { page.fire("keydown", { key, target: root, ...more }); await wait(); };
 const come = async hash => { location.hash = hash; page.fire("popstate"); page.fire("hashchange"); await wait(); };
 (async () => { const told = []; const tell = extra => told.push({ ...now(), ...extra }); await wait();
 %s
   print(JSON.stringify(told)); })();
 """         # one visit to the page; tell() notes what it looks like
-
-
-def made_up_resort(key, runs, areas=()):
-    """A resort file on ground that rises 1 m in 5 to the north, 400 m wide and 300 m long, in the units of the files."""
-    ground = [[50 * j for _ in range(17)] for j in range(13)]
-    return {"key": key, "epsg": 32612, "x0": 0, "y0": 0, "base": 2000, "terrain": {"step": 25, "z": ground},
-            "runs": [{"k": k, "n": n, "at": [40, -111], "kind": kind, "y": y, "raw": None, "c": c, "p": None, "f": [280, 2070],
-                      "w": [], "seen": True, "drop": None, "also": None, "m": None,
-                      "l": [[10 * x, 2900, 580, 10 * x, 100, 20]]} for k, n, kind, y, c, x in runs],
-            "areas": [{"k": k, "n": n, "at": [40, -111], "l": [[3500, 100, 20, 3800, 100, 20, 3800, 900, 180, 3500, 100, 20]]}
-                      for k, n in areas],
-            "lifts": [{"k": "w90", "n": None, "t": "chair_lift", "l": [200, 100, 20, 200, 2900, 580]}]}
-
-
-FILES = {
-    "w1": made_up_resort("w1", [("w1", "Mine", "dev_unseen", 1, [1, 2, 1], 50), ("w2", "Shaft", "dev_unseen", 3, [1, 1, 3], 100),
-                                ("w3", "Mine", "test_out", 0, [0, 0, 0], 150), ("w4", None, "held_back", None, None, 200),
-                                ("w5", "Gone", "dropped", 2, None, 250), ("w6", "Glade", "unrated", None, [2, 3, 3], 300)],
-                         [("w7", "Bowl")]),
-    "w8": made_up_resort("w8", [("w8", "Far Out", "dev_unseen", 1, [1, 1, 1], 200)])}
-KINDS = {"dev_unseen": "dev", "test_out": "test", "held_back": "", "dropped": "", "unrated": "", "area": ""}
 
 
 def entry(key, label, runs, dev):
@@ -449,16 +673,46 @@ INDEX = {"built": "2026-12-24T10:00:00+00:00", "snapshot": "2026-11-08T21:21:00Z
          "credits": ["Map data: OpenStreetMap contributors (ODbL)", "U.S. Geological Survey"],
          "classes": ["easy", "intermediate", "advanced", "expert"],
          "models": [{"name": f"candidate_{i}", "title": f"Candidate {i} (F{i})", "recommended": i == 2} for i in (1, 2, 3)],
-         "kinds": {kind: {"evidence": evidence, "badge": "", "text": ""} for kind, evidence in KINDS.items()},
-         "figures": [{"column": "length_m"}, {"column": "ele_max"}],
+         "kinds": {kind: {"evidence": evidence, "badge": badge, "text": text}
+                   for kind, (evidence, badge, text) in rs.KINDS.items()},
+         "warnings": rs.WARNINGS, "drops": {"R05": "not in use"},
+         "figures": [{"column": column, "label": label, "unit": unit, "digits": digits}
+                     for column, (label, unit, digits) in rs.FIGURES.items()],
+         "ranges": {"p90_grade_pct": [[10, 29], [18, 44], [29, 65], [39, 90]]},
+         "trust": [[{"from": 0.25, "to": 0.6, "n": 5, "same": 2}, {"from": 0.6, "to": 1, "n": 3410, "same": 2114}]] * 3,
          "resorts": [entry("w8", "Beta, CO", "w8", 1), entry("w9", "Broken, CO", "w9 w10", 0),
                      entry("w1", "Alpha, UT", "w1 w2 w3 w4 w5 w6 w7", 2)]}
+
+
+def made_up_resort(key, runs, areas=()):
+    """A resort file on ground that rises 1 m in 5 to the north, 400 m wide and 300 m long, in the units of the files."""
+    ground = [[50 * j for _ in range(17)] for j in range(13)]
+    values = {"p90_grade_pct": 20, "slope_p90_grp_rank": 0.5, "grp_n_runs": 20, "length_m": 280, "ele_max": 2070,
+              "grooming_cat": "untagged", "dem_source": "usgs-1m", "dem_res_m": 1}
+    figures = [values.get(column) for column in rs.FIGURES]
+    return {"key": key, "epsg": 32612, "x0": 0, "y0": 0, "base": 2000, "terrain": {"step": 25, "z": ground},
+            "runs": [{"k": k, "n": n, "at": [40, -111], "kind": kind, "y": y,
+                      "raw": None if y is None else INDEX["classes"][y], "c": c,
+                      "p": c and [[700 if level == given else 100 for level in range(4)] for given in c], "f": figures, "w": [],
+                      "seen": True, "drop": "R05" if kind == "dropped" else None, "also": None, "m": None,
+                      "l": [[10 * x, 2900, 580, 10 * x, 100, 20]]} for k, n, kind, y, c, x in runs],
+            "areas": [{"k": k, "n": n, "at": [40, -111], "l": [[3500, 100, 20, 3800, 100, 20, 3800, 900, 180, 3500, 100, 20]]}
+                      for k, n in areas],
+            "lifts": [{"k": "w90", "n": None, "t": "chair_lift", "l": [200, 100, 20, 200, 2900, 580]}]}
+
+
+FILES = {
+    "w1": made_up_resort("w1", [("w1", "Mine", "dev_unseen", 1, [1, 2, 1], 50), ("w2", "Shaft", "dev_unseen", 3, [1, 1, 3], 100),
+                                ("w3", "Mine", "test_out", 0, [0, 0, 0], 150), ("w4", None, "held_back", None, None, 200),
+                                ("w5", "Gone", "dropped", 2, None, 250), ("w6", "Glade", "unrated", None, [2, 3, 3], 300)],
+                         [("w7", "Bowl")]),
+    "w8": made_up_resort("w8", [("w8", "Far Out", "dev_unseen", 1, [1, 1, 1], 200)])}
 
 
 def visit(tmp_path, story, start="", index=INDEX, files=FILES):
     """Open the page at an address in the stand-in browser and do what the story says; what tell() noted, and the rest."""
     html = html_of()
-    setup = {"IDS": re.findall(r'\bid="([^"]+)"', html), "HIDDEN": re.findall(r'\bid="([^"]+)"[^>]* hidden>', html),
+    setup = {"IDS": re.findall(r'<(\w+)\b[^>]*?\bid="([^"]+)"', html), "HIDDEN": re.findall(r'\bid="([^"]+)"[^>]* hidden>', html),
              "HASH": start, "FILES": files}
     scripts = [f"const {name} = {json.dumps(value)};" for name, value in setup.items()] + [BROWSER]
     scripts += [f"window.RESORT_INDEX = {json.dumps(index)};"] if index else []
@@ -634,3 +888,188 @@ def test_heights_and_the_way_back_to_the_whole_resort(tmp_path):
         run["camera"]["eye"]["z"] - run["camera"]["center"]["z"])
     assert turned["camera"]["eye"] == {"x": 9, "y": 9, "z": 9} and turned["revision"] == high["revision"]
     assert again["camera"] == whole["camera"] and again["revision"] != turned["revision"] and again["run"] == ""
+
+
+# ---------------------------------------------------------------- the page: panel, profile, shares and disagreements
+
+def changed(runs, **more):
+    """FILES, in which runs of the resort w1 (key -> fields) say something else, and more tops fields of the file."""
+    resort = FILES["w1"] | {"runs": [run | runs.get(run["k"], {}) for run in FILES["w1"]["runs"]]} | more
+    return FILES | {"w1": resort}
+
+
+def with_entry(**fields):
+    """INDEX, in which the entry of the resort w1 has other fields."""
+    return INDEX | {"resorts": [own | fields if own["key"] == "w1" else own for own in INDEX["resorts"]]}
+
+
+@needs_jsc
+def test_the_panel_says_all_about_a_run(tmp_path):
+    files = changed({"w1": {"m": ["w1", "w50"], "w": ["mixed_rating"], "also": "easy;intermediate"}})
+    [seen] = visit(tmp_path, """
+        const panel = TAGS["panel-run"], links = panel.all("links")[0].children;
+        tell({ parts: panel.children.map(tag => tag.text), links: links.map(tag => [tag.text, tag.href]),
+          odds: panel.all("odds").map(bar => bar.children.map(part => [part.style.flexGrow, part.className])),
+          strips: panel.all("strip").map(tag => tag.title), warnings: TAGS["panel-warnings"].text });""", "#run=w1", files=files)
+    said = seen["parts"]
+    assert said[0] == "Mine" and seen["links"][:2] == [["OpenStreetMap", "https://www.openstreetmap.org/way/1"],
+                                                      ["history", "https://www.openstreetmap.org/way/1/history"]]
+    assert seen["links"][-1] == ["w50", "https://www.openstreetmap.org/way/50"] and "joined from" in said[1]
+    assert said[2].startswith("Resort not seen Predicted by a copy of this model")
+    assert said[3] == "Official: Intermediate. Model: Advanced, one class harder. The model gave Intermediate 10%."
+    assert "Candidate 1 (F1): Intermediate easy 10% intermediate 70%" in said[4] and "Outlined: the official rating" in said[4]
+    assert seen["odds"][1] == [["100", ""], ["100", "official"], ["700", ""], ["100", ""]] and len(seen["odds"]) == 3
+    assert said[5] == "The models disagree with each other: two say Intermediate, one says Advanced."
+    assert said[6].endswith("matched the official rating in 62% of 3,410 runs.") and said[7] == "What this run looks like"
+    assert "steeper than 45% of the 20 runs in and around this resort" in said[8] and "Length 280 m" in said[8]
+    assert seen["strips"] == ["easy: 10% to 29%; intermediate: 18% to 44%; advanced: 29% to 65%; expert: 39% to 90%"]
+    assert seen["warnings"].endswith("the hardest is used. Ratings of the pieces: easy, intermediate.")
+
+
+@needs_jsc
+def test_the_panel_of_the_other_kinds_of_runs(tmp_path):
+    """A run held back for the final test shows neither its rating nor a prediction, and an area only what it is."""
+    seen = visit(tmp_path, """
+        const look = () => tell({ parts: TAGS["panel-run"].children.map(tag => tag.text), text: TAGS.panel.text,
+          lit: TAGS["panel-run"].all("lit").length, profile: !TAGS["profile-part"].hidden,
+          warnings: TAGS["panel-warnings"].text });
+        look(); for (const run of ["w4", "w5", "w6", "w7"]) { await come("#run=" + run); look(); }""", files=changed(
+            {"w4": {"w": ["coarse"]}}))
+    nothing, held, dropped, unrated, area = seen
+    assert "Click a run" in nothing["parts"][1] and nothing["profile"] is False
+    assert held["parts"][0] == "Unnamed run" and held["parts"][2].startswith("Held back for the final test This run is kept")
+    assert held["parts"][3] == "What this run looks like" and held["lit"] == 0 and held["profile"] is True
+    words = " ".join(held["parts"])
+    assert not any(word in words for word in ("Official", "Candidate", "Extrapolation", "The model gave", "matched the"))
+    assert "10 m or 30 m" in held["warnings"]
+    assert dropped["parts"][2] == "Left out Left out of the modeling: not in use." and dropped["lit"] == 0
+    assert dropped["parts"][3] == "Official: Advanced. No prediction."
+    assert unrated["parts"][2].endswith("The model trained on other runs of this resort.") and unrated["lit"] == 1
+    assert unrated["parts"][3] == "Official: none. Model: Expert." and "Outlined" not in unrated["parts"][4]
+    assert unrated["parts"][6] == "Extrapolation: there are no comparable runs with a rating."
+    assert len(area["parts"]) == 3 and area["parts"][0] == "Bowl" and area["parts"][2] == "Mapped as an area"
+    assert area["profile"] is False and area["warnings"] == ""
+
+
+@needs_jsc
+def test_development_and_test_runs_are_never_added_up(tmp_path):
+    files = changed({"w3": {"c": [0, 2, 0], "p": [[100, 200, 600, 100]] * 3}})
+    seen = visit(tmp_path, """
+        const look = () => tell({ tiles: TAGS.tiles.children.map(tag => tag.text), title: TAGS["tiles-title"].text,
+          list: TAGS.list.children.map(tag => tag.text), cross: TAGS.cross.children.map(tag => tag.children.map(own => own.text)),
+          judgement: TAGS.judgement.text, box: TAGS.evidence.value, note: TAGS["list-note"].text,
+          options: TAGS.evidence.children.map(tag => [tag.text, tag.disabled]) });
+        look(); await set("evidence", { value: "test" }); look(); await set("model", { value: "1" }); look();
+        await type("resort", "beta"); look(); await type("resort", "alpha"); look();""", files=files)
+    dev, test, other, beta, again = seen
+    assert dev["tiles"] == ["Same rating 0 of 2 runs", "Rated harder 1 of 2 runs", "Rated easier 1 of 2 runs",
+                            "Within 1 1 of 2 runs", "Within 2 2 of 2 runs", "Average difference \u22120.50 classes"]
+    assert dev["title"] == "Candidate 2 (F2) at Alpha, UT: development runs only." and "too few runs" in dev["judgement"]
+    assert dev["options"] == [["Development runs: 2", False], ["Test runs: 1", False]] and dev["box"] == "dev"
+    assert dev["cross"] == [["Official rating", *(f"Model: {name}" for name in INDEX["classes"])], ["easy", *"0000"],
+                            ["intermediate", *"0010"], ["advanced", *"0000"], ["expert", *"0100"]]
+    assert dev["list"] == ["Shaft expert intermediate two classes easier 10% 20%",
+                           "Mine intermediate advanced one class harder 10% 20%"] and dev["note"].startswith("2 runs.")
+    assert test["tiles"][:2] == ["Same rating 0 of 1 run", "Rated harder 1 of 1 run"] and "test runs only" in test["title"]
+    assert test["list"] == ["Mine easy advanced two classes harder 10% 20%"] and test["cross"][1] == ["easy", *"0010"]
+    assert other["box"] == "test" and other["tiles"][0] == "Same rating 1 of 1 run"     # the choice outlasts another model
+    assert other["list"] == [] and other["note"] == "There is none."
+    assert beta["options"][1] == ["Test runs: 0", True] and beta["box"] == "dev" == again["box"]       # but not another resort
+
+
+@needs_jsc
+def test_a_resort_with_test_runs_only(tmp_path):
+    files = changed({key: {"kind": "test_out"} for key in ("w1", "w2")})
+    seen = visit(tmp_path, """
+        const look = () => tell({ box: TAGS.evidence.value, tiles: TAGS.tiles.children.length, list: TAGS.list.children.length,
+          note: TAGS.note.children.map(tag => [tag.className, tag.text]) });
+        look();""", files=files)
+    assert seen[0]["box"] == "test" and seen[0]["tiles"] == 6 and seen[0]["list"] == 2
+    kind, text = seen[0]["note"][0]
+    assert kind == "banner" and text.startswith("3 runs here belong to the final test. Look, but do not tune the model")
+    [none] = visit(tmp_path, """tell({ tiles: TAGS.tiles.children.length, text: TAGS.judgement.text });""",
+                   files=changed({key: {"kind": "held_back", "y": None, "raw": None, "c": None, "p": None}
+                                  for key in ("w1", "w2", "w3")}))
+    assert none["tiles"] == 0 and "nothing to compare" in none["text"]
+
+
+@needs_jsc
+def test_one_way_differences_of_a_large_resort(tmp_path):
+    many = [(f"w{i}", f"Run {i}", "dev_unseen", 1, [1, 2 if i <= 10 else 1, 1], 10 * i) for i in range(1, 31)]
+    index = with_entry(runs=" ".join(run[0] for run in many), others=["Brighton, UT"], named=False, label="Near Alpha, UT")
+    [seen] = visit(tmp_path, """tell({ tiles: TAGS.tiles.children.map(tag => tag.text), text: TAGS.judgement.text,
+        notes: TAGS.note.text });""", "#resort=w1", index, {"w1": made_up_resort("w1", many)})
+    assert seen["tiles"][:2] == ["Same rating 67% (20 of 30 runs)", "Rated harder 33% (10 of 30 runs)"]
+    assert seen["text"] == "Most differences here go one way. The resort may simply rate softer than others."
+    assert "whole area: this resort; Brighton, UT." in seen["notes"] and "called after a mapped place" in seen["notes"]
+
+
+@needs_jsc
+def test_the_list_selects_and_sorts(tmp_path):
+    seen = visit(tmp_path, """
+        const rows = () => TAGS.list.children, heads = TAGS["list-head"].children;
+        const look = () => tell({ list: rows().map(tag => tag.children[0].text), saved: SAVED.length,
+          current: rows().map(tag => tag.attributes["aria-current"]), sorts: heads.map(tag => tag.attributes["aria-sort"]),
+          focus: rows().every(tag => tag.tabIndex === 0) });
+        look(); const first = rows()[0]; first.fire("click"); await wait(); look(); tell({ same: first === rows()[0] });
+        rows()[1].fire("keydown", { key: "Tab" }); rows()[1].fire("keydown", { key: "Enter" }); await wait(); look();
+        for (let i = 0; i < 3; i++) { heads[0].children[0].fire("click"); look(); }
+        heads[5].children[0].fire("click"); look();""")
+    opened, clicked, same, entered, up, down, none, steepest = seen
+    assert opened["list"] == ["Shaft", "Mine"] and opened["focus"] and opened["sorts"] == ["none"] * 6
+    assert clicked["hash"] == "#resort=w1&run=w2&model=2" and clicked["saved"] == opened["saved"] + 1
+    assert clicked["current"] == ["true", "false"] and clicked["camera"] != opened["camera"]
+    assert same["same"] is True                                 # the rows are not made anew, so the focus stays on them
+    assert entered["hash"] == "#resort=w1&run=w1&model=2"
+    assert up["list"] == ["Mine", "Shaft"] and up["sorts"][0] == "ascending" and up["current"] == ["true", "false"]
+    assert down["list"] == ["Shaft", "Mine"] and down["sorts"][0] == "descending" and none["sorts"] == ["none"] * 6
+    assert steepest["sorts"][5] == "descending"
+
+
+@needs_jsc
+def test_the_keys_step_through_the_list(tmp_path):
+    seen = visit(tmp_path, """
+        const look = () => tell({ saved: SAVED.map(([how]) => how) });
+        await press("Escape"); await press("p"); look(); await press("n"); look(); await press("n"); look();
+        await press("p"); look(); await press("n", { target: TAGS.run }); await press("Escape", { target: TAGS.run });
+        await press("n", { metaKey: true }); look();
+        TAGS.only.type = "checkbox"; await press("n", { target: TAGS.only }); look();
+        await press("p", { target: TAGS.mode }); look(); await press("Escape"); look();
+        type("resort", "beta"); page.fire("keydown", { key: "n", target: root }); await wait(); look();
+        await press("n"); look();""")
+    runs = [view["hash"].split("run=")[1].split("&")[0] if "run=" in view["hash"] else None for view in seen]
+    assert runs[:5] == ["w1", "w1", "w1", "w2", "w2"]           # from the end, where it stops; a text field keeps its letters
+    assert runs[5:] == ["w1", "w2", None, None, None]           # but a tick box and a menu do not; Beta has nothing to step to
+    assert [view["saved"].count("push") for view in seen] == [0] * 7 + [1, 2, 2]        # Back passes over the steps
+    assert seen[8]["resort"] == "Beta, CO"                      # a key pressed while a file loads does not hold it up
+
+
+@needs_jsc
+def test_the_profile_is_drawn_in_the_colours_of_the_theme(tmp_path):
+    run = {"l": [[0, 0, 0, 0, 1000, 500], [1000, 0, 0, 1000, 1000, 100, 1000, 2000, 50]]}       # 100 m up, another 100, and down
+    seen = visit(tmp_path, """
+        const look = () => tell({ note: TAGS["profile-note"].text, table: TAGS["profile-bands"].children.map(tag => tag.text),
+          last: PROFILES[PROFILES.length - 1], drawn: [PROFILES.length, DRAWN.length] });
+        look(); told_all.fire("DOMContentLoaded"); TAGS.theme.onclick(); await wait(); look();""", "#run=w1",
+                 files=changed({"w1": run}))
+    light, dark = seen
+    assert light["note"].startswith("Downhill to the right. Heights are drawn 2.5 times as large as distances.")
+    assert light["table"][0] == "Steepness along the run Length Share" and "40\u00b0 or more 0 m 0%" in light["table"]
+    assert light["table"][-1] == "Climbs 200 m 67%" and "10\u00b0 to 20\u00b0 0 m 0%" in light["table"]
+    figure = go.Figure(data=light["last"]["data"], layout=light["last"]["layout"])      # plotly refuses a setting it doesn't know
+    assert figure.layout.yaxis.scaleratio == 2.5 and figure.layout.yaxis.scaleanchor == "x"
+    assert figure.layout.yaxis.constrain == figure.layout.xaxis.constrain == "domain"
+    assert dark["drawn"] == [light["drawn"][0] + 1, light["drawn"][1]]          # the 3D view has the same colours in both
+    fills = [[trace["fillcolor"] for trace in view["last"]["data"][:-1]] for view in seen]
+    assert fills == [["#8f8c86", md.BAND_COLORS[theme][0]] for theme in ("light", "dark")]
+    assert [trace.fillpattern.shape for trace in figure.data[:-1]] == ["/", None]       # climbs are grey, and striped
+    assert light["last"]["data"][-1]["line"]["color"] == "#111111" and dark["last"]["data"][-1]["line"]["color"] == "#eeeeee"
+
+
+@needs_jsc
+def test_a_profile_that_cannot_be_drawn_is_said(tmp_path):
+    [seen] = visit(tmp_path, """
+        const react = Plotly.react; Plotly.react = (box, ...more) => { if (box === TAGS.profile) throw new Error("no room");
+          return react(box, ...more); };
+        await type("run", "shaft"); tell({ note: TAGS["profile-note"].text, bands: TAGS["profile-bands"].children.length });""")
+    assert "could not be drawn: no room" in seen["note"] and seen["bands"] == 7 and "Shaft" in seen["message"]
