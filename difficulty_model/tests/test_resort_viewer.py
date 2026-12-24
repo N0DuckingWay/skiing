@@ -26,6 +26,7 @@ sys.path.insert(0, str(PACKAGE_DIR.parent / "osm_data" / "tests"))
 import dem_fixtures as fx  # noqa: E402
 import evaluate_models as ev  # noqa: E402
 import model_config as mc  # noqa: E402
+import model_dashboard as md  # noqa: E402
 import model_metrics as mm  # noqa: E402
 import resort_viewer as rv  # noqa: E402
 import train_models as tm  # noqa: E402
@@ -471,6 +472,57 @@ def test_report_says_what_a_build_would_write(tmp_path, capsys, monkeypatch):
     text = capsys.readouterr().out
     assert "4 resorts, 12 runs" in text and re.search(r"held_back\s+3\b", text) and "Alpha, USA: 10 m" in text
     assert "index.js" in text and not (data_dir / "model" / "resorts").exists()
+    assert "difficulty_model_resorts.html" in text and not list((data_dir / "model").glob("*.html"))
+
+
+def test_the_page_is_built_again_on_its_own(tmp_path, monkeypatch):
+    data_dir = make_viewer_dir(tmp_path)
+    page, index = data_dir / "model" / "difficulty_model_resorts.html", data_dir / "model" / "resorts" / "index.js"
+    built(data_dir)
+    first, data = page.read_text(encoding="utf-8"), index.stat().st_mtime_ns
+    assert first.count("plotly.js v") == 1 and md.top_bar("resorts") in first
+    assert "The test sets have not been opened yet." in first
+    page.unlink()                                                              # the page is missing
+    built(data_dir)
+    assert page.read_text(encoding="utf-8") == first
+    page.write_text("an older page")
+    monkeypatch.setattr(rv, "page_rules_hash", lambda: "changed")              # the page's code changed
+    built(data_dir)
+    assert page.read_text(encoding="utf-8") == first and index.stat().st_mtime_ns == data        # the data files were left alone
+    written = page.stat().st_mtime_ns
+    built(data_dir)
+    assert page.stat().st_mtime_ns == written
+
+
+@pytest.mark.parametrize("state, quick, words", [
+    ("closed", False, r"have not been opened yet\."),
+    ("crashed", False, r"were opened on [\d-]+, but the results are not finished\."),
+    ("refrozen", False, r"were opened for earlier candidates;"), ("open", False, r"were opened on [\d-]+\."),
+    ("open", True, r"real test sets stay closed\.")])
+def test_the_page_says_how_far_the_final_test_is(tmp_path, monkeypatch, state, quick, words):
+    if quick:
+        monkeypatch.setattr(ev, "test_set_labels", lambda df, quick: df["osm_key"].map({"w2": "out"}).fillna(""))
+    data_dir = make_viewer_dir(tmp_path, state, quick)
+    built(data_dir, *["--quick"] * quick)
+    page = mc.model_dir(data_dir, quick) / "difficulty_model_resorts.html"
+    assert re.search(words, page.read_text(encoding="utf-8"))
+
+
+def test_every_folder_has_a_page_of_its_own(tmp_path, monkeypatch):
+    """A build of a few resorts never touches the page of all of them, --report writes no page, and --force writes it again."""
+    data_dir = make_viewer_dir(tmp_path)
+    full, part = (data_dir / "model" / f"difficulty_model_resorts{end}.html" for end in ("", "_part"))
+    rv.main(["--data-dir", str(data_dir), "--resorts", "beta"])
+    assert not full.exists() and '<script src="resorts_part/index.js">' in part.read_text(encoding="utf-8")
+    built(data_dir)
+    assert '<script src="resorts/index.js">' in full.read_text(encoding="utf-8")
+    full.write_text("an older page")
+    monkeypatch.setattr(rv, "page_rules_hash", lambda: "changed")
+    rv.main(["--data-dir", str(data_dir), "--report"])
+    assert full.read_text() == "an older page"
+    built(data_dir, "--force")
+    assert full.read_text(encoding="utf-8") != "an older page"
+    assert json.loads((data_dir / "model" / "resorts" / "manifest.json").read_text())["page_rules_hash"] == "changed"
 
 
 def test_a_missing_line_stops_the_build(tmp_path):

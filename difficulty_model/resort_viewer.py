@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Write the data files of the 3D resort page: every resort with its ground, runs, run areas and lifts.
+"""Write the 3D resort page and its data files: every resort with its ground, runs, run areas and lifts.
 
 The page sets the official rating of each run beside what the three candidates predict, on the ground it
 lies on. A browser may not read other files from a page opened from disk, but it may load scripts, so each
 file is a script of three lines that stores one JSON object (read_js reads it back). resort_shapes.py says
-what a resort is and which shape everything has.
+what a resort is and which shape everything has; resort_page.py holds the text of the page.
 
 This script only reads predictions that train_models.py and evaluate_models.py stored. It never fits a
 model and never predicts.
@@ -19,14 +19,16 @@ Output (in <data-dir>/model/):
     resorts/index.js          every resort, and what all resorts share: the kinds of run, the figures, what
                               is usual for a class, how often predictions of some certainty are right
     resorts/<key>.js          one resort, called after its longest run
-    resorts/manifest.json     inputs, code hash, counts, times; written last
+    resorts/manifest.json     inputs, code hashes, counts, times; written last
+    difficulty_model_resorts.html     the page; it needs the folder resorts/ beside it
 
 Usage: python difficulty_model/resort_viewer.py [--data-dir DIR] [--force] [--report] [--quick]
                                                 [--resorts TEXT ...]
-Up to date files are left alone unless --force is given. --report prints what a build would write, and
-writes nothing. --quick works on the results of train_models.py --quick and evaluate_models.py --quick in
-<data-dir>/model/quick/, which mean nothing. --resorts builds only the resorts whose label contains one of
-the texts, in resorts_part/ and never in resorts/.
+Up to date files are left alone unless --force is given; when only the page is missing or its code changed,
+only the page is written again. --report prints what a build would write, and writes nothing. --quick works
+on the results of train_models.py --quick and evaluate_models.py --quick in <data-dir>/model/quick/, which
+mean nothing. --resorts builds only the resorts whose label contains one of the texts, in resorts_part/ and
+difficulty_model_resorts_part.html, and leaves the full page alone.
 """
 
 from __future__ import annotations
@@ -47,8 +49,10 @@ from pathlib import Path
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import plotly
 import pyogrio
 import shapely
+from plotly.offline import get_plotlyjs
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import pdist
 
@@ -58,13 +62,16 @@ import clean_dataset  # noqa: E402
 import elevation  # noqa: E402
 import evaluate_models as ev  # noqa: E402
 import model_config as mc  # noqa: E402
+import model_dashboard as md  # noqa: E402
 import model_metrics as mm  # noqa: E402
+import resort_page  # noqa: E402
 import resort_shapes as rs  # noqa: E402
 import train_models as tm  # noqa: E402
 from build_dataset import code_md5  # noqa: E402
 from common import (  # noqa: E402
     DEFAULT_DATA_DIR,
     connect_ro,
+    finish,
     human_size,
     log,
     now_iso,
@@ -116,6 +123,12 @@ def rules(quick: bool) -> dict:
 def data_rules_hash(quick: bool) -> str:
     """The md5 of rules(quick)."""
     return hashlib.md5(json.dumps(rules(quick), sort_keys=True).encode()).hexdigest()
+
+
+def page_rules_hash() -> str:
+    """The md5 of everything that decides how the page looks, apart from the data (a change writes the page again)."""
+    made_of = {"code_md5": code_md5(resort_page.__file__, md.__file__), "plotly": plotly.__version__}
+    return hashlib.md5(json.dumps(made_of, sort_keys=True).encode()).hexdigest()
 
 
 def input_files(data: Path, quick: bool) -> dict[str, Path]:
@@ -182,6 +195,29 @@ def is_current(folder: Path, facts: dict) -> bool:
     manifest = read_json(folder / MANIFEST_NAME) or {}
     return ({name: manifest.get(name) for name in facts} == facts and (folder / INDEX_NAME).exists()
             and len(resort_files(folder)) == manifest["entries"])
+
+
+def page_path(folder: Path) -> Path:
+    """The page that belongs to a folder of data files, and lies beside it."""
+    page = folder.parent / md.PAGES["resorts"][0]
+    return page.with_stem(page.stem + folder.name.removeprefix(FOLDER_NAME))
+
+
+def write_page(folder: Path, freeze: str, quick: bool) -> None:
+    """Write the page that shows the data files of a folder.
+
+    Args:
+        folder: The folder of the data files.
+        freeze: The sentence on the models and their final test (model_dashboard.freeze_line).
+        quick: Whether the results are those of a quick run.
+    """
+    colors = {"classes": md.GROUND_CLASS_COLORS, "differences": md.DIFFERENCE_COLORS, "bands": md.BAND_COLORS,
+              "signs": md.CLASS_SIGNS}
+    page = page_path(folder)
+    tmp = tmp_path(page)
+    tmp.write_text(resort_page.page_html(get_plotlyjs(), md.PAGE_CSS, md.THEME_JS, md.top_bar("resorts"), freeze, colors,
+                                         folder.name, quick), encoding="utf-8")
+    finish(tmp, page)
 
 
 # ---------------------------------------------------------------- the test lock
@@ -991,10 +1027,11 @@ def print_report(scenes: dict, kinds: pd.Series, target: Path, part: bool) -> No
     print(f"Files in {target}: {INDEX_NAME}, {MANIFEST_NAME} and {len(resorts):,} files such as {resorts['key'].iloc[0]}.js")
     for label, key in zip(resorts["label"], resorts["key"]) if part else ():
         print(f"  {key}.js: {label}")
+    print(f"Page: {page_path(target)}")
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Build the data files from the command line (options in the module docstring).
+    """Build the data files and the page from the command line (options in the module docstring).
 
     Args:
         argv: The command-line arguments; None takes those of the process.
@@ -1021,12 +1058,18 @@ def main(argv: list[str] | None = None) -> None:
     target = folder / (FOLDER_NAME + ("_part" if part else ""))
     facts = {"inputs": {name: file_signature(path) for name, path in files.items()}, "data_rules_hash": data_rules_hash(quick),
              "opened": opened, "resorts": args.resorts}
+    metrics = read_json(folder / "metrics.json")
+    freeze = md.freeze_line(frozen, metrics, quick)
     if not (args.force or args.report) and is_current(target, facts):
-        log.info("%s is up to date (use --force to build it again)", target)
+        manifest, page_hash = read_json(target / MANIFEST_NAME), page_rules_hash()
+        if page_path(target).exists() and manifest["page_rules_hash"] == page_hash:
+            log.info("%s and its page are up to date (use --force to build them again)", target)
+            return
+        write_page(target, freeze, quick)
+        write_json(target / MANIFEST_NAME, manifest | {"page_rules_hash": page_hash})
         return
 
     df = read_runs(data_path, quick, opened)
-    metrics = read_json(folder / "metrics.json")
     if metrics is not None and metrics["candidates_md5"] != frozen["candidates_md5"]:
         metrics = None          # the results of earlier candidates, and predictions_all_runs.csv holds theirs
     has_all = metrics is not None and (folder / ALL_RUNS_NAME).exists()
@@ -1059,8 +1102,9 @@ def main(argv: list[str] | None = None) -> None:
         tmp.rename(target)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)      # nothing is left of a build that failed
+    write_page(target, freeze, quick)
     write_json(target / MANIFEST_NAME, tm.plain({
-        **facts, "page_rules_hash": None, "quick": quick, "candidates_md5": frozen["candidates_md5"],
+        **facts, "page_rules_hash": page_rules_hash(), "quick": quick, "candidates_md5": frozen["candidates_md5"],
         "frozen_at": frozen["frozen_at"], "openings": len(frozen["openings"]), "entries": len(entries), "runs": len(runs),
         "runs_by_kind": dict(Counter(run["kind"] for run in runs)), "runs_nearby": sum(entry["nearby"] for entry in entries),
         "areas_shown": sum(entry["areas"] for entry in entries), "areas_far": scenes["areas"]["entry"].isna().sum(),
