@@ -24,6 +24,7 @@ sys.path.insert(0, str(PACKAGE_DIR.parent / "osm_data"))
 
 import build_dataset as bd  # noqa: E402
 import clean_dataset as cd  # noqa: E402
+import evaluate_models as ev  # noqa: E402
 import model_config as mc  # noqa: E402
 import run_groups as rg  # noqa: E402
 import train_models as tm  # noqa: E402
@@ -263,4 +264,5 @@ def quick_model_dir(tmp_path_factory, model_frame) -> Path:
         # Four folds of this small frame leave F2 only 200 runs to fit on. With a weak penalty it then never settles.
         warnings.filterwarnings("ignore", "The max_iter was reached", ConvergenceWarning)
         tm.main(["--data-dir", str(data_dir), "--quick", "--jobs", "4"])
+    ev.main(["--data-dir", str(data_dir), "--quick", "--jobs", "4"])
     return data_dir

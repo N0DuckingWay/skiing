@@ -2,7 +2,7 @@
 
 Learns how hard a downhill run is from its terrain. The training labels are the difficulty ratings mappers gave runs in OpenStreetMap; the predictors come from the files the OSM pipeline writes (slope, size, surroundings, tags). The result is three candidate models, tested on runs they never saw, and one dashboard page with every result.
 
-**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from each run's slope samples (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the first three scripts (`build_dataset.py`, `clean_dataset.py`, `train_models.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), and their tests; the other two scripts below are added one by one.
+**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from each run's slope samples (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the first four scripts (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), and their tests; the dashboard comes next.
 
 ## Requirements
 Everything is in the `coding-projects` conda env: pandas, numpy, scipy, geopandas, scikit-learn, xgboost, statsmodels, joblib, plotly, jinja2 and pytest.
@@ -24,7 +24,10 @@ Run each from the repository root and always pass the data folder of the main ch
 python difficulty_model/build_dataset.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 python difficulty_model/clean_dataset.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 python difficulty_model/train_models.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
+python difficulty_model/evaluate_models.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data" --final-test
 ```
+
+Run the last one only when the candidates are final: it opens the test runs (see step 4).
 
 All results go to `<data-dir>/model/`, which git ignores. A script does nothing when its inputs, the settings and its code are the same as last time. `--force` runs it anyway, and `--report` prints the summary without writing anything.
 
@@ -32,7 +35,7 @@ Run times on the full data:
 
 - Step 1: 50 s and 1.6 GB of memory on the first run (909 groups, the largest with 4.0% of the runs).
 - Step 2: 13 s and 0.5 GB. It leaves 27,550 runs for modeling (18,745 for development, 5,502 in the out-of-resort test, 3,303 in the in-resort test); 2,866 are only scored and 313 dropped.
-- Step 3 - timing: to be measured on the first real run.
+- Steps 3 and 4 - timing: to be measured on the first real run.
 
 ## Target
 The four classes the models predict, and the OSM ratings (`piste:difficulty`) each one holds:
@@ -135,6 +138,27 @@ Reads `difficulty_model_data.csv` and `difficulty_cleaning.json`, and uses devel
 A kind of model that fails now and then is left out of the comparison. The script stops without writing anything when a kind of model could not be fitted a single time, or when a baseline is missing a score.
 
 Once the test runs have been looked at, the script refuses to train again without `--refreeze`, because what they showed must not guide the next choice.
+
+## Step 4: the test (`evaluate_models.py`)
+Scores the three frozen candidates and the baselines on both sets of test runs, and works out how good they are, how sure that is, and whether they differ. Every result is given for both sets: `out` (out-of-resort) and `in` (in-resort).
+
+| File | Contents |
+|---|---|
+| `test_predictions.csv` | The class probabilities of every test run, by each candidate and baseline. `raw_p0`..`raw_p3` are those before the temperature |
+| `predictions_all_runs.csv` | Each candidate's probabilities, most probable class and expected score for every run that was not dropped. A development run has the prediction of a model that did not see it (`prediction_type` is `oof`), every other run that of the final model (`final`) |
+| `bootstrap.csv` | The main metrics in 1,000 random draws of whole groups, from which the 95% intervals come |
+| `metrics.json` | All results: metrics and intervals, tables per class and per tenth of the score, curves, differences between the candidates, calibration, in-resort against out-of-resort |
+
+| Option | Effect |
+|---|---|
+| `--final-test` | Opens the test runs and scores them. Without it nothing is scored; the script only says what it would do |
+| `--force` | With `--final-test`: works the results out again although they are up to date |
+| `--report` | Prints the stored summary; never opens the test runs |
+| `--quick` | Only shows that the script works, after `train_models.py --quick`: it uses development runs that were left out there. The results mean nothing |
+
+The test runs are meant to be looked at once. Each look is noted in `candidates.json`, and from then on `train_models.py` refuses to train again. The predictions are saved first, so when something later fails or the code of an analysis changes, the script works on from the file and that is not another look. It stops if the settings, the data or the models are not the ones that were frozen.
+
+Two figures need care. `rps_skill` compares a model with always giving the class shares of the test runs themselves, so the baseline B0, which knows only those of the development runs, scores slightly under 0. McNemar's test counts runs as independent although runs of one resort are alike, so go by the paired differences.
 
 ## Settings
 `model_config.py` holds every setting: random seeds, the target classes, the lists of predictors a model may use, and the limits of the cleaning rules. The scripts record a hash of all of them, so they can tell when results were made with other settings.

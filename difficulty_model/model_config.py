@@ -265,6 +265,14 @@ MAX_SHIFT_AUC = 0.7         # runs without a rating that can be told from rated 
 GATE_SE = 2                 # a candidate must beat the slope rule (B1) by more than this many standard errors
 MAX_CV_ACCURACY = 0.75      # more accuracy than this at resorts held out is too good: the rating may leak into a predictor
 
+# ---------------------------------------------------------------- the evaluation on the test runs
+
+# Used by evaluate_models.py, with BOOTSTRAP_DRAWS from the top of this file.
+TEST_SETS = {"test": "out", "test_in": "in"}    # split -> what every result calls the test set: out of resort, in resort
+QUICK_BOOTSTRAP_DRAWS = 50  # bootstrap draws in a --quick run
+BOOTSTRAP_SEEDS = {"out": SEED, "in": SEED + 1}     # seed of each test set's draws: two, so that the sets vary independently
+INTERVAL_PERCENTILES = (2.5, 97.5)  # percentiles of the draws at which a 95% interval starts and ends
+
 # ---------------------------------------------------------------- metrics
 
 # Used by model_metrics.py; LOGIT_CLIP also by ordinal_models.py.
