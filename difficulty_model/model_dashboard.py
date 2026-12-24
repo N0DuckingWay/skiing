@@ -3782,18 +3782,21 @@ def shift_part(art: dict) -> dict:
     if source is None:
         return part(heading, gap(art, "development", "The comparison with the rated runs"))
     auc = source["covariate_shift_auc"]
-    unlike = auc is not None and auc > mc.MAX_SHIFT_AUC
+    if auc is None:
+        status, verdict, meaning = None, "could not be worked out", "How alike they are could not be worked out."
+    elif auc > mc.MAX_SHIFT_AUC:
+        status, verdict = "warning", "unlike the rated runs: treat the predictions with care"
+        meaning = ("These runs differ from the rated ones, so their predictions are extrapolation: the models never learned from "
+                   "runs quite like them.")
+    else:
+        status, verdict, meaning = "good", "similar enough to the rated runs", "These runs are similar to the rated ones."
     return part(
         heading, make_table(
             "Can these runs be told from the rated ones?", "A model tries to tell runs without a rating from rated ones by their "
             "predictors. 0.5 means that it can't, 1 that it always can.",
             [("Area under the curve", "auc", "number"), ("Limit", "limit", "number"), ("What it means", "verdict", "text")],
-            [{"auc": cell(auc, "number") | {"status": "warning" if unlike else "good"}, "limit": mc.MAX_SHIFT_AUC,
-              "verdict": "unlike the rated runs: treat the predictions with care" if unlike else
-              "similar enough to the rated runs"}]),
-        text=("These runs differ from the rated ones, so their predictions are extrapolation: the models never learned from runs "
-              "quite like them." if unlike else "These runs are similar to the rated ones.")
-             + " Nobody knows whether their predictions are right, because there is no rating to compare them with.")
+            [{"auc": cell(auc, "number") | {"status": status}, "limit": mc.MAX_SHIFT_AUC, "verdict": verdict}]),
+        text=f"{meaning} Nobody knows whether their predictions are right, because there is no rating to compare them with.")
 
 
 def unrated_rows(art: dict) -> list[dict]:

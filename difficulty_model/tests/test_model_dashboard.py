@@ -889,6 +889,10 @@ def test_reliability_and_class_shares_are_those_saved(art, test_set):
     shares = table(calibration, "Class shares in numbers", test_set)
     assert [c["sort"] for c in column(shares, "Easy")] == [stored["B0"]["scaled"]["class_shares"]["observed"][0]] + [
         stored[m]["scaled"]["class_shares"]["predicted"][0] for m in MODELS]
+    bars = figure(calibration, "Predicted and rated class shares", test_set).data
+    assert [list(bar.y) for bar in bars] == [pytest.approx(shares, abs=1e-4) for shares in (
+        stored["B0"]["scaled"]["class_shares"]["observed"],
+        *(stored[m]["scaled"]["class_shares"]["predicted"] for m in CANDIDATES))]
 
 
 def test_temperature_is_shown_before_and_after(art):
@@ -899,6 +903,7 @@ def test_temperature_is_shown_before_and_after(art):
     stored = art["metrics"]["calibration"]["out"][model]
     assert [c["sort"] for c in column(tests, "Harder than easy")] == [
         stored[k]["thresholds"][0]["ece"] for k in ("raw", "scaled")]
+    assert texts(tests, "Temperature") == ["before", "after"]
     development = table(calibration, "Temperature scaling on the development runs")
     assert texts(development, "Used") == ["yes" if art["development"]["calibration"][m]["used"] else "no" for m in CANDIDATES]
     assert "all held-out runs of repeat 1 together" in development["how"]
@@ -992,6 +997,9 @@ def test_psi_tables_hold_what_was_saved(art):
 
 
 def test_in_resort_gap_stands_beside_what_explains_it(art):
+    known = copy.deepcopy(art["development"]["in_resort_cv"])
+    known["candidate_1"]["accuracy"] = {"grouped": 0.6, "in_resort": 0.65, "gap": 0.05}     # the saved ones are equal
+    art = changed(art, "development", in_resort_cv=known)
     part = step(section(art, "stability"), "Resorts a model knows")
     gap = next(t for t in part["items"] if t["title"].startswith("In-resort gap"))
     row = gap["rows"][0]["cells"]
@@ -1055,6 +1063,8 @@ def test_bias_of_resorts_is_the_rating_less_the_score(art):
     stored = art["metrics"]["group_bias"][f"candidate_{art['candidates']['recommended']}"]
     [bars] = figure(errors, "Resorts that rate").data
     assert sorted(bars.x) == pytest.approx(sorted(row["mean_residual"] for row in stored["rows"]), abs=1e-4)
+    red, blue = md.ACCENT, "#257de0"
+    assert list(bars.marker.color) == [red if x > 0 else blue for x in bars.x] and {red, blue} == set(bars.marker.color)
     assert name in figure(errors, "Resorts that rate").layout.meta["title"]
     habits = step(errors, "Habits of the resorts")
     assert "opposite sign" in habits["text"]
@@ -1085,6 +1095,13 @@ def test_shift_above_the_limit_is_a_warning(art, auc, warned):
     [cell] = column(table(unrated, "Can these runs be told"), "Area under the curve")
     assert cell["sort"] == auc and (cell["status"] == "warning") == warned
     assert ("are extrapolation" in unrated["parts"][0]["text"]) == warned
+
+
+def test_a_missing_comparison_is_not_called_similar(art):
+    unrated = section(changed(art, "development", covariate_shift_auc=None), "unrated")
+    [cell] = column(table(unrated, "Can these runs be told"), "Area under the curve")
+    words = unrated["parts"][0]["text"] + texts(table(unrated, "Can these runs be told"), "What it means")[0]
+    assert cell["text"] == md.DASH and not cell.get("status") and "similar" not in words and "could not be" in words
 
 
 def test_predicted_classes_of_unrated_runs(art):
