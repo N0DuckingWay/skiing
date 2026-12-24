@@ -29,7 +29,7 @@ python difficulty_model/train_models.py --data-dir "/Users/zdhoffman/Coding Proj
 
 The command of step 4 is not in this block, because it opens the test runs. It is in the section on step 4, with what to know before you run it.
 
-The 3D page of the resorts is made by `resort_viewer.py`, with the same `--data-dir`. Run it between steps 4 and 5: the pages of steps 5 and 6 check whether the 3D page shows the same models as they do.
+The 3D page of the resorts is made by `resort_viewer.py`, with the same `--data-dir`. Run it between steps 4 and 5: the pages of steps 5 and 6 check whether the 3D page shows the same models as they do. It reads heights, as `elevation.py` does. So activate the conda env before you run `resort_viewer.py` (`conda activate coding-projects`; it sets `PROJ_NETWORK=ON`), and make sure that `cdn.proj.org` can be reached. Otherwise heights on USGS data differ by up to 0.3 m.
 
 All results go to `<data-dir>/model/`, which git ignores. A script does nothing when its inputs, the settings and its code are the same as last time. `--force` runs it anyway, and `--report` prints the summary without writing anything.
 
@@ -261,7 +261,7 @@ No setting, count or other number in the sentences is typed by hand. (What a set
 
 - A setting or count is the one that the step recorded beside its data. When the code has another value today, the page shows both.
 - A value that the record does not hold comes from the code as it is now and is marked with †.
-- The settings in `model_config.py` are not recorded one by one, only their hash. While it is the same as when the data was made, or the candidates were frozen, their values hold. When it is not, the page says so above the table of settings.
+- The settings in `model_config.py` are not recorded one by one, only their hash. While it is the same as when the data was made, the candidates were frozen or, for the pages on the test and the further analyses, the results were worked out, their values hold. When it is not, the page says so above the table of settings.
 - A step without a record says so, and a value that a record lacks is "not recorded". That is not the same as 0: an older version of a script may not have counted it.
 
 A page also says when its script changed after the data was made, as far as the record allows this to be compared. Its texts describe the script as it is now, so parts of them may then not hold for the data. And it says when its text was not compared with the script since the script changed. `--report` lists all of this and writes nothing. The page is written again when a record, a review file, a text or any script changed; `--force` writes it anyway. `--quick` documents the smoke test in `model/quick/`. A page with a mistake (a number that was not filled in, a link to a step that does not exist, more than 4 MB) is not written, and the older one stays.

@@ -72,7 +72,8 @@ class Step:
         checks: What the step makes sure of.
         review: Paths of the files that let a person check what it did.
         more: Further paragraphs, which are on no other page: (heading, text).
-        compared: The record whose hash covers the scripts of this step, when it is not its own.
+        compared: The record whose hash covers the scripts of this step, when it is not its own, or when the scripts it is
+            about are on the page of another step.
     """
 
     key: str
@@ -900,8 +901,8 @@ STEPS: tuple[Step, ...] = (
                 "Before the predictions are saved: every model has exactly one prediction for each test run, together with the "
                 "rating that the dataset has, and its probabilities add up to one.",
                 "Before any result is worked out: the saved predictions are those that the models give the test runs now.",
-                "If one of these fails, the script stops and says what to do."),
-        review=("model/difficulty_model_errors.html", "model/difficulty_model_errors.csv"),
+                "If one of these fails, the script stops and says why."),
+        review=("model/difficulty_model_errors.csv", "model/difficulty_model_errors.html"),
         more=(
             ("The lock", "The script notes the opening of the test sets in `candidates.json` before it scores the first test "
              "run. One opening covers both sets. When the predictions are saved, it notes that as well, and only then it works "
@@ -943,19 +944,24 @@ STEPS: tuple[Step, ...] = (
             "are.",
         reads=(("model/test_predictions.csv", "the predictions for the test runs"),
                ("model/oof_predictions.csv", "those for the development runs, by models that did not see them"),
-               ("model/difficulty_model_data.csv", "what is known about each run")),
+               ("model/difficulty_model_data.csv", "what is known about each run"),
+               ("model/candidates.json", "the settings with which the candidates are fitted again, and which of them is "
+                "recommended"),
+               ("model/models/*.joblib", "the candidates, to see what they go by"),
+               ("model/feature_spec.json", "the predictors each candidate uses"),
+               ("model/development.json", "the results of the training, to set beside those of the test")),
         writes=(("model/segments.csv", "the results by kind of run and by resort"),
                 ("model/sensitivity.csv", "the results of the candidates after they were fitted again on other runs"),
                 ("model/difficulty_model_errors.csv", "the runs whose rating is furthest from the prediction, with links to OSM"),
                 ("model/difficulty_model_errors.html", "the same runs as a page")),
-        manifest="model/metrics.json",
+        manifest="model/metrics.json", compared="model/metrics.json",
         settings=(Setting("MIN_SEGMENT_RUNS", "model_config"), Setting("MIN_RESORT_RUNS", "model_config"),
                   Setting("SEGMENT_BANDS", "model_config"), Setting("PARTIAL_DEPENDENCE_PREDICTORS", "model_config"),
                   Setting("PARTIAL_DEPENDENCE_POINTS", "model_config"), Setting("PARTIAL_DEPENDENCE_PERCENTILES", "model_config"),
                   Setting("SENSITIVITY_MIN_LENGTH_M", "model_config"), Setting("TOP_ERRORS", "model_config")),
         checks=("A fit on other runs that fails because the runs allow none is shown without figures and with a note. One that "
                 "fails because of a mistake in the settings stops the script before the results are written.",),
-        review=("model/difficulty_model_errors.html", "model/difficulty_model_errors.csv"),
+        review=("model/difficulty_model_errors.csv", "model/difficulty_model_errors.html"),
         more=(
             ("Kinds of runs", "Are the models as good on every kind of run? The test runs are split up by country, length, "
              "quality of the heights, size of their group, flags of the cleaning and more, and by resort. A kind needs at "
@@ -1092,6 +1098,10 @@ STEPS: tuple[Step, ...] = (
             ("What the page keeps back", "Until the final test of the candidates is finished, the page shows neither the "
              "rating of a test run nor a prediction for it. They are not in the files either, because whoever has a file can "
              "read it."),
+            ("How to run it for real", "The ground is measured as in the elevation step, so this script needs the same "
+             "correction grids from the internet. Activate the conda env before you run it (`conda activate "
+             "coding-projects`; it sets `PROJ_NETWORK=ON`), and make sure that `cdn.proj.org` can be reached. Otherwise "
+             "heights on USGS data differ slightly."),
         )),
     Step(
         key="match", title="Agreement with the official rating", scripts=("model_metrics.py", "model_dashboard.py"),
@@ -1434,11 +1444,11 @@ WORDS: dict[str, str] = {
     "previous": "Previous",
     "next": "Next",
     "turn": "Previous and next step",
-    "quick_title": "A smoke test, not results",
+    "quick_title": md.BANNER_TITLES["quick"],
     "quick_text": "Everything from the training on comes from a --quick run: a smoke test, not results. It only proves that the "
                   "scripts work. The map data and the dataset are those of the full run.",
-    "other_title": "Test numbers of other candidates",
-    "viewer_title": "A 3D page of other models",
+    "other_title": md.BANNER_TITLES["results"],
+    "viewer_title": md.BANNER_TITLES["viewer"],
     # the parts of every page
     "head_what": "What it does",
     "head_why": "Why",
@@ -1459,6 +1469,7 @@ WORDS: dict[str, str] = {
     "docstring": "{script}, as its code describes it",
     "command": 'python {folder}/{script} --data-dir "<data folder>"',
     "command_elevation.py": 'PROJ_NETWORK=ON python {folder}/{script} --data-dir "<data folder>"',
+    "command_resort_viewer.py": 'PROJ_NETWORK=ON python {folder}/{script} --data-dir "<data folder>"',
     "command_feature_ids.py": 'python {folder}/{script} --data-dir "<data folder>" --report',
     "command_evaluate_models.py": 'python {folder}/{script} --data-dir "<data folder>" --final-test',
     # what is said about a record, a value or a script
@@ -1485,6 +1496,7 @@ WORDS: dict[str, str] = {
     "from_hash": "the code, whose settings have not changed since",
     "settings_changed": "Settings changed since the candidates were frozen; the values below are today's.",
     "settings_changed_data": "Settings changed since this data was made; the values below are today's.",
+    "settings_changed_results": "Settings changed since these results were worked out; the values below are today's.",
     "opening_unknown": "How far the final test is, is not recorded.",
     "setting:MONOTONE_UP": "steepness predictors with a rule in F5: when one of them grows and the others stay, the expected "
                            "difficulty never falls (before a temperature); the most probable class can still become an easier "
@@ -1795,7 +1807,10 @@ WORDS: dict[str, str] = {
                          "command with `--final-test` is meant to be run once: it opens the test runs, and only the first look "
                          "is blind. From then on the training refuses to train again, unless `--refreeze` forces it, which stays "
                          "on record. And when the modelled runs have changed, they no longer fit the frozen models, and "
-                         "`evaluate_models.py` stops. So finish the download and every other change before the test.",
+                         "`evaluate_models.py` stops. So finish the download and every other change before the test. "
+                         "Activate the conda env before you run `elevation.py` or `resort_viewer.py` (`conda activate "
+                         "coding-projects`; it sets `PROJ_NETWORK=ON`), and make sure that `cdn.proj.org` can be reached. "
+                         "Otherwise heights on USGS data differ slightly.",
     "measures_title": "The measures",
     "symbols": "The symbols in the formulas: y is the official class as a number ({classes}), p_k the predicted probability of "
                "class k, s = Σ k·p_k the expected score, and h the class with the highest probability. P(y > k) is the sum of "
@@ -2040,15 +2055,15 @@ CHECKED: dict[str, str] = {
     "sample_features.py": "4e7af66ca2d5ae955227541a051a2394",
     "run_groups.py": "447c64418202264e1aedf08c66d4234a",
     "clean_dataset.py": "7b0ec4a7f82c5b5bf13da993060e51d9",
-    "variable_analysis.py": "351c20a863bb1edec2dbd62852e40079",
+    "variable_analysis.py": "1f994c1faa8a16df36ab18502e9101ed",
     "ordinal_models.py": "384a73e15ebd49e2ac51017ee0ad0d7c",
     "train_models.py": "e19bdd5125d82d546d554330f856a890",
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
     "evaluate_models.py": "90ea1b171b17a48e8f9d6494eba8f878",
-    "model_dashboard.py": "491f429618b881d0d290a943f25d5512",
+    "model_dashboard.py": "60d249c814ade73301247b01dec8f854",
     "resort_viewer.py": "a46457982826be26a583d887b87eec92",
     "resort_shapes.py": "97efd5ff8e7850a483c9eeca858d1ddc",
     "resort_page.py": "522e268e477e764eda9124384406e985",
-    "model_config.py": "80c3ad43a484d4aca99edcc994aa649f",
-    "process_pages.py": "6f1e47e3b77081894eb17aa06c54bbd7",
+    "model_config.py": "916a3c496b642b0ad3994ece49b7ae28",
+    "process_pages.py": "6000f5ea7698ad1a3a3a3462bbb227c9",
 }

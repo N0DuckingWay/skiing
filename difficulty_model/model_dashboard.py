@@ -103,6 +103,8 @@ MADE_BY = {  # the script that writes each of them
 REVIEW_NAME = "difficulty_cleaning_review.html"     # the list of cleaned runs, beside the dataset files
 VIEWER_RECORD = "resorts/manifest.json"             # the record of the 3D page (resort_viewer.py), in the folder of the results
 
+BANNER_TITLES = {           # what a warning at the top is about -> its title, for the warnings that the process pages give too
+    "quick": "A smoke test, not results", "results": "Test numbers of other candidates", "viewer": "A 3D page of other models"}
 SECTION_TITLES = [          # every section in page order; its number on the page is its place here
     "Summary", "Data and target", "Steepness bands (Part A)", "Variable analysis", "Transformation and normalization",
     "Model development", "Candidate specifications", "Test results", "Calibration", "Model comparison",
@@ -1205,12 +1207,12 @@ def banners(art: dict) -> list[dict]:
     frozen, development = (art[name] or {} for name in ("candidates", "development"))
     found = []
     if art["quick"]:
-        found.append({"title": "A smoke test, not results", "text":
+        found.append({"title": BANNER_TITLES["quick"], "text":
                       "This page shows a --quick run: a smoke test, not results. It only proves that the scripts work. The "
                       "models are small, and the \"test\" runs are development runs that were left out of the training."})
     problem = results_problem(art["candidates"], art["metrics"])
     if problem:
-        found.append({"title": "Test numbers of other candidates", "text":
+        found.append({"title": BANNER_TITLES["results"], "text":
                       f"{problem} Run {command(art, 'evaluate_models.py')} to test these."})
     openings = len(frozen.get("openings", []))              # evaluate_models.py calls this number test_evaluations
     if openings > 1:
@@ -1230,7 +1232,7 @@ def banners(art: dict) -> list[dict]:
                       f"Not every candidate passed the checks made before the test. {reasons}. See \"{SECTION_TITLES[5]}\"."})
     problem = viewer_problem(art["candidates"], art["viewer"])
     if problem:
-        found.append({"title": "A 3D page of other models", "text": problem})
+        found.append({"title": BANNER_TITLES["viewer"], "text": problem})
     return found
 
 

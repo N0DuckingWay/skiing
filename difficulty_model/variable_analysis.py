@@ -528,7 +528,8 @@ def spec_entry(df: pd.DataFrame, columns: list[str], indicator: Sequence[str] = 
     Returns:
         columns, and the ones among them that are: log (never negative, skewed by more than
         LOG_SKEW and not a share), share (0-100; the name ends in _pct), indicator, spline (none
-        yet), categorical (text) and monotone (steepness: more may never mean easier).
+        yet), categorical (text) and monotone (steepness: more of one never lowers the expected
+        difficulty in F5, though the rating can still become easier).
         ordinal_models explains what each does.
     """
     numeric = [c for c in columns if is_numeric_dtype(df[c])]

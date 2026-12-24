@@ -242,6 +242,23 @@ def test_settings_of_the_models_count_as_recorded_while_the_hash_is_the_same(key
             assert html.index(pt.WORDS["head_settings"]) < html.index(note) < html.index(STEP[key].settings[0].label)
 
 
+@pytest.mark.parametrize("key", ["test", "analyses"])
+def test_settings_of_the_results_are_compared_with_the_record_of_the_evaluation(key):
+    def shown(frozen, evaluated, key=key):
+        """Where the values are from, and whether a note names the freeze, or the results."""
+        records = {pp.CANDIDATES: {"config_hash": frozen}, pp.RESULTS: {"config_hash": evaluated} if evaluated else {}}
+        html = words_of(pp.step_html(STEP[key], records))
+        [source] = {row["source"] for row in pp.settings_rows(STEP[key], records)}
+        return source, pt.WORDS["settings_changed"] in html, "Settings changed since these results were worked out" in html
+
+    now = mc.config_hash()
+    assert shown("then", now) == ("manifest", False, False)     # a setting of the analyses changed, and they were run again
+    assert shown(now, "then") == ("code", False, True)          # model_config.py was put back after such a run
+    assert shown(now, None) == ("manifest", False, False) and shown("then", None) == ("code", True, False)      # no hash there
+    assert shown(now, "then", "tuning") == ("manifest", False, False)       # the other steps go by the frozen candidates
+    assert shown("then", now, "provenance") == ("code", True, False)
+
+
 @pytest.mark.parametrize("key", ["dataset", "cleaning", "splits"])
 def test_settings_of_the_dataset_are_compared_with_its_own_record(key):
     step, other = STEP[key], {"model/candidates.json": {"config_hash": "other"}}
@@ -261,6 +278,19 @@ def test_the_table_of_settings_is_for_readers():
     assert "\N{DAGGER}" not in pp.step_html(STEP["calibration"], record)
     meaning = {row[0]: row[2] for row in rows_of(pp.settings_table(STEP["dem"], {})) if row}["KEEP_MARGIN_M"]
     assert "set to no data" in meaning and "NaN" in pp.constant_notes(download_dem.__file__)["KEEP_MARGIN_M"]
+
+
+def test_a_seed_is_written_without_commas_in_every_table_of_settings():
+    def values(key):
+        return {row[0]: row[1] for row in rows_of(pp.settings_table(STEP[key], {})) if row}
+
+    listed, test = values("provenance"), values("test")
+    assert listed["SEED"] == str(mc.SEED) and listed["CV_SEEDS"] == ", ".join(map(str, mc.CV_SEEDS))
+    assert listed["BOOTSTRAP_SEEDS"] == test["BOOTSTRAP_SEEDS"] == ", ".join(f"{k}: {v}" for k, v in mc.BOOTSTRAP_SEEDS.items())
+    assert test["BOOTSTRAP_DRAWS"] == f"{mc.BOOTSTRAP_DRAWS:,}" and "," in test["BOOTSTRAP_DRAWS"]       # an amount keeps them
+    step = dataclasses.replace(STEP["test"], settings=(pt.Setting("SEED", "model_config", "seed"),))
+    [_, row] = rows_of(pp.settings_table(step, {pp.RESULTS: {"seed": 20270101}}))
+    assert row[1] == f"20270101the code now says {mc.SEED}"
 
 
 def test_constant_notes_come_from_the_source():
@@ -322,6 +352,7 @@ def test_each_record_is_compared_with_todays_hash(key, record):
 def test_a_step_without_scripts_says_nothing_about_them():
     step = dataclasses.replace(STEP["merge"], scripts=())
     assert pp.script_state(step, {}) == "" and pt.WORDS["script_not_compared"] not in pp.step_html(step, {})
+    assert all(pp.script_state(STEP[key], {}) == "" for key in ("splits", "candidates", "calibration", "limits", "glossary"))
 
 
 def test_a_fact_the_manifest_lacks_is_named():
@@ -419,6 +450,20 @@ def test_no_step_reads_what_only_a_later_one_writes():
     order = {path: place for place, step in enumerate(pt.STEPS) for path, _ in step.writes}
     early = [(step.key, path) for place, step in enumerate(pt.STEPS) for path, _ in step.reads if order.get(path, place) > place]
     assert early == [] and "model/resorts/manifest.json" in dict(STEP["match"].reads)
+
+
+def test_the_analyses_name_every_file_they_read():
+    reads = {key: set(dict(STEP[key].reads)) for key in ("test", "analyses")}
+    assert reads["analyses"] == reads["test"] | {"model/test_predictions.csv"}      # one script; it saves the predictions between
+
+
+def test_a_review_file_stands_after_the_one_its_note_refers_to():
+    for step in pt.STEPS:
+        above = set()
+        for path in step.review:
+            stem = path.rpartition(".")[0]
+            assert not dict(step.writes)[path].startswith("the same") or stem in above, (step.key, path)
+            above.add(stem)
 
 
 def test_every_step_leads_to_its_neighbours(tmp_path):
@@ -521,6 +566,17 @@ def test_a_quick_page_says_what_it_is(tmp_path):
         pp.main(["--data-dir", str(tmp_path), *flags])
         html = page_of(tmp_path, quick=bool(flags))
         assert ("smoke test, not results" in html[:html.index("<section")]) == bool(flags)
+
+
+def test_the_banners_have_the_titles_of_the_dashboard(quick_model_dir):
+    records = pp.load_records(quick_model_dir, quick=True)
+    of_others = {"candidates_md5": "another"}
+    html = pp.render(records | {pp.VIEWER: of_others, "results_problem": "The test numbers are those of others."})
+    here = [unescape(title) for title in re.findall(r'<div class="banner" role="note"><p><strong>&#9888; (.*?)\.</strong>', html)]
+    art = md.load_artifacts(quick_model_dir / "model" / "quick")
+    there = [banner["title"] for banner in md.banners(art | {"metrics": art["metrics"] | of_others, "viewer": of_others})]
+    assert len(here) == 3 and here == [title for title in there if title in here]
+    assert here == list(md.BANNER_TITLES.values())
 
 
 def test_conventions(tmp_path):
@@ -729,8 +785,13 @@ def test_cleaning_page_says_where_unrated_and_freeride_runs_leave_the_count(monk
     [freeride] = [rule for rule, (_, what) in cd.RULES.items() if what.startswith("rated freeride")]
     assert (f"The first row shows all runs; unrated runs leave the count at {unrated} and freeride runs at {freeride}." in note())
     assert next(iter(cd.RULES.values()))[0] not in ("score_only", "drop")          # so the first rule takes no run out
-    monkeypatch.setattr(cd, "RULES", {{unrated: "R71", freeride: "R72"}.get(rule, rule): own for rule, own in cd.RULES.items()})
+    rules = {{unrated: "R71", freeride: "R72"}.get(rule, rule): own for rule, own in cd.RULES.items()}
+    monkeypatch.setattr(cd, "RULES", rules)
     assert "unrated runs leave the count at R71 and freeride runs at R72." in note()                        # not typed
+    monkeypatch.setattr(cd, "RULES", {"R70": ("score_only", "closed this season")} | dict(reversed(rules.items())))
+    assert "unrated runs leave the count at R71 and freeride runs at R72." in note()      # one more such rule, another order
+    monkeypatch.setattr(cd, "RULES", {rule: own for rule, own in rules.items() if rule != "R72"})
+    assert "unrated runs leave the count at R71 and freeride runs at not recorded." in note()          # and one less
 
 
 def test_dataset_page_leads_from_rating_to_class(copy_of_quick):
@@ -754,13 +815,16 @@ def test_a_share_among_the_counts_is_a_percentage():
 
 
 @pytest.mark.parametrize("place", ["bytes", "groups.largest_share", "need_area_km2", "input_snapshot", "summary.gap.p50"])
-def test_a_count_that_is_null_is_not_recorded(place):
+def test_a_count_that_is_null_is_not_recorded(monkeypatch, place):
     *parents, last = place.split(".")
     record = {last: None}
     for name in reversed(parents):
         record = {name: record}
     step = dataclasses.replace(STEP["dem"], facts=(("A count", place),))
-    assert pp.fact_rows(step, {"dem/manifest.json": record}) == [{"label": "A count", "value": "not recorded"}]
+    records = {"dem/manifest.json": record}
+    assert pp.fact_rows(step, records) == [{"label": "A count", "value": "not recorded"}]
+    monkeypatch.setattr(pt, "STEPS", (step,))
+    assert ("dem", place) in pp.missing_facts(records) and f"dem: the record has no {place}" in pp.attention(records)
 
 
 def test_ratings_nobody_knows_are_not_put_right():
@@ -1010,7 +1074,7 @@ def test_calibration_page_shows_the_errors_before_and_after(quick_model_dir):
 
 def test_a_temperature_is_written_alike_on_both_pages(quick_model_dir):
     records = pp.load_records(quick_model_dir, quick=True)
-    [slot] = [c["slot"] for c in records[pp.CANDIDATES]["candidates"] if c["temperature"] is not None]
+    slot = 2                                    # whichever candidates of the quick run have a temperature, this one gets one
     frozen = [c | ({"temperature": 1.0834567} if c["slot"] == slot else {}) for c in records[pp.CANDIDATES]["candidates"]]
     errors = records[pp.TRAINING]["calibration"]
     errors = errors | {f"candidate_{slot}": errors[f"candidate_{slot}"] | {"temperature": 1.0834567, "used": True}}
@@ -1046,16 +1110,19 @@ def test_figures_of_the_runs_a_model_was_fitted_on_are_never_shown(copy_of_quick
 def test_settings_changed_since_the_freeze_are_announced(copy_of_quick):
     _, rebuilt = copy_of_quick
     html = rebuilt("candidates.json", config_hash="other")
-    assert [key for key in STEP if "Settings changed since the candidates were frozen" in text_of(html, key)] == list(MODEL_STEPS)
+    told = [key for key in STEP if "Settings changed since the candidates were frozen" in text_of(html, key)]
+    assert told == [key for key in MODEL_STEPS if key not in ("test", "analyses")]       # metrics.json has a hash of its own
 
 
-@pytest.mark.parametrize("key, name", [("selection", "development.json"), ("tuning", "development.json"),
-                                       ("test", "metrics.json")])
+@pytest.mark.parametrize("key, name", [("selection", "development.json"), ("transforms", "development.json"),
+                                       ("tuning", "development.json"), ("test", "metrics.json"), ("analyses", "metrics.json"),
+                                       ("match", "metrics.json")])
 def test_a_changed_model_script_is_named(quick_model_dir, key, name):
     records = pp.load_records(quick_model_dir, quick=True)
-    assert "changed after the data was made" not in pp.script_state(STEP[key], records)
+    assert pp.script_state(STEP[key], records) == pt.WORDS["script_same"]
     records[f"model/{name}"] = records[f"model/{name}"] | {"rules_hash": "older"}
     assert "changed after the data was made" in pp.script_state(STEP[key], records)
+    assert words_of(pp.step_html(STEP[key], records)).count("this script changed after the data was made") == 1
 
 
 def test_a_quick_page_never_shows_numbers_of_the_full_training(copy_of_quick, tmp_path):
@@ -1101,6 +1168,11 @@ def test_test_page_says_what_every_result_holds(quick_model_dir):
     newer = pp.TABLES["test"](STEP["test"], {pp.RESULTS: {"brand_new": 1}})
     more = {row[0]: row[1] for row in rows_of(newer) if len(row) == 2}
     assert more["brand_new"] == "" and more["overall"] == rows["overall"]       # a result without words is listed all the same
+
+
+def test_test_page_promises_a_reason_and_not_a_remedy_when_a_check_fails(quick_model_dir):
+    text = words_of(text_of(process(quick_model_dir), "test"))
+    assert "If one of these fails, the script stops and says why." in text and "says what to do" not in text
 
 
 def test_test_page_lists_every_look_at_the_test_runs():
@@ -1188,6 +1260,14 @@ def test_viewer_page_shows_the_kinds_of_run_and_what_was_left_out():
     assert ["Big Resort, UT", "37.5"] in rows
 
 
+def test_viewer_page_says_what_its_command_needs():
+    html = pp.step_html(STEP["viewer"], {})
+    [command] = pp.commands_of(STEP["viewer"])
+    assert command.startswith("PROJ_NETWORK=ON python difficulty_model/resort_viewer.py ") and command in unescape(html)
+    assert "conda activate coding-projects" in words_of(without_docstrings(html))
+    assert "cdn.proj.org" in words_of(without_docstrings(html))
+
+
 def test_viewer_page_says_when_a_count_was_not_made():
     record = SHOWN | {"areas_far": None, "lines_without_heights": None, "coarse_ground": {}, "runs_by_kind": {}}
     html = pp.step_html(STEP["viewer"], {"model/resorts/manifest.json": record})
@@ -1214,8 +1294,9 @@ def test_provenance_holds_every_setting(quick_model_dir):
 
 def test_no_page_promises_more_of_steeper_runs_than_f5_keeps(quick_model_dir):
     html = process(quick_model_dir)
-    assert "never lower the predicted difficulty" in pp.constant_notes(mc.__file__)["MONOTONE_UP"]     # looser than what holds
-    assert "never lower the predicted difficulty" not in words_of(html)
+    note = pp.constant_notes(mc.__file__)["MONOTONE_UP"]
+    assert "never lowers the expected difficulty" in note and "can still become easier" in note
+    assert "predicted difficulty" not in note and "never lower the predicted difficulty" not in words_of(html)
     [meaning] = [row[2] for row in rows_of(text_of(html, "provenance")) if row and row[0] == "MONOTONE_UP"]
     assert "expected difficulty" in meaning and "most probable class" in meaning
 
@@ -1229,7 +1310,11 @@ def test_provenance_lists_every_command_in_order_and_warns_of_the_test(quick_mod
              "evaluate_models.py", "resort_viewer.py", "model_dashboard.py", "process_pages.py"]
     assert [script for script in scripts if script in order] == order       # the dashboard looks at the record of the 3D page
     assert "evaluate_models.py --data-dir \"<data folder>\" --final-test" in listed and listed.count("--final-test") == 1
+    online = re.findall(r"PROJ_NETWORK=ON python \S+/(\w+\.py)", listed)
+    assert online == ["elevation.py", "resort_viewer.py"]                   # those that convert heights between projections
     words = words_of(html)
+    assert "Activate the conda env before you run elevation.py or resort_viewer.py" in words
+    assert "make sure that cdn.proj.org can be reached" in words
     assert "The command with --final-test is meant to be run once" in words
     assert "does nothing while its files, settings and code are the same" in words and "The exception is the download" in words
     assert "the steps that use them must be run again as well" in words

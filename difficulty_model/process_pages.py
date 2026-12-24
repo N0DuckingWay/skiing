@@ -263,11 +263,12 @@ def format_time(text: str) -> str:
     return datetime.fromisoformat(text).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
-def format_value(value: object) -> str:
+def format_value(value: object, seed: bool = False) -> str:
     """Write a value of a record or a constant for a reader.
 
     Args:
         value: Anything that JSON can hold.
+        seed: Whether it is a seed, or holds seeds. A seed is a name and not an amount, so it gets no commas.
 
     Returns:
         12.0 as "12", 39147 as "39,147", a time without its seconds, lists with commas, a missing value as a dash. The
@@ -278,14 +279,14 @@ def format_value(value: object) -> str:
     if isinstance(value, bool):
         return pt.WORDS["yes" if value else "no"]
     if isinstance(value, numbers.Integral):
-        return f"{value:,}"
+        return str(value) if seed else f"{value:,}"
     if isinstance(value, numbers.Real):
         return f"{value:,.0f}" if abs(value) >= 1e5 or value == int(value) else f"{value:,.6g}"
     if isinstance(value, dict):
         between = "; " if any(isinstance(entry, dict | list | tuple) for entry in value.values()) else ", "
-        return between.join(f"{name}: {format_value(entry)}" for name, entry in value.items())
+        return between.join(f"{name}: {format_value(entry, seed)}" for name, entry in value.items())
     if isinstance(value, list | tuple):
-        return ", ".join(map(format_value, value))
+        return ", ".join(format_value(entry, seed) for entry in value)
     return format_time(value) if re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d", str(value)) else str(value)
 
 
@@ -321,22 +322,37 @@ def value_today(setting: pt.Setting) -> object:
     return as_json(getattr(module, setting.label))
 
 
+def settings_record(step: pt.Step, records: dict) -> str:
+    """The record that holds the hash of the settings in model_config.py with which the data of a step was made.
+
+    Args:
+        step: The step.
+        records: What load_records read.
+
+    Returns:
+        Its path. A step of the dataset has a record of its own. A step about the results of the test goes by metrics.json,
+        because the evaluation may run with later settings of the analyses than those of the freeze. All others, and that
+        one too when metrics.json is missing or has no hash, go by the frozen candidates.
+    """
+    if of_dataset(step) or step.manifest == RESULTS and "config_hash" in records.get(RESULTS, {}):
+        return step.manifest
+    return CANDIDATES
+
+
 def settings_unchanged(step: pt.Step, records: dict) -> bool | None:
     """Whether model_config.py still has the settings that the data of a step was made with.
 
     Args:
-        step: The step. A step of the dataset has a record of its own. All others go by the frozen candidates.
-        records: What load_records read.
+        step: The step.
+        records: What load_records read. settings_record says which of them counts.
 
     Returns:
         True or False, or None when no record tells.
     """
-    if not of_dataset(step):
-        stored = look_up(records.get(CANDIDATES, {}), "config_hash")
-    else:
-        stored = look_up(records.get(step.manifest, {}), "rules.config_hash")
-        if stored is MISSING and scripts_unchanged(step.manifest, records):     # its hash covers the settings too
-            return True
+    path = settings_record(step, records)
+    stored = look_up(records.get(path, {}), "rules.config_hash" if of_dataset(step) else "config_hash")
+    if stored is MISSING and of_dataset(step) and scripts_unchanged(path, records):     # its hash covers the settings too
+        return True
     return None if stored is MISSING else stored == mc.config_hash()
 
 
@@ -455,7 +471,8 @@ def texts_of(step: pt.Step) -> list[str]:
 
 
 def missing_facts(records: dict) -> list[tuple[str, str]]:
-    """List the values that a page asks for and its record does not have.
+    """List the values that a page asks for and its record does not have. A count that is null counts as missing, as it does
+    on the page (fact_rows).
 
     Args:
         records: What load_records read. A step without any record is left out, because its page says so.
@@ -467,8 +484,12 @@ def missing_facts(records: dict) -> list[tuple[str, str]]:
     for step in (step for step in pt.STEPS if step.manifest in records):
         named = [match[2] for text in texts_of(step) for match in PLACEHOLDER.finditer(text)
                  if not match[1] and not is_constant(match[2])]
-        asked = [path for _, path in step.facts] + [setting.path for setting in step.settings if not setting.module] + named
-        found += [(step.key, path) for path in dict.fromkeys(asked) if look_up(records[step.manifest], path) is MISSING]
+        counts = [path for _, path in step.facts]
+        asked = counts + [setting.path for setting in step.settings if not setting.module] + named
+        for path in dict.fromkeys(asked):
+            value = look_up(records[step.manifest], path)
+            if value is MISSING or value is None and path in counts:
+                found.append((step.key, path))
     return found
 
 
@@ -519,10 +540,10 @@ def script_state(step: pt.Step, records: dict) -> str:
         records: What load_records read.
 
     Returns:
-        A sentence of pt.WORDS: the same, changed since, or not compared (scripts_unchanged). "" for a step without
-        scripts.
+        A sentence of pt.WORDS: the same, changed since, or not compared (scripts_unchanged). "" for a step that names
+        neither scripts nor a record to compare (compared).
     """
-    if not step.scripts:
+    if not (step.scripts or step.compared):
         return ""
     same = scripts_unchanged(step.compared or step.manifest, records)
     return pt.WORDS["script_not_compared" if same is None else "script_same" if same else "script_changed"]
@@ -871,7 +892,8 @@ def cleaning_tables(step: pt.Step, records: dict) -> Markup:
         action, what = cleaner.RULES.get(rule, ("", ""))
         row = {"action": action, "what": what, "n": unknown, "n_left": unknown} | funnel.get(rule, {})
         rules.append((code(rule), row["what"], row["n"], row["n_left"], done.get(row["action"], row["action"])))
-    unrated, freeride = (rule for rule, (action, _) in cleaner.RULES.items() if action == "score_only")     # in this order
+    unrated, freeride = (next((rule for rule, (action, what) in cleaner.RULES.items()
+                               if action == "score_only" and runs in what), unknown) for runs in ("no rating", "freeride"))
     doubts = words_for("doubt")
     flags = [(code(flag), fill(doubts.get(flag, ""), step, records), cleaner.FLAGS.get(flag, ""), n)
              for flag, n in counts_of(step, records, "flag_counts", cleaner.FLAGS).items()]
@@ -1349,10 +1371,11 @@ def settings_table(step: pt.Step, records: dict) -> Markup:
     """The settings of a step with their value, what they mean and where the value is from."""
     rows, before = [], ""
     for setting, row in zip(step.settings, settings_rows(step, records)):
-        value = escape(format_value(row["value"]))
+        seed = "SEED" in row["name"]
+        value = escape(format_value(row["value"], seed))
         if row["code_now"] is not None:
             value += Markup('<br><strong class="small">{}</strong>').format(
-                pt.WORDS["code_now"].format(value=format_value(row["code_now"])))
+                pt.WORDS["code_now"].format(value=format_value(row["code_now"], seed)))
         meaning = pt.WORDS["same_meaning"] if row["meaning"] and row["meaning"] == before else row["meaning"]
         meaning = re.sub(r"\bNaN\b", pt.WORDS["nan"], meaning)       # a comment is written for programmers
         before = row["meaning"]
@@ -1363,10 +1386,13 @@ def settings_table(step: pt.Step, records: dict) -> Markup:
 
 
 def settings_note(step: pt.Step, records: dict) -> str:
-    """Say that model_config.py changed since the data of a step was made; "" when it did not, or when nobody knows."""
+    """Say that model_config.py changed since the data, the freeze or the results a step is about; "" when it did not, or when
+    nobody knows."""
     if all(setting.module != "model_config" for setting in step.settings) or settings_unchanged(step, records) is not False:
         return ""
-    return pt.WORDS["settings_changed_data" if of_dataset(step) else "settings_changed"]
+    if of_dataset(step):
+        return pt.WORDS["settings_changed_data"]
+    return pt.WORDS["settings_changed_results" if settings_record(step, records) == RESULTS else "settings_changed"]
 
 
 def files_table(entries: tuple[tuple[str, str], ...], step: pt.Step, records: dict) -> Markup:
