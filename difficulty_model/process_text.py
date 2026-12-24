@@ -1041,6 +1041,7 @@ STEPS: tuple[Step, ...] = (
         why="A table cannot show why a run is as hard as it is. On its own ground and among its neighbours one sees at a "
             "glance whether a prediction makes sense, and whether a rating does.",
         reads=(("model/difficulty_model_data.csv", "the runs with their figures and ratings"),
+               ("model/difficulty_dataset.json", "the record of the dataset: from which map and heights it was made"),
                ("model/candidates.json", "the frozen candidates, and how far their test is"),
                ("model/feature_spec.json", "the predictors each candidate uses"),
                ("model/development.json", "the fingerprints of the model files and of the out-of-fold predictions"),
@@ -1069,8 +1070,11 @@ STEPS: tuple[Step, ...] = (
                ("Runs that are mapped only as an area and too far from any resort to be shown", "areas_far"),
                ("Lines of runs and lifts that were left out because they have no heights", "lines_without_heights"),
                ("Size of the data files", "bytes")),
-        checks=("As long as the final test is not finished, no file may hold the rating of a test run, a prediction for it or "
-                "anything else that gives them away. The same goes for a run that is a test run mapped twice.",
+        checks=("The map and the heights must be the ones that the dataset was made from. Otherwise the page would show new "
+                "lines with the figures of the old ones.",
+                "As long as the final test is not finished, no file may hold the rating of a test run, a prediction for it or "
+                "anything else that gives them away. A run that was left out may not show its rating either when its group "
+                "holds test runs, whatever rule left it out: it may be a test run mapped a second time.",
                 "Every run that has heights must be in exactly one file, with a line that can be drawn.",
                 "The shares of agreement counted from the files must be those of the training and of the test.",
                 "In every resort at least a share of {resort_viewer.MIN_GROUND} of the points of its runs must have known "
@@ -2077,9 +2081,9 @@ CHECKED: dict[str, str] = {
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
     "evaluate_models.py": "81c72bcb8aafb7126a91ed1bea149dee",
     "model_dashboard.py": "62fdec1f87787cfe5f060b849e0c2591",
-    "resort_viewer.py": "45310784c21b7ce85b78813288b4d33a",
+    "resort_viewer.py": "62a96cd56e0f03183cb1f83dbd955b9d",
     "resort_shapes.py": "97efd5ff8e7850a483c9eeca858d1ddc",
-    "resort_page.py": "522e268e477e764eda9124384406e985",
+    "resort_page.py": "8ab9ee537c999fb1975ad5f62a7c4114",
     "model_config.py": "a375e60d8d07abdc895876edb788edcd",
     "process_pages.py": "ebc7b1602df7f1dfac8da49d7c70a591",
 }

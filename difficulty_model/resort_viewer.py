@@ -12,8 +12,8 @@ model and never predicts.
 The test lock: until the final test of the frozen candidates is finished (tests_open), no file holds the
 rating of a run of the test sets, a prediction for it or anything that gives them away. They are taken out
 as soon as the dataset is read (hide_ratings), because a value in a file can be read whatever the page
-shows. A run that is a test run mapped twice (rule R11) loses its rating with it. In a quick run the real
-test sets stay closed for good.
+shows. Every dropped run whose group holds such runs loses its rating too, whatever rule dropped it: it may
+be a test run mapped a second time (drawn_twice). In a quick run the real test sets stay closed for good.
 
 Output (in <data-dir>/model/):
     resorts/index.js          every resort, and what all resorts share: the kinds of run, the figures, what
@@ -87,6 +87,7 @@ from load_database import ELEVATION_NAME, INPUT_NAME, LIFT_TYPES  # noqa: E402
 FOLDER_NAME = "resorts"                         # folder of the data files; with --resorts "_part" is added
 INDEX_NAME = "index.js"                         # the file about all resorts
 MANIFEST_NAME = "manifest.json"                 # the record of the build
+DATASET_RECORD = "difficulty_dataset.json"      # the record of build_dataset.py: which map the dataset was built from
 ALL_RUNS_NAME = "predictions_all_runs.csv"      # the predictions evaluate_models.py stores for every run
 STATES_NAME = "features_near_runs.gpkg"         # the only file with the outlines of the states and provinces
 OSM_CREDIT = "Map data: OpenStreetMap contributors (ODbL)"      # first line of the credits
@@ -148,7 +149,8 @@ def input_files(data: Path, quick: bool) -> dict[str, Path]:
     """
     folder, out, dem = mc.model_dir(data, quick), data / "out", data / "dem"
     training = f"difficulty_model/train_models.py{' --quick' if quick else ''}"
-    needed = {mc.model_dir(data) / tm.DATA_NAME: "difficulty_model/clean_dataset.py",
+    needed = {mc.model_dir(data) / DATASET_RECORD: "difficulty_model/build_dataset.py",
+              mc.model_dir(data) / tm.DATA_NAME: "difficulty_model/clean_dataset.py",
               **{folder / name: training for name in ("candidates.json", "feature_spec.json", "development.json",
                                                       "oof_predictions.csv")},
               out / INPUT_NAME: "osm_data/merge_features.py", out / ELEVATION_NAME: "osm_data/elevation.py",
@@ -159,6 +161,24 @@ def input_files(data: Path, quick: bool) -> dict[str, Path]:
     optional = (folder / ALL_RUNS_NAME, folder / "metrics.json", (out / INPUT_NAME).with_suffix(".json"), out / STATES_NAME,
                 dem / MANIFEST_NAME)
     return {f"{path.parent.name}/{path.name}": path for path in (*needed, *(path for path in optional if path.exists()))}
+
+
+def check_map(data: Path) -> None:
+    """Stop if the map is not the one that the dataset was built from.
+
+    The lines, areas and names come from the map, the figures and the predictions from the dataset. With another map
+    the page would show new lines with the figures of the old ones.
+
+    Args:
+        data: The data directory.
+
+    Raises:
+        SystemExit: The merged map or the heights changed since build_dataset.py read them.
+    """
+    record = read_json(mc.model_dir(data) / DATASET_RECORD) or {}
+    for path in (data / "out" / name for name in (INPUT_NAME, ELEVATION_NAME)):
+        if record.get("inputs", {}).get(path.stem) != file_signature(path):
+            sys.exit(f"The dataset was not built from {path.name} as it is now. Run difficulty_model/build_dataset.py first.")
 
 
 def write_js(path: Path, start: str, data: dict) -> None:
@@ -252,14 +272,15 @@ def drawn_twice(df: pd.DataFrame, held: pd.Series) -> pd.Series:
     """Find the runs that may be a held-back run mapped a second time.
 
     Args:
-        df: The runs, with group_id and drop_rule.
+        df: The runs, with group_id and status.
         held: Whether each run is held back, with the index of df.
 
     Returns:
-        True for the runs that rule R11 dropped in a group with held-back runs. Which run each of them repeats is
-        not stored, so all of them count.
+        True for the dropped runs of a group with held-back runs, whatever rule dropped them: drop_rule names only the
+        first rule that matched, so a second drawing can have an earlier one than R11. Which run each of them repeats
+        is not stored, so all of them count.
     """
-    return (df["drop_rule"] == "R11") & df["group_id"].isin(df.loc[held, "group_id"])
+    return (df["status"] == "dropped") & df["group_id"].isin(df.loc[held, "group_id"])
 
 
 def hide_ratings(df: pd.DataFrame, opened: bool) -> pd.DataFrame:
@@ -271,7 +292,7 @@ def hide_ratings(df: pd.DataFrame, opened: bool) -> pd.DataFrame:
 
     Returns:
         A copy of df in which RATING_COLUMNS are empty for the held-back runs and, before the end of the final
-        test, for the runs that repeat one (drawn_twice).
+        test, for the dropped runs that may repeat one (drawn_twice).
     """
     held = df["kind"] == "held_back"
     if not opened:
@@ -1142,6 +1163,7 @@ def main(argv: list[str] | None = None) -> None:
     if problem := ev.freeze_problem(frozen, data_path, stored=True) or ev.training_problem(folder, frozen, stored=True):
         sys.exit(ev.refusal(problem, frozen, f"train_models.py{' --quick' if quick else ''}"))
     opened = tests_open(folder, frozen, data_path, quick)
+    check_map(data)
 
     target = folder / (FOLDER_NAME + ("_part" if part else ""))
     facts = {"inputs": {name: file_signature(path) for name, path in files.items()}, "data_rules_hash": data_rules_hash(quick),

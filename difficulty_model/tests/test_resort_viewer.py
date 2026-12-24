@@ -7,6 +7,7 @@ Everything runs on a small made-up data folder (make_viewer_dir): twelve runs on
 
 import functools
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -32,6 +33,7 @@ import resort_viewer as rv  # noqa: E402
 import train_models as tm  # noqa: E402
 from conftest import CANDS, SPEC, make_model_frame  # noqa: E402
 from download_dem import write_index  # noqa: E402
+from elevation import file_signature  # noqa: E402
 
 # rasterio warns about its own code each time dem_fixtures writes a raster, which only this module of the folder does.
 pytestmark = pytest.mark.filterwarnings("ignore:Use `@` matmul:PendingDeprecationWarning")
@@ -71,18 +73,21 @@ def some_rows():
     return make_model_frame().iloc[:len(RUNS)].reset_index(drop=True)
 
 
-def make_dataset(lines, ratings):
-    """The twelve runs as difficulty_model_data.csv has them."""
+def make_dataset(lines, ratings, rows):
+    """The twelve runs as difficulty_model_data.csv has them; ratings and rows as in make_viewer_dir."""
     rated = RUNS.assign(difficulty_raw=[ratings.get(key, raw) for key, raw in zip(RUNS["osm_key"], RUNS["difficulty_raw"])])
     label = pd.Series([mc.normalize_label(raw)[0] for raw in rated["difficulty_raw"]])
     own_lines = [lines[key] for key in RUNS["osm_key"]]
     middle = shapely.get_coordinates(shapely.line_interpolate_point(own_lines, 0.5, normalized=True))
     mixed, is_w2 = RUNS["osm_key"].isin(["w4", "w12"]), RUNS["osm_key"] == "w2"
-    return some_rows().assign(
+    table = some_rows().assign(
         **rated, feature_id=RUNS["osm_key"], name=[f"Run {key}" for key in RUNS["osm_key"]],
         y=label.map(mc.TARGET_MAP), y6=label.map(dict(zip(mc.TARGET6_ORDER, range(6)))), lat=middle[:, 1], lon=middle[:, 0],
         country="US", dem_source="usgs-1m", label_conflict=mixed.astype(int), mixed_sources=is_w2.astype(int),
         label_conflict_values=np.where(mixed, "advanced;expert", None), merged_ids=np.where(is_w2, "w2;w202", None))
+    for key, own in rows.items():
+        table.loc[table["osm_key"] == key, list(own)] = list(own.values())
+    return table
 
 
 def make_maps(data_dir, lines):
@@ -110,6 +115,13 @@ def make_maps(data_dir, lines):
                                    geometry=[shapely.Point(fx.to_lonlat(fx.X0 + 5000, fx.Y0))] * 2)}
     for name, rows in layers.items():
         pyogrio.write_dataframe(rows.set_crs(4326), out / "ski_nature_merged.gpkg", layer=name)
+
+
+def record_inputs(data_dir):
+    """difficulty_dataset.json as build_dataset.py writes it for the map as it is now."""
+    paths = [data_dir / "out" / name for name in ("ski_nature_merged.gpkg", "ski_elevation.gpkg")]
+    inputs = {path.stem: file_signature(path) for path in paths}
+    (data_dir / "model" / "difficulty_dataset.json").write_text(json.dumps({"inputs": inputs}))
 
 
 def chances(keys, seed):
@@ -150,7 +162,7 @@ def write_results(folder, data_path, df, oof, quick):
         "candidates_md5": frozen["candidates_md5"], "inputs": ev.input_signatures(folder, data_path), "confusion": confusion}))
 
 
-def make_viewer_dir(tmp_path, state="closed", quick=False, ratings={}):
+def make_viewer_dir(tmp_path, state="closed", quick=False, ratings={}, rows={}):
     """Write a small data folder: twelve runs, two run areas and two lifts on a tilted plane of 600 by 600 m.
 
     Args:
@@ -159,6 +171,7 @@ def make_viewer_dir(tmp_path, state="closed", quick=False, ratings={}):
             (completed, with results) or "refrozen" (as open, then other candidates were frozen).
         quick: Whether the training and its results are those of a --quick run, with w2 as pretend test run.
         ratings: osm_key -> another rating than that of RUNS.
+        rows: osm_key -> other values for some columns of its row in the dataset.
 
     Returns:
         tmp_path.
@@ -168,7 +181,8 @@ def make_viewer_dir(tmp_path, state="closed", quick=False, ratings={}):
     folder, data_path = mc.model_dir(tmp_path, quick), mc.model_dir(tmp_path) / tm.DATA_NAME
     folder.mkdir(parents=True)
     make_maps(tmp_path, lines)
-    df = make_dataset(lines, ratings)
+    record_inputs(tmp_path)
+    df = make_dataset(lines, ratings, rows)
     df.to_csv(data_path, index=False)
     dev = df[df["split"] == "dev"]
     oof = pd.concat([dev[["osm_key", "group_id", "y"]].assign(model=name) for name in tm.MODEL_NAMES], ignore_index=True)
@@ -206,11 +220,31 @@ def test_before_the_opening_no_test_run_shows_a_rating_or_a_prediction(tmp_path,
     assert runs["w12"]["drop"] == "R11" and runs["w12"]["y"] is None and "mixed_rating" not in runs["w12"]["w"]
     assert runs["w1"]["kind"] == "dev_unseen" and runs["w1"]["y"] == 1 and len(runs["w1"]["c"]) == 3
     assert runs["w5"]["c"] is runs["w5"]["p"] is runs["w6"]["c"] is runs["w6"]["p"] is None
-    assert runs["w7"]["drop"] == "R05" and runs["w7"]["raw"] == "easy" and runs["w7"]["c"] is None
+    assert runs["w7"]["drop"] == "R05" and all(runs["w7"][f] is None for f in SECRET)        # any dropped run may be such a run
+
+
+@pytest.mark.parametrize("state", ["closed", "open"])
+def test_a_dropped_run_shows_its_rating_when_it_cannot_be_a_held_back_run_mapped_twice(tmp_path, state):
+    """Before the final test that is only a run whose group holds no held-back run, whatever rule dropped it."""
+    mixed = {"label_conflict": 1, "label_conflict_values": "advanced;expert"}
+    data_dir = make_viewer_dir(tmp_path, state, rows={
+        "w12": {"drop_rule": "R05"},                                        # w8 drawn again, and one of the two is not in use
+        "w2": {"status": "dropped", "split": None, "drop_rule": "R07", "name": "Run w4", **mixed},       # a piece of the trail w4
+        "w10": {"status": "dropped", "split": None, "drop_rule": "R05", **mixed}})                       # alone in its group
+    _, _, runs = built(data_dir)
+    assert [runs[key]["drop"] for key in ("w7", "w12", "w2", "w10")] == ["R05", "R05", "R07", "R05"]
+    assert runs["w2"]["n"] == runs["w4"]["n"]
+    assert [runs[key]["kind"] for key in ("w4", "w8")] == (["test_in", "test_out"] if state == "open" else ["held_back"] * 2)
+    shown = {key: (runs[key]["y"], runs[key]["raw"], runs[key]["also"], "mixed_rating" in runs[key]["w"])
+             for key in ("w7", "w12", "w2", "w10")}
+    right = {"w7": (0, "easy", None, False), "w12": (2, "advanced", "advanced;expert", True),
+             "w2": (2, "advanced", "advanced;expert", True), "w10": (1, "intermediate", "advanced;expert", True)}
+    nothing = dict.fromkeys(("w7", "w12", "w2"), (None, None, None, False))
+    assert shown == (right if state == "open" else right | nothing)
 
 
 def test_ratings_of_held_back_runs_change_nothing_in_the_files(tmp_path):
-    others = {"w4": "easy", "w8": "expert", "w9": "advanced", "w12": "easy"}
+    others = {"w4": "easy", "w8": "expert", "w9": "advanced", "w12": "easy", "w7": "expert"}
     folders = [make_viewer_dir(tmp_path / name, ratings=ratings) / "model" / "resorts"
                for name, ratings in (("a", {}), ("b", others))]
     (index, _, _), (other, _, _) = [built(folder.parents[1]) for folder in folders]
@@ -240,7 +274,8 @@ def test_a_quick_build_never_shows_a_real_test_run(tmp_path, monkeypatch):
     stored = pd.read_csv(data_dir / "model" / "quick" / "predictions_all_runs.csv").set_index("osm_key")
     assert not index["opened"] and index["quick"]
     assert all(runs[key]["kind"] == "held_back" and runs[key][f] is None for key in ("w4", "w8", "w9") for f in SECRET)
-    assert runs["w12"]["y"] is runs["w12"]["raw"] is None                # w8 mapped twice: no opening ever frees it in quick mode
+    for key in ("w7", "w12"):                                           # may be w4 or w8 mapped twice: no opening ever frees
+        assert runs[key]["y"] is runs[key]["raw"] is None               # them in quick mode
     assert runs["w2"]["kind"] == "pretend_test"
     assert runs["w2"]["c"] == [stored.loc["w2", f"candidate_{i}_class"] for i in (1, 2, 3)]
     (data_dir / "model" / "quick" / "metrics.json").unlink()            # training alone has run
@@ -301,6 +336,9 @@ def steeper(t):
     ("open", lambda f: change_table(f / "predictions_all_runs.csv",
                                     prediction_type=lambda t: t["prediction_type"].mask(t["osm_key"] == "w8", "oof")),
      "final model"),
+    ("open", lambda f: change_table(f / "predictions_all_runs.csv",
+                                    candidate_2_p0=lambda t: t["candidate_2_p0"].mask(t["osm_key"] == "w1", 0.9)),
+     "out-of-fold for w1"),                                      # says that it is, but oof_predictions.csv has another one
     ("open", miscount, "the test shares of candidate_2"),
     ("open", lambda f: change_json(f / "metrics.json", candidates_md5="other"), "evaluate_models.py"),
     ("open", lambda f: (f / "metrics.json").unlink(), "evaluate_models.py"),
@@ -320,6 +358,29 @@ def test_predictions_that_cannot_be_trusted_stop_the_build(tmp_path, state, spoi
     with pytest.raises(SystemExit, match=re.escape(words)):
         rv.main(["--data-dir", str(data_dir)])
     assert not (data_dir / "model" / "resorts").exists()
+
+
+@pytest.mark.parametrize("name", ["ski_nature_merged.gpkg", "ski_elevation.gpkg"])
+def test_another_map_than_that_of_the_dataset_stops_the_build(tmp_path, monkeypatch, name):
+    """The page would show new lines with old figures and predictions. The files of the last build stay as they are."""
+    data_dir = make_viewer_dir(tmp_path)
+    built(data_dir)
+    files = {p: p.stat().st_mtime_ns for p in (data_dir / "model" / "resorts").iterdir()}
+    changed = (data_dir / "out" / name).stat().st_mtime_ns + 10 ** 9
+    os.utime(data_dir / "out" / name, ns=(changed, changed))                   # as if the pipeline had written it again
+    monkeypatch.setattr(rv, "read_scenes", lambda *_: pytest.fail("the map was read"))
+    words = f"The dataset was not built from {name} as it is now. Run difficulty_model/build_dataset.py first."
+    for flags in ([], ["--report"], ["--force"]):
+        with pytest.raises(SystemExit, match=re.escape(words)):
+            rv.main(["--data-dir", str(data_dir), *flags])
+    assert files == {p: p.stat().st_mtime_ns for p in (data_dir / "model" / "resorts").iterdir()}
+
+
+def test_without_the_record_of_the_dataset_nothing_is_built(tmp_path):
+    data_dir = make_viewer_dir(tmp_path)
+    (data_dir / "model" / "difficulty_dataset.json").unlink()
+    with pytest.raises(SystemExit, match=r"difficulty_dataset\.json\. Run difficulty_model/build_dataset\.py first"):
+        rv.main(["--data-dir", str(data_dir)])
 
 
 def test_shares_that_differ_from_the_stored_ones_are_named():
@@ -354,6 +415,8 @@ def row_of(shapes, key):
 
 
 @pytest.mark.parametrize("change, message", [
+    (lambda shapes, entries: row_of(shapes, "w7").update(raw="easy"),
+     "a run held back for the final test shows a rating or a prediction: w7"),       # it was dropped, but not by R11
     (lambda shapes, entries: shapes.append(row_of(shapes, "w5") | {"file": "w8.js"}), "in more than one file: w5"),
     (lambda shapes, entries: shapes.remove(row_of(shapes, "w5")), "in no file: w5"),
     (lambda shapes, entries: row_of(shapes, "w96").update(drawn=False), "no line, or a coordinate is missing: w96"),
@@ -509,6 +572,7 @@ def test_lines_without_any_height_are_left_out_and_counted(tmp_path):
     gaps = {"w1": [(0, 3, 6), (1, 0, 10)], "w5": [(0, 0, 19)], "w90": [(0, 0, 3)]}
     ways["geometry"] = [without_heights(shape, *gaps.get(key, [])) for key, shape in ways.geometry.items()]
     pyogrio.write_dataframe(ways, path, layer="way_profiles", geometry_type="MultiLineString Z")
+    record_inputs(data_dir)
     index, files, runs = built(data_dir)
     assert "w5" not in runs and len(runs) == 11 and len(runs["w1"]["l"]) == 1
     alpha = next(file for file in files if any(run["k"] == "w1" for run in file["runs"]))
@@ -544,6 +608,38 @@ def test_counts_in_the_index_equal_the_stored_results(tmp_path, monkeypatch, sta
             assert sum(e["test"] for e in index["resorts"]) == sum(np.sum(confusion[s][name]) for s in ("out", "in"))
 
 
+def test_a_band_of_certainty_holds_its_lower_limit():
+    """Runs whose highest probability lies on each limit of TRUST_EDGES, just below it and just above it."""
+    # The highest probabilities of the runs of each band, and how many of these runs get their rating.
+    bands = [([0.25, 0.2501, 0.3999], 2), ([0.4, 0.4001, 0.4999], 0), ([0.5, 0.5001, 0.5999], 3), ([0.6, 0.6001, 0.6999], 1),
+             ([0.7, 0.7001, 0.7999], 2), ([0.8, 0.8001, 0.9999, 1.0], 4)]
+    highest = np.array([own for own, _ in bands for own in own])
+    proba = np.column_stack([highest, *[(1 - highest) / 3] * 3])               # every run is given class 0
+    y = np.concatenate([np.where(np.arange(len(own)) < right, 0, 3) for own, right in bands])
+    assert rv.trust_bands(y, proba) == [
+        {"from": low, "to": high, "n": len(own), "same": right}
+        for low, high, (own, right) in zip((0.25, 0.4, 0.5, 0.6, 0.7, 0.8), (0.4, 0.5, 0.6, 0.7, 0.8, 1), bands, strict=True)]
+
+
+def test_the_readers_take_what_the_scripts_write(quick_model_dir):
+    """Everywhere else the results are made up here, with the columns and names that resort_viewer.py expects."""
+    folder, data_path = mc.model_dir(quick_model_dir, quick=True), mc.model_dir(quick_model_dir) / tm.DATA_NAME
+    df = rv.read_runs(data_path, quick=True, opened=False).assign(dem_source="usgs-1m")      # the made-up dataset lacks this one
+    oof, all_runs = (mc.read_table(folder / name) for name in ("oof_predictions.csv", rv.ALL_RUNS_NAME))
+    proba, failures = rv.run_predictions(df, oof, all_runs)
+    assert failures == [] and {"dev_unseen", "pretend_test", "unrated", "freeride", "held_back"} == set(df["kind"])
+    needed = df["kind"].isin(["dev_unseen", *rv.FINAL_KINDS]).to_numpy()
+    assert np.isfinite(proba[:, needed]).all() and np.isnan(proba[:, ~needed]).all()
+
+    counts = rv.share_counts(list(rv.run_facts(df, proba, pd.Series(False, index=df.index)).values()))
+    stand_ins = set(df.loc[df["kind"] == "pretend_test", "osm_key"])
+    stored = rv.stored_counts(oof, stand_ins, json.loads((folder / "metrics.json").read_text()))
+    assert rv.share_problems(counts, stored) == []
+    for name in ev.CANDIDATES:                                                 # and nothing is compared with nothing
+        assert {evidence: int(np.sum(own)) for evidence, own in stored[name].items()} == {
+            "dev": (df["kind"] == "dev_unseen").sum(), "test": len(stand_ins)} and len(stand_ins) > 0
+
+
 def test_what_a_run_is_compared_with_never_uses_a_test_run(tmp_path):
     before, after = [built(make_viewer_dir(tmp_path / state, state))[0] for state in ("closed", "open")]
     assert before["ranges"] == after["ranges"] and before["trust"] == after["trust"]
@@ -572,6 +668,7 @@ def test_names_regions_and_credits_come_from_the_map(tmp_path):
     pyogrio.write_dataframe(states, data_dir / "out" / "features_near_runs.gpkg", layer="multipolygons")
     (data_dir / "dem" / "manifest.json").write_text(json.dumps({"sources": [
         {"key": key, "attribution": words} for key, words in (("s1m", "USGS"), ("usgs-1m", "USGS"), ("hrdem-1m", "NRCan"))]}))
+    record_inputs(data_dir)
     index, _, _ = built(data_dir)
     assert {e["region"] for e in index["resorts"]} == {"WY"} and index["snapshot"] == "2026-11-08T21:21:35Z"
     assert sorted(e["name"] for e in index["resorts"]) == ["Alpha", "Beta", "Old Hill", "Old Hill"]
@@ -660,6 +757,7 @@ def test_a_missing_line_stops_the_build(tmp_path):
     ways = pyogrio.read_dataframe(path, layer="way_profiles")
     kept = ways[~ways["osm_key"].isin(["w5", "w7"])]
     pyogrio.write_dataframe(kept, path, layer="way_profiles", geometry_type="MultiLineString Z")
+    record_inputs(data_dir)
     with pytest.raises(SystemExit, match="ski_elevation.gpkg has no line for w5 and 1 more"):
         rv.main(["--data-dir", str(data_dir)])
 

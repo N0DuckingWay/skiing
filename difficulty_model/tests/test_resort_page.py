@@ -10,6 +10,7 @@ import json
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -201,8 +202,8 @@ def test_figures_beside_what_is_usual(tmp_path):
               "dem_res_m": 1}
     figures = [{"column": column, "label": label, "unit": unit, "digits": digits}
                for column, (label, unit, digits) in rs.FIGURES.items()]
-    ranges = {"p90_grade_pct": [[10, 29], [18, 44], None, [36, 90]], "slope_p90_grp_rank": [[0, 0.5], [0.25, 1]] * 2,
-              "dem_res_m": [[1, 5]] * 4}
+    ranges = {"p90_grade_pct": [[10, 29], [18, 44], [None, None], [36, 90]],       # as resort_viewer.usual_ranges writes them
+              "slope_p90_grp_rank": [[0, 0.5], [0.25, 1], [None, None], [0.25, 1]], "dem_res_m": [[1, 5]] * 4}
     got = run_js(tmp_path, f"""const F={json.dumps(figures)}, U={json.dumps(ranges)}, V={json.dumps(values)};
         const rows=own=>Object.fromEntries(figureRows({{f:F.map(f=>own[f.column]??null)}},F,U).map(row=>[row.column,row]));
         const rank=(own,n)=>rows({{...V,slope_p90_grp_rank:own,grp_n_runs:n}}).slope_p90_grp_rank;
@@ -221,7 +222,8 @@ def test_figures_beside_what_is_usual(tmp_path):
     assert rows["dem_res_m"]["strip"] is None         # how good the heights are says nothing about a run
     assert rows["p90_grade_pct"]["usual"] == ["10% grade (6°) to 29% grade (16°)", "18% grade (10°) to 44% grade (24°)",
                                               "not available", "36% grade (20°) to 90% grade (42°)"]    # never like a share
-    assert rows["slope_p90_grp_rank"]["usual"][0] == "0% to 50%"
+    assert rows["slope_p90_grp_rank"]["usual"] == ["0% to 50%", "25% to 100%", "not available", "25% to 100%"]
+    assert [bar is None for bar in rows["slope_p90_grp_rank"]["strip"]["bars"]] == [False, False, True, False]
     assert rows["slope_p90_grp_rank"]["strip"]["at"] == pytest.approx(100 * (0.82 - 1 / 143))       # the mark stands at the
     assert (first["value"], first["strip"]["at"]) == ("88%", 87.5) and first["strip"]["bars"][1]["to"] == 100       # number that
     assert (last["value"], last["strip"]["at"]) == ("0%", 0)                                        # is shown
@@ -425,8 +427,11 @@ def test_the_camera_turns_to_a_run(tmp_path):
 
 
 @needs_jsc
-def test_a_camera_on_its_own_centre_or_below_it_is_turned_to_the_side_of_home(tmp_path):
-    """The wheel can zoom until the eye sits on the centre. Its direction then means nothing: it once was straight up."""
+def test_a_camera_too_near_to_its_centre_or_below_it_is_turned_to_the_side_of_home(tmp_path):
+    """An eye nearer than MIN_LOOK, or below the centre, gives no direction: that of home() counts.
+
+    The wheel gets there: it stops with the eye 0.01 from its centre, and the eye can then lie below the centre.
+    """
     got = run_js(tmp_path, """const G={x:[0,4000],y:[0,4000],z:[0,1000]}, run={x:[1000,1000],y:[1000,3000],z:[0,400]};
         const C={x:.5,y:-.25,z:.125}, TO={x:-1,y:1,z:.5}, camera=(...by)=>({up:{x:0,y:0,z:1},center:C,
           eye:{x:C.x+by[0],y:C.y+by[1],z:C.z+by[2]}});
@@ -485,7 +490,43 @@ def test_finding_a_resort(tmp_path):
         print(JSON.stringify([key(pick("heavenly",E)),matches("heavenly",E).map(key),key(pick("heavenly mountain",E)),
           key(pick("orford MONT",E)),key(pick("domaine a",E)),key(pick("nowhere",E)),matches("",E).length,
           matches("ca",E).map(key)]))""")
-    assert got == [None, ["w1", "w2"], "w2", "w3", "w4", None, 5, ["w2", "w5"]]     # two match "heavenly": the list stays open
+    assert got == [None, ["w1", "w2"], "w2", "w3", "w4", None, 5, ["w2", "w5"]]     # two match "heavenly": pick takes neither
+
+
+@needs_jsc
+def test_return_means_the_first_of_the_list_in_both_fields(tmp_path):
+    """Unless the text is an id or a whole label. One without a letter or a digit finds everything and means nothing."""
+    got = run_js(tmp_path, """
+        const E=["Heavenly Hill, NY","Heavenly Mountain Resort, CA","Mont Orford, QC","Big Heavenly, CA","Big 2, CA"]
+          .map((label,i)=>({key:"w"+(i+1),label}));
+        const means=(text,items=E)=>{ const item=meantItem(text,items); return item&&item.key; };
+        print(JSON.stringify([["","  ","--"].map(text=>[means(text),means(text,[E[0]]),matches(text,E).length]),means("orford"),
+          ["heavenly","ca","big"].map(text=>[means(text),matches(text,E)[0].key]),means("nowhere"),
+          ["w3","2","heavenly mountain resort, ca"].map(text=>means(text)),means("heavenly",[]),
+          runMeant("heavenly",E,new Map()),runMeant("--",[E[0]],new Map())]))""")
+    assert got[0] == [[None, None, 5]] * 3 and got[1] == "w3"       # also with a single resort on the page
+    assert got[2] == [["w1", "w1"], ["w2", "w2"], ["w4", "w4"]] and got[3] is None
+    assert got[4] == ["w3", "w2", "w2"] and got[5] is None and got[6:] == ["w1", None]
+
+
+@needs_jsc
+def test_the_item_that_is_called_exactly_so_comes_first(tmp_path):
+    """Before those that only start with the text; the name is the label up to its first comma."""
+    got = run_js(tmp_path, """
+        const R=[["w1","Bowl"],["w2","Bowl Run"],["w3","Sunrise"],["w4","Sunrise Bowl"],["w5","Sunrise"]]
+          .map(([k,n])=>({k,n,y:0,kind:"dev_unseen",f:[640]})), C=["easy","intermediate","advanced","expert"];
+        const L=inOrder(runLabels(R,[{column:"length_m"}],C)), E=["Alta Sierra, CA","Alta, UT","Mount Alta, ID"]
+          .map((label,i)=>({key:"w"+(i+1),label})), keys=(text,items)=>matches(text,items).map(item=>item.key);
+        print(JSON.stringify([L.map(item=>item.key),
+          ["Bowl","sunrise"," SUNRISE!","sun","bowl run","","w4"].map(text=>keys(text,L)),
+          ["bowl","Sunrise","sun"].map(text=>runMeant(text,L,new Map())),["alta","alt","alta sierra","alta ca",""]
+          .map(text=>keys(text,E)),["alta","Alta Sierra"].map(text=>meantItem(text,E).label)]))""")
+    order = ["w2", "w1", "w4", "w3", "w5"]                              # "Bowl Run, easy" stands before "Bowl, easy"
+    assert got[0] == order
+    assert got[1] == [["w1", "w2", "w4"], ["w3", "w5", "w4"], ["w3", "w5", "w4"], ["w4", "w3", "w5"], ["w2"], order, ["w4"]]
+    assert got[2] == ["w1", "w3", "w4"]
+    assert got[3] == [["w2", "w1", "w3"], ["w1", "w2", "w3"], ["w1"], ["w1"], ["w1", "w2", "w3"]]
+    assert got[4] == ["Alta, UT", "Alta Sierra, CA"]
 
 
 @needs_jsc
@@ -551,8 +592,8 @@ def test_of_several_runs_the_first_of_the_list_is_meant(tmp_path):
           ["w3","Angel Dust"]].map(([key,name])=>({key,label:`${name}, easy [${key}]`,words:`${name} ${key}`}));
         print(JSON.stringify([["dust","DUST ","gold","3","31","9","nowhere","","  ","--"].map(text=>runMeant(text,L,K)),
           matches("dust",L).map(e=>e.key),matches("--",L).length]))""")
-    assert got[1] == ["w2", "w31", "w1", "w3"] and got[2] == 4
-    assert got[0] == ["w2", "w2", "w1", "w3", "w31", "w9", None, None, None, None]
+    assert got[1] == ["w31", "w2", "w1", "w3"] and got[2] == 4                  # "Dust" itself before "Dusty Descent"
+    assert got[0] == ["w31", "w31", "w1", "w3", "w31", "w9", None, None, None, None]
 
 
 @needs_jsc
@@ -589,12 +630,28 @@ def test_the_address_leaves_out_what_is_not_set(tmp_path):
 
 # ---------------------------------------------------------------- the page
 
+SCRIPTS = "\n".join([md.THEME_JS, rp.LOGIC_JS, rp.PAGE_JS])      # together, as on the page: they share one scope
+
+
+def names_used_twice(scripts):
+    """The names that more than one function, const or let has at the start of a line."""
+    names = re.findall(r"^(?:(?:async )?function\*?|const|let) ([\w$]+)", scripts, re.M)
+    return sorted(name for name, times in Counter(names).items() if times > 1)
+
+
 @needs_jsc
 def test_scripts_have_no_syntax_errors(tmp_path):
-    # Together, as on the page: a name that is used twice is an error.
-    (tmp_path / "s.js").write_text("\n".join([md.THEME_JS, rp.LOGIC_JS, rp.PAGE_JS]))
+    (tmp_path / "s.js").write_text(SCRIPTS)
     done = subprocess.run([JSC, "-e", f'checkSyntax("{tmp_path / "s.js"}")'], capture_output=True, text=True)
     assert done.returncode == 0, done.stdout
+
+
+def test_no_name_is_used_twice():
+    """The engine refuses a const or let that is used twice, but of two functions of one name it takes the later one."""
+    assert names_used_twice(SCRIPTS) == []
+    more = ["function percent(share) {}", "async function show() {}", "const LIFT_M = 5;", "let view = null;", "let LIFT_M = 6;"]
+    assert names_used_twice("\n".join([SCRIPTS, *more])) == ["LIFT_M", "percent", "show", "view"]
+    assert names_used_twice("function a() {\n  const b = 1;\n}\nfunction c() {\n  const b = 2;\n}") == []     # not in one scope
 
 
 COLORS = {"classes": md.GROUND_CLASS_COLORS, "differences": md.DIFFERENCE_COLORS, "bands": md.BAND_COLORS,
@@ -632,6 +689,14 @@ def test_the_page_has_the_panel_and_its_notes():
         assert words in html
     assert ("Harder (higher) = the most probable class of the model is above the official rating; easier (lower) = below it. "
             "Within 1 and within 2 include the runs rated the same.") in re.sub(r"\s+", " ", html)
+
+
+def test_the_page_holds_no_control_character_and_the_sorted_column_an_arrow():
+    """A backslash that Python took for its own once left such a character in the style."""
+    html = html_of(quick=True)
+    assert sorted({character for character in html if character < " "} - {"\n", "\t"}) == []
+    assert r'[aria-sort="ascending"] button::after { content: " \25B2"; }' in html              # the browser makes them of these
+    assert r'[aria-sort="descending"] button::after { content: " \25BC"; }' in html
 
 
 def test_the_style_of_the_panel_and_the_view():
@@ -918,6 +983,27 @@ def test_return_in_the_run_field_takes_the_first_row(tmp_path):
 
 
 @needs_jsc
+def test_return_in_the_resort_field_takes_the_first_row(tmp_path):
+    """Unless the arrow keys marked another one. Without a match, or without a letter or a digit, nothing changes."""
+    seen = visit(tmp_path, """
+        const list = TAGS["resort-list"], look = () => tell({ rows: list.children.map(tag => tag.text), hidden: list.hidden,
+          loaded: LOADED.length, saved: SAVED.length });
+        const write = text => { TAGS.resort.focus(); TAGS.resort.value = text; TAGS.resort.fire("input"); };
+        const key = async key => { TAGS.resort.fire("keydown", { key }); await wait(); };
+        look(); for (const text of ["", "--", "nowhere"]) { write(text); await key("Enter"); look(); }
+        write("o"); look(); await key("Enter"); look(); TAGS.resort.blur();
+        write("o"); await key("ArrowUp"); await key("Enter"); look();""", "#run=w2")
+    before, empty, wordless, nothing, typed, first, last = seen
+    for unchanged in (empty, wordless, nothing):
+        assert unchanged["hash"] == before["hash"] == "#resort=w1&run=w2&model=2" and unchanged["hidden"] is False
+        assert (unchanged["loaded"], unchanged["saved"], unchanged["run"]) == (1, before["saved"], "Shaft, expert [w2]")
+    assert len(empty["rows"]) == len(wordless["rows"]) == 3 and nothing["rows"] == ["Nothing matches"]
+    assert typed["rows"] == ["Beta, CO", "Broken, CO"] and typed["hash"] == before["hash"]          # typing alone chooses nothing
+    assert first["resort"] == "Beta, CO" and first["hash"] == "#resort=w8&model=2" and first["hidden"] is True
+    assert "resorts/w9.js" in last["message"] and last["resort"] == "Beta, CO"      # the marked row: its file does not exist
+
+
+@needs_jsc
 def test_emptying_the_run_field_clears_the_choice(tmp_path):
     """At once, and the list stays open for the next search. An empty Resort field changes nothing: there is always a resort."""
     seen = visit(tmp_path, """
@@ -940,13 +1026,11 @@ def test_emptying_the_run_field_clears_the_choice(tmp_path):
 @needs_jsc
 def test_what_goes_wrong_is_said_and_the_view_stays(tmp_path):
     seen = visit(tmp_path, """
-        tell(); await type("resort", "broken"); tell({ list: TAGS["resort-list"].hidden }); await type("run", "xyz"); tell();
-        await type("resort", "o"); tell({ list: TAGS["resort-list"].hidden });""", "#run=w77&resort=nonsense")
+        tell(); await type("resort", "broken"); tell(); await type("run", "xyz"); tell();""", "#run=w77&resort=nonsense")
     assert "w77" in seen[0]["message"] and "No resort holds" in seen[0]["message"] and seen[0]["hash"] == "#resort=w1&model=2"
     assert "resorts/w9.js" in seen[1]["message"] and seen[1]["resort"] == "Alpha, UT" and seen[1]["hash"] == seen[0]["hash"]
     assert seen[1]["names"] == seen[0]["names"]
     assert seen[2]["hash"] == seen[0]["hash"]
-    assert seen[3]["list"] is False and seen[3]["hash"] == seen[0]["hash"]      # Beta, CO and Broken, CO: the list stays open
 
 
 @needs_jsc

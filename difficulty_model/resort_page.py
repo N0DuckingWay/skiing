@@ -34,7 +34,8 @@ const ROOM_M = [5, 15];                         // free height below and above e
 const LIGHT = [-0.5, 0.5, Math.SQRT1_2];        // towards the light: from the north-west, 45 degrees high (east, north, up)
 const REACH_PX = 12;                            // a line this close to the pointer is the one meant
 const CLOSE = 1.6, CLOSEST = 0.25;              // distance of the camera from a run: times its size, and at least this
-const MIN_LOOK = 0.02;                          // nearer to its centre the camera has no direction; the wheel can bring it there
+const MIN_LOOK = 0.02;                          // nearer to its centre, or below it, the camera gives no direction (lookFrom);
+                                                // the wheel stops at 0.01, and the eye can then lie below the centre
 const BARS_M = [200, 500, 1000, 2000];          // lengths of the scale bar
 const AT_FIRST = { resort: null, run: null, model: null, mode: "diff", only: 0, cls: null, x: 1 };     // without an address
 const CHOICES = { model: [1, 2, 3], mode: ["diff", "official", "model"], only: [0, 1], cls: [0, 1, 2, 3],
@@ -327,8 +328,9 @@ function figureRows(run, figures, ranges) {
       row.value = `${Math.round(100 * value)}%`;
       row.label = `${RANKS[column]}: steeper than ${row.value} of the ${howMany(around)} in and around this resort`;
     }
-    const usual = column === "dem_res_m" ? null : ranges[column];       // the spacing says nothing about a run
-    if (!usual || value === null) return row;
+    const stored = column === "dem_res_m" ? null : ranges[column];      // the spacing says nothing about a run
+    if (!stored || value === null) return row;
+    const usual = stored.map(range => range.includes(null) ? null : range);     // [null, null]: a class without runs
     const ends = usual.filter(Boolean).flat().concat(value, 0), low = Math.min(...ends), wide = Math.max(...ends) - low;
     if (!wide) return row;
     const place = at => 100 * (at - low) / wide;
@@ -463,8 +465,8 @@ const home = () => ({ eye: { x: 0.2, y: -1.5, z: 1.3 }, center: { x: 0, y: 0, z:
 const lengthOf = by => Math.hypot(by.x, by.y, by.z);
 const asLong = (by, length) => everyAxis(axis => by[axis] * length / lengthOf(by));     // the same direction, another length
 
-// The way from the centre of a camera to its eye. Of one that sits on its centre, or looks up from below it, only the distance
-// counts, and at least MIN_LOOK: its direction is that of home(). Otherwise the next run would be seen from under the ground.
+// The way from the centre of a camera to its eye. Of an eye nearer than MIN_LOOK, or below the centre, only the distance counts,
+// and at least MIN_LOOK: its direction is that of home(). Otherwise the next run could be seen from under the ground.
 function lookFrom(camera) {
   const way = own => everyAxis(axis => own.eye[axis] - own.center[axis]), now = way(camera), far = lengthOf(now);
   return far >= MIN_LOOK && now.z >= 0 ? now : asLong(way(home()), Math.max(far, MIN_LOOK));
@@ -546,12 +548,15 @@ const wordsOf = text => plain(text).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 
 function matches(text, items) {
   const wanted = wordsOf(text), start = wanted.join(" ");
-  const rank = item => {                        // 0 starts with the text, 1 has its words, 2 has them inside others, 3 lacks one
+  const nameOf = item => wordsOf(item.label.split(",")[0]).join(" ");
+  // 0: its name is the text, 1: it starts with the text, 2: it has its words, 3: it has them inside other words, 4: it lacks one
+  const rank = item => {
     const words = wordsOf(item.words ?? item.label), whole = words.join(" ");
-    if (whole.startsWith(start)) return 0;
-    return wanted.every(word => words.includes(word)) ? 1 : wanted.every(word => whole.includes(word)) ? 2 : 3; };
+    if (start && nameOf(item) === start) return 0;
+    if (whole.startsWith(start)) return 1;
+    return wanted.every(word => words.includes(word)) ? 2 : wanted.every(word => whole.includes(word)) ? 3 : 4; };
   const ranked = items.map(item => [rank(item), item]);
-  return [0, 1, 2].flatMap(wantedRank => ranked.filter(([own]) => own === wantedRank).map(([, item]) => item));
+  return [0, 1, 2, 3].flatMap(wantedRank => ranked.filter(([own]) => own === wantedRank).map(([, item]) => item));
 }
 
 function pick(text, items) {
@@ -561,9 +566,15 @@ function pick(text, items) {
     || only(items.filter(item => plain(item.label) === plain(typed))) || only(matches(text, items));
 }
 
-// The key of a run: an id of any resort (known.has), else a run of this resort, of several the first in the list.
+// The item that Return chooses in either box: of several the first in the list. A text without a letter or a digit, for which the
+// list has every item, means none.
+function meantItem(text, items) {
+  return wordsOf(text).length ? pick(text, items) || matches(text, items)[0] || null : null;
+}
+
+// The key of a run: an id of any resort (known.has), else a run of this resort.
 function runMeant(text, items, known) {
-  const typed = text.trim().toLowerCase(), item = pick(text, items) || (wordsOf(text).length ? matches(text, items)[0] : null);
+  const typed = text.trim().toLowerCase(), item = meantItem(text, items);
   return [typed, "w" + typed, "r" + typed].find(key => known.has(key)) || (item ? item.key : null);
 }
 
@@ -1123,7 +1134,7 @@ function combobox(name, items, meant, choose, emptied = () => {}) {
 const resorts = INDEX ? resortOrder(INDEX.resorts) : [];
 const keyOf = item => item ? item.key : null;
 const runItems = () => view ? view.items : [];
-const resortBox = combobox("resort", () => resorts, text => keyOf(pick(text, resorts)),
+const resortBox = combobox("resort", () => resorts, text => keyOf(meantItem(text, resorts)),
   key => show({ ...wanted, resort: key, run: null }));
 const runBox = combobox("run", runItems, text => runMeant(text, runItems(), holders), key => {
   plotBox.focus({ preventScroll: true });       // in the field, n and p would be letters
@@ -1284,8 +1295,8 @@ main { max-width: 1640px; margin: 0 auto; padding: 20px 24px 60px; }
 summary { cursor: pointer; margin: 0 0 8px; }
 .scroll { position: relative; max-height: 440px; overflow: auto; }
 #list-head button { padding: 0; border: 0; background: none; font-weight: 500; text-align: left; cursor: pointer; }
-#list-head [aria-sort="ascending"] button::after { content: " \25B2"; }
-#list-head [aria-sort="descending"] button::after { content: " \25BC"; }
+#list-head [aria-sort="ascending"] button::after { content: " \\25B2"; }
+#list-head [aria-sort="descending"] button::after { content: " \\25BC"; }
 #list tr { cursor: pointer; }
 #list tr:hover { background: var(--page); }
 #list tr[aria-current="true"] { background: var(--page); box-shadow: inset 4px 0 0 var(--ink); }
