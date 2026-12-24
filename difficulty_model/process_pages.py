@@ -2,14 +2,18 @@
 """Write the pages that document how the data and the difficulty model were made, one page per step.
 
 The words are in process_text.py: what a step does and why, its files, settings, checks and more. This script adds
-the numbers. It reads the records (manifests) that the other scripts left in the data folder, their code, and
-nothing else; it measures, fits and scores nothing. Writes difficulty_model_process.html to <data-dir>/model/: a
-single file that opens without a network and shows one page at a time, chosen by the address (#merge).
+the numbers. It reads the records (manifests) that the other scripts left in the data folder, some tables of the
+training, the code, and nothing else; it measures, fits and scores nothing. Writes difficulty_model_process.html
+to <data-dir>/model/: a single file that opens without a network and shows one page at a time, chosen by the
+address (#merge).
 
 Where a number comes from:
     record      what a script noted when it made the data. It comes first, because the pages describe the data.
     code        what the constant holds today, for whatever the record does not hold. Such a value is marked. When
                 the record and the code differ, the page shows the first and mentions the second.
+    hash        of the settings in model_config.py the records hold only a hash. While that is the same, the values of
+                today are those that were used, and count as recorded. When it differs, a note above the settings of
+                the step says so (settings_unchanged).
 
 The pages also say when a script was changed after it made the data (script_state), and when a text was not compared
 with its script since the script changed (stale_texts).
@@ -60,10 +64,13 @@ MAX_PAGE_MB = 4                         # a page bigger than this is not written
 FOLDERS = tuple(Path(__file__).resolve().parents[1] / name for name in ("difficulty_model", "osm_data"))      # of the scripts
 DATASET_STEMS = {"difficulty_dataset", "run_sample_features", "difficulty_model_data", "difficulty_cleaning",
                  "difficulty_cleaning_review"}      # files in model/ that a quick run does not make anew
-MORE_RECORDS = ("model/candidates.json", "model/development.json", "model/metrics.json")    # read besides those of the steps
-TABLE_FILES = ("model/selection_log.csv", "model/variable_analysis.csv", "model/cv_results.csv")      # read as tables
-TIMES_FROM = {"model/feature_spec.json": "model/development.json",      # record without a time -> that of the training behind it
-              "model/candidates.json": "model/development.json"}
+CANDIDATES, TRAINING, LISTS = "model/candidates.json", "model/development.json", "model/feature_spec.json"
+SELECTION_LOG, ANALYSIS, FITS = "model/selection_log.csv", "model/variable_analysis.csv", "model/cv_results.csv"
+MORE_RECORDS = (CANDIDATES, TRAINING, "model/metrics.json")     # read besides those of the steps
+TABLE_FILES = (SELECTION_LOG, ANALYSIS, FITS)                   # read as tables
+TIMES_FROM = {LISTS: TRAINING, CANDIDATES: TRAINING}            # record without a time -> that of the training behind it
+QUICK_SKIPS = {"spline/linear"}         # stages of the selection that a quick run leaves out, as "stage/list"
+GATE_FORMATS = {"better than the slope rule": "change", "no sign of leakage": "share"}      # gate -> how its figures are written
 RULES_MODULES = {"merge_features", "elevation", "run_features"}     # their rules() lists the settings as the record holds them
 PLACEHOLDER = re.compile(r"\{(len\()?([\w-]+(?:\.[\w-]+)*)(\))?\}")     # what fill can fill in
 LEFT_OVER = re.compile(r"\{[^{}<]*\}?|\}")     # any brace on a finished page: a placeholder that fill left, or half of one
@@ -253,7 +260,8 @@ def format_value(value: object) -> str:
         value: Anything that JSON can hold.
 
     Returns:
-        12.0 as "12", 39147 as "39,147", a time without its seconds, lists with commas, a missing value as a dash.
+        12.0 as "12", 39147 as "39,147", a time without its seconds, lists with commas, a missing value as a dash. The
+        entries of a dict that holds lists or dicts are separated by semicolons.
     """
     if value is None or isinstance(value, float) and math.isnan(value):
         return md.DASH
@@ -264,7 +272,8 @@ def format_value(value: object) -> str:
     if isinstance(value, numbers.Real):
         return f"{value:,.0f}" if abs(value) >= 1e5 or value == int(value) else f"{value:,.6g}"
     if isinstance(value, dict):
-        return ", ".join(f"{name}: {format_value(entry)}" for name, entry in value.items())
+        between = "; " if any(isinstance(entry, dict | list | tuple) for entry in value.values()) else ", "
+        return between.join(f"{name}: {format_value(entry)}" for name, entry in value.items())
     if isinstance(value, list | tuple):
         return ", ".join(map(format_value, value))
     return format_time(value) if re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d", str(value)) else str(value)
@@ -302,6 +311,30 @@ def value_today(setting: pt.Setting) -> object:
     return as_json(getattr(module, setting.label))
 
 
+def settings_unchanged(step: pt.Step, records: dict) -> bool | None:
+    """Whether model_config.py still has the settings that the data of a step was made with.
+
+    Args:
+        step: The step. A step of the dataset has a record of its own. All others go by the frozen candidates.
+        records: What load_records read.
+
+    Returns:
+        True or False, or None when no record tells.
+    """
+    if not of_dataset(step):
+        stored = look_up(records.get(CANDIDATES, {}), "config_hash")
+    else:
+        stored = look_up(records.get(step.manifest, {}), "rules.config_hash")
+        if stored is MISSING and scripts_unchanged(step.manifest, records):     # its hash covers the settings too
+            return True
+    return None if stored is MISSING else stored == mc.config_hash()
+
+
+def of_dataset(step: pt.Step) -> bool:
+    """Whether the record of a step is one of the dataset, which is made before any training."""
+    return step.manifest is not None and Path(step.manifest).stem in DATASET_STEMS
+
+
 def settings_rows(step: pt.Step, records: dict) -> list[dict]:
     """The settings of a step: what the data was made with, and what the code says today.
 
@@ -311,17 +344,19 @@ def settings_rows(step: pt.Step, records: dict) -> list[dict]:
 
     Returns:
         One dict per setting: name; value (as JSON holds it); meaning (the comment beside the constant, or ""); source
-        ("manifest" when the record holds the value, "code" when only the code does); code_now (today's value when it
-        differs from the recorded one, else None).
+        ("manifest" when the record holds the value, or for model_config.py the unchanged hash of all settings; "code"
+        when only the code knows it; "" when neither does); code_now (today's value when it differs from the recorded
+        one, else None).
     """
-    rows = []
+    rows, unchanged = [], settings_unchanged(step, records)
     for setting in step.settings:
         value, now = recorded(step, setting, records), value_today(setting)
+        known = value is not MISSING or bool(unchanged) and setting.module == "model_config"
         rows.append({
             "name": setting.label,
             "value": next((found for found in (value, now) if found is not MISSING), pt.WORDS["not_recorded"]),
             "meaning": constant_notes(module_of(setting.module).__file__).get(setting.label, "") if setting.module else "",
-            "source": "code" if value is MISSING and now is not MISSING else "manifest",
+            "source": "manifest" if known else "" if now is MISSING else "code",
             "code_now": now if MISSING not in (value, now) and value != now else None})
     return rows
 
@@ -334,13 +369,14 @@ def fact_rows(step: pt.Step, records: dict) -> list[dict]:
         records: What load_records read.
 
     Returns:
-        One dict per fact: label, and value as text ("not recorded" when the record has none).
+        One dict per fact: label, and value as text ("not recorded" when the record has none). The name of the place in
+        the record says whether the value is a size in bytes or a share.
     """
+    written = {"bytes": human_size, "share": md.FORMATS["share"]}
     rows = []
     for label, path in step.facts:
-        value = look_up(records.get(step.manifest, {}), path)
-        text = human_size(value) if path.endswith("bytes") and value is not MISSING else format_value(value)
-        rows.append({"label": label, "value": pt.WORDS["not_recorded"] if value is MISSING else text})
+        value, how = look_up(records.get(step.manifest, {}), path), written.get(path.rpartition("_")[2], format_value)
+        rows.append({"label": label, "value": pt.WORDS["not_recorded"] if value is MISSING else how(value)})
     return rows
 
 
@@ -446,6 +482,24 @@ COMPARISONS: dict[str, tuple[str, Callable[[dict], str]]] = {  # record -> (wher
 }
 
 
+def scripts_unchanged(path: str | None, records: dict) -> bool | None:
+    """Whether the scripts behind a record are still those that made it.
+
+    Args:
+        path: Path of the record, as the steps name it, or None.
+        records: What load_records read.
+
+    Returns:
+        True or False, or None when that can't be told: the record is missing, or holds no hash that can be worked out
+        again without the data.
+    """
+    if path not in COMPARISONS or path not in records:
+        return None
+    place, today = COMPARISONS[path]
+    stored = look_up(records[path], place)
+    return None if stored is MISSING else stored == today(records[path])
+
+
 def script_state(step: pt.Step, records: dict) -> str:
     """Say whether the scripts of a step are still those that made the data.
 
@@ -454,19 +508,13 @@ def script_state(step: pt.Step, records: dict) -> str:
         records: What load_records read.
 
     Returns:
-        A sentence of pt.WORDS: the same, changed since, or not compared (the record is missing, or holds no hash that
-        can be worked out again without the data). "" for a step without scripts.
+        A sentence of pt.WORDS: the same, changed since, or not compared (scripts_unchanged). "" for a step without
+        scripts.
     """
     if not step.scripts:
         return ""
-    path = step.compared or step.manifest
-    if path not in COMPARISONS or path not in records:
-        return pt.WORDS["script_not_compared"]
-    place, today = COMPARISONS[path]
-    stored = look_up(records[path], place)
-    if stored is MISSING:
-        return pt.WORDS["script_not_compared"]
-    return pt.WORDS["script_same" if stored == today(records[path]) else "script_changed"]
+    same = scripts_unchanged(step.compared or step.manifest, records)
+    return pt.WORDS["script_not_compared" if same is None else "script_same" if same else "script_changed"]
 
 
 def run_time(step: pt.Step, records: dict) -> str:
@@ -551,14 +599,19 @@ def share_cell(percent: float) -> Markup:
     return Markup("{:.1f}%" + bar).format(percent, min(max(percent, 0), 100))
 
 
+def said(name: str, /, **slots: str) -> Markup:
+    """A text of pt.WORDS with its slots filled in."""
+    return escape(pt.WORDS[name].format(**slots))
+
+
 def table(title: str, columns: list[tuple[str, str]], rows: list[tuple], note: str = "", level: int = 4) -> Markup:
     """Make a table.
 
     Args:
-        title: Name of its title in pt.WORDS, or "" for none.
+        title: Name of its title in pt.WORDS, or "" for none. A Markup is the title itself.
         columns: Per column the name of its head in pt.WORDS and what it holds: "text", "number" or "share" (in percent).
         rows: The values, in the order of the columns. None is shown as a dash.
-        note: Name of the sentence below the title in pt.WORDS, or "" for none.
+        note: Name of the sentence below the title in pt.WORDS, or "" for none. A Markup is the sentence itself.
         level: Level of the heading: 4 below the heading of a part of the page, 3 where the table is a part of its own.
 
     Returns:
@@ -569,11 +622,14 @@ def table(title: str, columns: list[tuple[str, str]], rows: list[tuple], note: s
             return share_cell(value)
         return value if isinstance(value, Markup) else format_value(value)
 
+    def words(name: str) -> str:
+        return name if isinstance(name, Markup) or not name else pt.WORDS[name]
+
     if not rows:
         return Markup("")
     cells = [[(kind, shown(value, kind)) for (_, kind), value in zip(columns, row, strict=True)] for row in rows]
-    return Markup(TABLE.render(title=pt.WORDS[title] if title else "", note=pt.WORDS[note] if note else "", level=level,
-                               columns=[(pt.WORDS[head], kind) for head, kind in columns], rows=cells))
+    return Markup(TABLE.render(title=words(title), note=words(note), level=level, rows=cells,
+                               columns=[(pt.WORDS[head], kind) for head, kind in columns]))
 
 
 def words_for(group: str) -> dict[str, str]:
@@ -698,9 +754,310 @@ def database_tables(step: pt.Step, records: dict) -> Markup:
             + table("matching_title", [("col_rule", "text"), ("col_means", "text")], matching, "matching_note", level=3))
 
 
+def ratings_table(step: pt.Step, records: dict) -> Markup:
+    """What each rating in OSM becomes, with the runs that have it."""
+    found = look_up(records.get(step.manifest, {}), "rows_by_raw_label")
+    counts = found if isinstance(found, dict) else None
+    plain = [*mc.TARGET_MAP, *mc.SCORE_ONLY_LABELS]
+    others = {name: mc.normalize_label(name)[1] for name in counts or {} if name not in plain and name != build_dataset.NO_LABEL}
+    empty, unknown = ([name for name, reading in others.items() if reading == wanted] for wanted in ("unlabelled", "unknown"))
+    repaired = [name for name in others if name not in (*empty, *unknown)]
+
+    def runs(*names: str) -> int | str:
+        return pt.WORDS["not_recorded"] if counts is None else sum(counts.get(name, 0) for name in names)
+
+    rows = [(code(rating), mc.CLASS_NAMES[number], runs(rating)) for rating, number in mc.TARGET_MAP.items()]
+    rows += [(code(rating), pt.WORDS["no_class"], runs(rating)) for rating in mc.SCORE_ONLY_LABELS]
+    rows += [(pt.WORDS["no_rating"], pt.WORDS["no_class"], runs(build_dataset.NO_LABEL, *empty)),
+             (pt.WORDS["other_spellings"], pt.WORDS["put_right"], runs(*repaired))]
+    if unknown:
+        rows.append((pt.WORDS["unknown_ratings"], pt.WORDS["class_unknown"], runs(*unknown)))
+    return table("ratings_title", [("col_rating", "text"), ("col_class", "text"), ("col_runs", "number")], rows, "ratings_note")
+
+
+def predictor_tables(step: pt.Step, records: dict) -> Markup:
+    """Every predictor by block: what it measures, how often it is missing, and which models use it."""
+    lists, analysis = records.get(LISTS), records.get(ANALYSIS)
+    gaps = {} if analysis is None else dict(zip(analysis["variable"], analysis["missing_pct"]))
+
+    def missing(name: str) -> str:
+        if name in gaps:
+            return md.FORMATS["percent"](gaps[name])
+        return pt.WORDS["not_recorded" if analysis is None and name in mc.ALLOWLIST else "not_analysed"]
+
+    def used_by(name: str) -> str:
+        if name not in mc.ALLOWLIST:
+            return pt.WORDS["never_used"]
+        if lists is None:
+            return pt.WORDS["not_recorded"]
+        users = [baseline for baseline, column in mc.BASELINE_COLUMNS.items() if column == name]
+        users += [family for family, which in mc.FAMILY_LISTS.items() if name in columns_of(lists, which)]
+        return ", ".join(users) or pt.WORDS["used_by_none"]
+
+    head = Markup('<h3>{}</h3>\n<p class="small">{}</p>\n').format(pt.WORDS["predictors_title"], pt.WORDS["predictors_note"])
+    columns = [("col_predictor", "text"), ("col_defined", "text"), ("col_missing", "number"), ("col_used", "text")]
+    return head + Markup("").join(
+        table(escape(md.block_text(block)), columns,
+              [(code(name), fill(pt.PREDICTORS[name], step, records), missing(name), used_by(name)) for name in names],
+              said(f"block:{block}")) for block, names in mc.BLOCKS.items())
+
+
+def columns_of(lists: dict, name: str) -> list[str]:
+    """The predictors of one list of feature_spec.json; none when the file lacks the list."""
+    found = look_up(lists, f"{name}.columns")
+    return found if isinstance(found, list) else []
+
+
+def dataset_tables(step: pt.Step, records: dict) -> Markup:
+    """From rating to class, the runs without a tag, and every predictor."""
+    untagged, total = part_of(step, records, "untagged_counts"), look_up(records.get(step.manifest, {}), "rows")
+    tags = [(code(name), untagged.get(name, pt.WORDS["not_recorded"]),
+             share_of(untagged.get(name), None if total is MISSING else total)) for name in mc.BLOCKS["F"]]
+    return (ratings_table(step, records)
+            + table("untagged_title", [("col_predictor", "text"), ("col_untagged", "number"), ("col_share", "share")], tags,
+                    "untagged_note")
+            + predictor_tables(step, records))
+
+
+def cleaning_tables(step: pt.Step, records: dict) -> Markup:
+    """What became of the runs, by status, rule, flag and class."""
+    cleaner, unknown = module_of("clean_dataset"), pt.WORDS["not_recorded"]
+    states = words_for("status")
+    statuses = [(code(status), states.get(status, ""), n)
+                for status, n in counts_of(step, records, "status_counts", cleaner.STATUSES).items()]
+    funnel = {row["rule"]: row for row in part_of(step, records, "funnel")}
+    done, rules = words_for("done"), []
+    for rule in dict.fromkeys([*cleaner.RULES, *funnel]):
+        action, what = cleaner.RULES.get(rule, ("", ""))
+        row = {"action": action, "what": what, "n": unknown, "n_left": unknown} | funnel.get(rule, {})
+        rules.append((code(rule), row["what"], row["n"], row["n_left"], done.get(row["action"], row["action"])))
+    doubts = words_for("doubt")
+    flags = [(code(flag), fill(doubts.get(flag, ""), step, records), cleaner.FLAGS.get(flag, ""), n)
+             for flag, n in counts_of(step, records, "flag_counts", cleaner.FLAGS).items()]
+    dropped = part_of(step, records, "dropped_share_by_class")
+    names = {"unlabelled": pt.WORDS["no_rating"], "unknown": pt.WORDS["unknown_ratings"]}
+    shares = [(names.get(name, name), share_of(dropped.get(name), 1)) for name in dict.fromkeys([*mc.CLASS_NAMES, *dropped])]
+    return (table("statuses_title", [("col_status", "text"), ("col_means", "text"), ("col_runs", "number")], statuses)
+            + table("rules_title", [("col_rule", "text"), ("col_means", "text"), ("col_runs", "number"), ("col_left", "number"),
+                                    ("col_done", "text")], rules, "rules_note")
+            + table("doubts_title", [("col_flag", "text"), ("col_means", "text"), ("col_rule", "text"), ("col_runs", "number")],
+                    flags, "doubts_note")
+            + table("dropped_title", [("col_class", "text"), ("col_dropped_share", "share")], shares, "dropped_note"))
+
+
+def splits_tables(step: pt.Step, records: dict) -> Markup:
+    """The two test sets, the development runs and their folds: sizes, classes, seeds and largest groups."""
+    sizes, folds, classes, seeds, largest = (part_of(step, records, f"splits.{name}") for name in
+                                             ("rows_by_split", "fold_sizes", "class_shares", "seeds", "largest_groups"))
+    class_columns = [(f"col_{name}", "share") for name in mc.CLASS_NAMES]
+
+    def shares(own: dict) -> list[float | None]:
+        return [share_of(own.get(name), 1) for name in mc.CLASS_NAMES]
+
+    words, repeats = words_for("split"), {f"r{i}": (i, seed) for i, seed in enumerate(mc.CV_SEEDS, start=1)}
+    total = sum(sizes.values()) if sizes else None
+    parts = [(code(name), words.get(name, ""), sizes.get(name), share_of(sizes.get(name), total),
+              *shares(classes.get(name, {}) if classes else {})) for name in dict.fromkeys([*words, *sizes])]
+    fold_rows = [(repeat, fold, size, *shares(own)) for name, (repeat, _) in repeats.items() if name in folds and name in classes
+                 for fold, (size, own) in enumerate(zip(folds[name], classes[name]))]
+    drawn = [(pt.WORDS["seed_test"], str(mc.SEED), str(seeds.get("test", pt.WORDS["not_recorded"])))] if seeds else []
+    drawn += [(said("seed_repeat", repeat=repeat), str(first), str(seeds.get(name, pt.WORDS["not_recorded"])))
+              for name, (repeat, first) in repeats.items() if seeds]
+    groups = [(md.SPLIT_NAMES.get(name, name), group.get("group_id"), group.get("rows"), share_of(group.get("share"), 1))
+              for name in dict.fromkeys([*words, *largest]) if name in largest for group in largest[name]]
+    return (table("splits_title", [("col_part", "text"), ("col_means", "text"), ("col_runs", "number"), ("col_share", "share"),
+                                   *class_columns], parts, "splits_note")
+            + table("folds_title", [("col_repeat", "number"), ("col_fold", "number"), ("col_runs", "number"), *class_columns],
+                    fold_rows)
+            + table("seeds_title", [("col_draw", "text"), ("col_first_seed", "number"), ("col_seed", "number")], drawn,
+                    "seeds_note")
+            + table("groups_title", [("col_part", "text"), ("col_group", "text"), ("col_runs", "number"), ("col_share", "share")],
+                    groups, "groups_note"))
+
+
+def folds_label(records: dict, repeats: tuple[int, ...] | None = None) -> str:
+    """The folds on which a figure of the training was scored, as md.folds_text has it."""
+    return md.folds_text({"quick": bool(records.get("quick"))}, repeats)
+
+
+def score(value: float | None, form: str = "score") -> str | None:
+    """A figure of the training in one of md.FORMATS, or None when it is missing."""
+    return None if value is None or math.isnan(value) else md.FORMATS[form](value)
+
+
+def funnel_table(step: pt.Step, records: dict) -> Markup:
+    """What each stage of the selection kept and dropped, per list."""
+    log_rows, words = records.get(SELECTION_LOG), words_for("stage")
+    counts = {} if log_rows is None else {f"{stage}/{name}": own["decision"].value_counts()
+                                          for (stage, name), own in log_rows.groupby(["stage", "list"], sort=False)}
+    rows = []
+    for key in dict.fromkeys([*words, *counts]):
+        stage, _, name = key.rpartition("/")
+        if key in counts:
+            numbers = [int(counts[key].get(decision, 0)) for decision in ("kept", "dropped")]
+        elif log_rows is None:
+            numbers = [pt.WORDS["not_recorded"]] * 2
+        else:
+            numbers = [pt.WORDS["skipped"] if records.get("quick") and key in QUICK_SKIPS else None] * 2
+        rows.append((stage, name, *numbers, fill(words.get(key, ""), step, records)))
+    return table("funnel_title", [("col_stage", "text"), ("col_list", "text"), ("col_kept", "number"), ("col_dropped", "number"),
+                                  ("col_threshold", "text")], rows, "funnel_note")
+
+
+def selection_tables(step: pt.Step, records: dict) -> Markup:
+    """The stages of the selection, what each block of predictors is worth, and the finished lists."""
+    def joins(row: dict) -> str | None:
+        if row["block"] in mc.OPTIONAL_BLOCKS:
+            return pt.WORDS["joins" if row["joins"] else "joins_not"]
+        return pt.WORDS["joins_never"] if row["block"] in mc.DIAGNOSTIC_BLOCKS else None
+
+    blocks = [(md.block_text(row["block"]), pt.WORDS["added" if row["change"] == "added" else "taken_out"], row["n_columns"],
+               score(row["rps_before"]), score(row["rps"]), score(row["diff"], "change"), score(row["se"]), joins(row))
+              for row in records.get(TRAINING, {}).get("block_ablation", [])]
+    lists = records.get(LISTS, {})
+    finished = [(title, ", ".join(family for family, own in mc.FAMILY_LISTS.items() if own == name),
+                 len(columns_of(lists, name)) if name in lists else pt.WORDS["not_recorded"], ", ".join(columns_of(lists, name)))
+                for name, title in md.LIST_NAMES.items()]
+    return (funnel_table(step, records)
+            + table("blocks_title", [("col_block", "text"), ("col_change", "text"), ("col_n_predictors", "number"),
+                                     ("col_rps_before", "number"), ("col_rps", "number"), ("col_difference", "number"),
+                                     ("col_se", "number"), ("col_result", "text")], blocks,
+                    said("blocks_note", folds=folds_label(records, (1,))))
+            + table("lists_title", [("col_list", "text"), ("col_used", "text"), ("col_n_predictors", "number"),
+                                    ("col_names", "text")], finished))
+
+
+def transforms_tables(step: pt.Step, records: dict) -> Markup:
+    """How each predictor of each list is prepared, and why."""
+    lists, analysis, html = records.get(LISTS, {}), records.get(ANALYSIS), Markup("")
+    facts = {} if analysis is None else {row["variable"]: row for _, row in analysis.iterrows()}
+
+    def why(name: str, variable: str) -> str:
+        try:
+            return md.why_text(variable, lists[name], facts.get(variable))
+        except KeyError:                                    # the file of the lists is missing, or lacks a part
+            return pt.WORDS["not_recorded"]
+
+    for name, title in md.LIST_NAMES.items():
+        rows = [(code(row["variable"]), row["steps"], row.get("lower_cap"), row.get("upper_cap"), why(name, row["variable"]))
+                for row in part_of(step, records, "transforms") if row["list"] == name]
+        html += table(escape(title[:1].upper() + title[1:]), [("col_predictor", "text"), ("col_steps", "text"),
+                                                              ("col_lower_cap", "number"), ("col_upper_cap", "number"),
+                                                              ("col_why", "text")], rows, f"prepared:{name}")
+    return html
+
+
+def models_tables(step: pt.Step, records: dict) -> Markup:
+    """The baselines and families in words, and the settings that were tried."""
+    fits, words = records.get(FITS), words_for("family")
+
+    def tried(family: str) -> int | str:
+        return pt.WORDS["not_recorded"] if fits is None else fits.loc[fits["family"] == family, "setting_id"].nunique()
+
+    def uses(family: str) -> Markup | str | None:
+        column = mc.BASELINE_COLUMNS.get(family)
+        return code(column) if column else md.LIST_NAMES[mc.FAMILY_LISTS[family]] if family in mc.FAMILY_LISTS else None
+
+    families = [(family, md.FAMILIES[family], fill(text, step, records), uses(family)) for family, text in words.items()]
+    settings = [(family, md.FAMILIES[family], md.space_text(mc.SEARCH_SPACES.get(family, {})), mc.SEARCH_BUDGETS.get(family),
+                 tried(family)) for family in words]
+    return (table("families_title", [("col_family", "text"), ("col_name", "text"), ("col_how", "text"), ("col_uses", "text")],
+                  families, level=3)
+            + table("tried_title", [("col_family", "text"), ("col_name", "text"), ("col_space", "text"), ("col_budget", "number"),
+                                    ("col_tried", "number")], settings, fill(pt.WORDS["tried_note"], step, records), level=3))
+
+
+def tuning_tables(step: pt.Step, records: dict) -> Markup:
+    """The stages of the training, how often each model was fitted, and which of two settings is the simpler one."""
+    second = md.scored_repeats({"quick": bool(records.get("quick"))})[:1]
+    folds = {"first": folds_label(records, (1,)), "final": folds_label(records), "second": folds_label(records, second)}
+    stages = [(int(number), fill(text, step, records), said(f"folds:{number}", **folds))
+              for number, text in words_for("train").items()]
+    fits, counts = records.get(FITS), []
+    for family in words_for("family"):
+        numbers = [pt.WORDS["not_recorded"]] * 3
+        if fits is not None:
+            own = fits[fits["family"] == family]
+            numbers = [*(int((own["stage"] == stage).sum()) for stage in ("tune", "final")), int(own["not_converged"].sum())]
+        counts.append((family, md.FAMILIES[family], *numbers))
+    order = [(family, md.FAMILIES[family], "; ".join(said("smaller" if sign > 0 else "larger", name=name)
+                                                     for name, sign in signs.items()) or pt.WORDS["nothing_to_tune"])
+             for family, signs in mc.COMPLEXITY.items()]
+    return (table("stages_title", [("col_number", "number"), ("col_done", "text"), ("col_folds", "text")], stages, "stages_note")
+            + table("fits_title", [("col_family", "text"), ("col_name", "text"), ("col_tuning_fits", "number"),
+                                   ("col_final_fits", "number"), ("col_unsettled", "number")], counts)
+            + table("order_title", [("col_family", "text"), ("col_name", "text"), ("col_simpler", "text")], order, "order_note"))
+
+
+def candidates_of(records: dict) -> dict[int, dict]:
+    """The frozen candidates by slot, each with "title" added, its name on the page: "1: F1 ordered logit"."""
+    return {candidate["slot"]: candidate | {"title": f"{candidate['slot']}: {candidate['family']} "
+                                                     f"{md.FAMILIES[candidate['family']]}"}
+            for candidate in records.get(CANDIDATES, {}).get("candidates", [])}
+
+
+def recommendation_table(records: dict) -> Markup:
+    """How far each candidate is from the best of them, the simplest first."""
+    training = records.get(TRAINING, {})
+    scores = {row["family"]: row["rps"] for row in training.get("leaderboard", []) if row.get("rps") is not None}
+    gaps = {(row["a"], row["b"]): row for row in training.get("pair_diff", [])}
+    ranked = sorted((own for own in candidates_of(records).values() if own["family"] in scores),
+                    key=lambda own: mc.FAMILY_SIMPLICITY.index(own["family"]))
+    best = min(ranked, key=lambda own: scores[own["family"]], default=None)
+    rows = []
+    for own in ranked:
+        gap = {"diff": 0.0, "se": 0.0} if own is best else gaps.get((own["family"], best["family"]), {"diff": None, "se": None})
+        within = None if gap["se"] is None else gap["diff"] <= gap["se"]
+        rows.append((own["title"], score(scores[own["family"]]), score(gap["diff"], "change"), score(gap["se"]), within))
+    return table("recommended_title", [("col_candidate", "text"), ("col_rps", "number"), ("col_to_best", "number"),
+                                       ("col_se", "number"), ("col_within", "text")], rows,
+                 said("recommended_note", folds=folds_label(records)))
+
+
+def candidates_tables(step: pt.Step, records: dict) -> Markup:
+    """The frozen candidates, why one is recommended, and the gates."""
+    frozen, words = candidates_of(records), words_for("gate")
+    chosen = [(own["title"], md.params_text(own["params"]), own["n_trees"], own["temperature"], own["reason"],
+               slot == records[CANDIDATES].get("recommended")) for slot, own in frozen.items()]
+    gates = []
+    for row in records.get(TRAINING, {}).get("gates", {}).get("checks", []):
+        form = GATE_FORMATS.get(row["gate"], "number")
+        result = said("passed" if row["passed"] else "failed_because", message=row["message"])
+        gates.append((frozen.get(row["slot"], {}).get("title", row["family"]), row["gate"],
+                      fill(words.get(row["gate"], ""), step, records), score(row["value"], form), score(row["limit"], form),
+                      result))
+    return (table("candidates_title", [("col_candidate", "text"), ("col_params", "text"), ("col_trees", "number"),
+                                       ("col_temperature", "number"), ("col_reason", "text"), ("col_recommended", "text")],
+                  chosen)
+            + recommendation_table(records)
+            + table("gates_title", [("col_candidate", "text"), ("col_gate", "text"), ("col_means", "text"),
+                                    ("col_value", "number"), ("col_limit", "number"), ("col_result", "text")], gates,
+                    said("gates_note", folds=folds_label(records))))
+
+
+def calibration_tables(step: pt.Step, records: dict) -> Markup:
+    """The temperature of each candidate, and its errors before and after."""
+    temperatures, errors = [], []
+    for slot, own in candidates_of(records).items():
+        found = part_of(step, records, f"calibration.candidate_{slot}")
+        if found:
+            temperatures.append((own["title"], score(found["temperature"], "number"), found["used"]))
+            errors += [(own["title"], md.METRICS[name][0], score(before), score(found["after"][name]))
+                       for name, before in found["before"].items()]
+    second = md.scored_repeats({"quick": bool(records.get("quick"))})[:1]
+    return (table("temperatures_title", [("col_candidate", "text"), ("col_temperature", "number"), ("col_corrected", "text")],
+                  temperatures)
+            + table("errors_title", [("col_candidate", "text"), ("col_measure", "text"), ("col_error_before", "number"),
+                                     ("col_error_after", "number")], errors,
+                    said("errors_note", folds=folds_label(records, second))))
+
+
 TABLES: dict[str, Callable[[pt.Step, dict], Markup]] = {  # step -> the tables of its page beyond the parts that every page has
     "overview": chain_table, "download": regions_table, "filter": layers_table, "clean": clean_tables, "merge": merge_tables,
-    "dem": sources_table, "elevation": elevation_tables, "surroundings": surroundings_tables, "database": database_tables}
+    "dem": sources_table, "elevation": elevation_tables, "surroundings": surroundings_tables, "database": database_tables,
+    "dataset": dataset_tables, "cleaning": cleaning_tables, "splits": splits_tables, "selection": selection_tables,
+    "transforms": transforms_tables, "models": models_tables, "tuning": tuning_tables, "candidates": candidates_tables,
+    "calibration": calibration_tables}
 
 
 # ---------------------------------------------------------------- the page of a step
@@ -735,6 +1092,9 @@ SECTION = TEMPLATES.from_string("""\
 {% endif %}
 {% if settings %}
 <h3>{{ words.head_settings }}</h3>
+{% if settings_note %}
+<p class="warn">{{ settings_note }}</p>
+{% endif %}
 {{ settings }}
 {% endif %}
 {% if step.manifest %}
@@ -752,6 +1112,8 @@ SECTION = TEMPLATES.from_string("""\
 {% else %}
 <p>{{ words.no_checks }}</p>
 {% endif %}
+{% endif %}
+{% if step.review or step.writes %}
 <h3>{{ words.head_review }}</h3>
 {% if review %}
 <ul>{% for file, note in review %}<li>{{ file }}: {{ note }}</li>{% endfor %}</ul>
@@ -798,10 +1160,19 @@ def settings_table(step: pt.Step, records: dict) -> Markup:
             value += Markup('<br><strong class="small">{}</strong>').format(
                 pt.WORDS["code_now"].format(value=format_value(row["code_now"])))
         meaning = pt.WORDS["same_meaning"] if row["meaning"] and row["meaning"] == before else row["meaning"]
+        meaning = re.sub(r"\bNaN\b", pt.WORDS["nan"], meaning)       # a comment is written for programmers
         before = row["meaning"]
+        source = "hash" if row["source"] == "manifest" and recorded(step, setting, records) is MISSING else row["source"]
         rows.append((code(row["name"]) if setting.module else fill(row["name"], step, records), value, meaning or "",
-                     pt.WORDS[f"from_{row['source']}"]))
+                     pt.WORDS[f"from_{source}"] if source else ""))
     return table("", [("col_setting", "text"), ("col_value", "text"), ("col_meaning", "text"), ("col_source", "text")], rows)
+
+
+def settings_note(step: pt.Step, records: dict) -> str:
+    """Say that model_config.py changed since the data of a step was made; "" when it did not, or when nobody knows."""
+    if all(setting.module != "model_config" for setting in step.settings) or settings_unchanged(step, records) is not False:
+        return ""
+    return pt.WORDS["settings_changed_data" if of_dataset(step) else "settings_changed"]
 
 
 def files_table(entries: tuple[tuple[str, str], ...], step: pt.Step, records: dict) -> Markup:
@@ -868,7 +1239,8 @@ def step_html(step: pt.Step, records: dict) -> str:
         "state": [run_time(step, records), changed], "warnings": warnings, "missing": missing,
         "what": filled(step.what), "why": filled(step.why),
         "reads": files_table(step.reads, step, records), "writes": files_table(step.writes, step, records),
-        "settings": settings_table(step, records), "facts": table("", [("col_fact", "text"), ("col_value", "number")], facts),
+        "settings_note": settings_note(step, records), "settings": settings_table(step, records),
+        "facts": table("", [("col_fact", "text"), ("col_value", "number")], facts),
         "tables": TABLES[step.key](step, records) if step.key in TABLES else Markup(""),
         "checks": [filled(check) for check in step.checks], "review": review_lines(step, records),
         "more": [(heading, filled(text)) for heading, text in step.more],
@@ -973,7 +1345,7 @@ PAGE = TEMPLATES.from_string("""\
 {{ top_bar }}
 <div class="layout">
 <nav class="steps">
-<ol>
+<ol aria-label="{{ words.steps }}">
 {% for step in steps %}
 <li><a href="#{{ step.key }}">{{ step.title }}</a></li>
 {% endfor %}

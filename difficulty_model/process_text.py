@@ -16,13 +16,23 @@ Digits in a name are fine (R01, MRDEM-30, file names). Anything else with a numb
 the page shows as code: `1/3 arc-second`. In WORDS some texts also have slots such as {time}, which the code
 fills in; they have no dot.
 
+PREDICTORS defines every predictor. Texts that belong to a setting, such as those of the steepness bands, are made
+from the setting, so that they can't disagree with it.
+
 CHECKED holds, for every script, the md5 of the file whose text was last compared with it. After a change of a
 script, read its text here against it, then write the new md5 (process_pages.py --report prints it).
 """
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "osm_data"))
+
+import model_config as mc  # noqa: E402
+from elevation import SLOPE_BAND_EDGES, SLOPE_OVER_DEG  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -89,10 +99,11 @@ STEPS: tuple[Step, ...] = (
             "it back to the map from here.",
         reads=(), writes=(),
         more=(
-            ("Where the numbers come from", "None of the numbers on these pages is typed by hand. Each script writes a record of "
-             "its run beside its data, with its settings and counts, and the pages read these records. A value that a record "
-             "does not hold is read from the code as it is today, and marked. The two can differ when a script was changed after "
-             "it last ran; the page of the step then says so."),
+            ("Where the numbers come from", "No value of a setting, no count and no number in a sentence is typed by hand here. "
+             "Each script writes a record of its run beside its data, with its settings and counts, and the pages read these "
+             "records. A value that a record does not hold is read from the code as it is today, and marked. The two can differ "
+             "when a script was changed after it last ran; the page of the step then says so. What a setting means is quoted "
+             "from the comments in the code."),
             ("Words used here", "A run is a downhill ski run. A feature is anything on the map: a run, a lift, a forest, a "
              "stream. OSM is OpenStreetMap, the free map that all of this starts from. A tag is a note that a mapper attached to "
              "a feature, such as `piste:difficulty=easy`. A way is a line in OSM, and a relation is a list of ways that belong "
@@ -199,8 +210,9 @@ STEPS: tuple[Step, ...] = (
             ("Routes", "A route has one rule of its own, whatever else fits it. Its `piste:type` must name a kind of skiing. If "
              "it has none, the route must be a ski or lift route, be open to skis, or have a name that says it is a ski trail. "
              "This keeps out the many hiking and bus routes that pass a resort."),
-            ("No list to review", "This step only drops features and joins none, so it writes no list of changes. "
-             "`clean_features.py --report` prints how many features each rule fits and writes nothing."),
+            ("No list to review", "This step drops features and cuts clearcuts out of forests, and it writes no list of either. "
+             "The record holds only the counts. `clean_features.py --report` prints how many features each rule fits and writes "
+             "nothing."),
         )),
     Step(
         key="merge", title="Join the pieces of one feature", scripts=("merge_features.py",),
@@ -327,8 +339,9 @@ STEPS: tuple[Step, ...] = (
                   Setting("COARSE_RES_M", "elevation"), Setting("FINE_RES_M", "elevation"),
                   Setting("ELE_TAG_TOLERANCE_M", "elevation"), Setting("ELE_RANGE_M", "elevation")),
         facts=(("The map as it was at", "input_snapshot"), ("Ski ways measured", "summary.ways"),
-               ("Those with heights", "summary.with_heights"), ("Run "
-                "lines", "summary.by_kind.run"), ("Lifts", "summary.by_kind.lift"),
+               ("Those with heights", "summary.with_heights"),
+               ("Run lines", "summary.by_kind.run"),
+               ("Lifts", "summary.by_kind.lift"),
                ("Points with a slope", "summary.terrain_samples"),
                ("Points at which the slope was measured in two ways", "summary.along_slope_check.n"),
                ("Middle difference between the two, in degrees", "summary.along_slope_check.median_gap_deg"),
@@ -387,8 +400,8 @@ STEPS: tuple[Step, ...] = (
         settings=(Setting("EDGE_M", "run_features"), Setting("NEAR_M", "run_features"), Setting("STEP_M", "run_features"),
                   Setting("RUN_KINDS", "run_features"), Setting("CELL_DEG", "run_features"),
                   Setting("CLIP_MARGIN_M", "run_features")),
-        facts=(("The map as it was at", "input_snapshot"), ("Runs measured", "summary.runs"), ("Run "
-                                                                                               "lines", "summary.by_kind.run"),
+        facts=(("The map as it was at", "input_snapshot"), ("Runs measured", "summary.runs"),
+               ("Run lines", "summary.by_kind.run"),
                ("Run areas", "summary.by_kind.run_area"), ("Run routes", "summary.by_kind.run_route"),
                ("Links between a run and a feature beside it", "summary.links"),
                ("Runs mostly in forest that are not tagged as gladed", "summary.review_flags.forest_not_gladed"),
@@ -454,7 +467,532 @@ STEPS: tuple[Step, ...] = (
              "and lift was found again with exactly the same OSM objects. When the database is filled for the first time every "
              "id is new, and the files hold only a sample."),
         )),
+    Step(
+        key="dataset", title="Build the dataset", scripts=("build_dataset.py", "sample_features.py", "run_groups.py"),
+        what="Puts everything that is known about a run into one table: a row per downhill run line, with its rating as it is in "
+             "OSM and the figures from which a model may learn. It judges nothing and leaves no run out.",
+        why="To learn from a run, a model needs its rating and its terrain side by side. They are spread over several files: the "
+            "tags are in the map, the slopes in the elevation file, and the surroundings in a file of their own.",
+        reads=(("out/ski_nature_merged.gpkg", "the runs with their tags and lines"),
+               ("out/ski_elevation.gpkg", "every measured point of the runs"),
+               ("out/run_features.gpkg", "the surroundings of the runs, with the figures of the elevation step")),
+        writes=(("model/difficulty_dataset.csv", "the table, a row per run"),
+                ("model/difficulty_dataset.json", "the record: ratings, groups, counts"),
+                ("model/run_sample_features.csv", "the steepness figures of every run, kept because measuring them is most of "
+                 "the work"),
+                ("model/run_sample_features.json", "which elevation file and code these figures were made with")),
+        manifest="model/difficulty_dataset.json",
+        settings=(Setting("TARGET_MAP", "model_config"), Setting("SCORE_ONLY_LABELS", "model_config"),
+                  Setting("LABEL_KEY_PATTERN", "model_config"), Setting("GROUP_LINK_M", "model_config"),
+                  Setting("NAME_LINK_M", "model_config"), Setting("MAX_GROUP_SHARE", "model_config"),
+                  Setting("SLOPE_PERCENTILES", "model_config"), Setting("ALONG_PERCENTILES", "model_config"),
+                  Setting("STEEPEST_WINDOWS_M", "model_config"), Setting("STEEPEST_ALONG_WINDOWS_M", "model_config"),
+                  Setting("WINDOW_MAX_SPACING_M", "model_config"), Setting("LONGEST_OVER_DEG", "model_config"),
+                  Setting("LENGTH_OVER_DEG", "model_config"), Setting("BRIDGE_M", "model_config"),
+                  Setting("FLAT_SLOPE_DEG", "model_config"), Setting("UPHILL_ALONG_DEG", "model_config"),
+                  Setting("TRAVERSE_SLOPE_DEG", "model_config"), Setting("TRAVERSE_ALONG_DEG", "model_config"),
+                  Setting("CLOSED_LOOP_GAP_M", "model_config"), Setting("CLOSED_LOOP_RATIO", "model_config"),
+                  Setting("NO_VALUES", "model_config"), Setting("GROOMING_TYPES", "model_config"),
+                  Setting("CANADA_DATUM", "model_config"), Setting("CANADA_MIN_LAT", "model_config"),
+                  Setting("CANADA_MIN_LON", "model_config")),
+        facts=(("The map as it was at", "input_snapshot"), ("Runs", "rows"), ("Groups of runs", "groups.n_groups"),
+               ("Largest group, as a share of all runs", "groups.largest_share"),
+               ("Runs without a permanent id", "without_feature_id")),
+        checks=("The file with the surroundings must have been made from the same map and the same heights, or the script stops.",
+                "There must be one row for every run line, none twice, none that is a lift, and each in a group.",
+                "Every share must lie between none and all of the run. Rounding may add {model_config.SHARE_SLACK_PCT} "
+                "percentage points.",
+                "The steepness bands are worked out a second time, from the measured points, and compared with those of the "
+                "elevation step. Their middle difference must be under {model_config.BAND_GAP_MEDIAN_PCT} percentage points, and "
+                "only a share under {model_config.BAND_GAP_SHARE} of the runs may differ by more than "
+                "{model_config.BAND_GAP_PCT}.",
+                "If any of this fails, nothing is written."),
+        more=(
+            ("What a row is", "A row is a run line after joining, so a run that was in pieces in OSM is one row. The areas of "
+             "runs and the run routes are not in the table."),
+            ("How groups are made", "Runs of one resort share the mountain and the habits of the people who rated them, so later "
+             "steps must know which runs belong together. Two runs are in one group when a start, middle or end point of one "
+             "lies within {model_config.GROUP_LINK_M} m of such a point of the other. If both carry the same resort name, "
+             "{model_config.NAME_LINK_M} m are enough. Links form chains: runs that are linked through others are in one group "
+             "too. A group that holds more than a share of {model_config.MAX_GROUP_SHARE} of all runs is made again with half "
+             "the first distance. Groups get new numbers with every build, so a number is no permanent id."),
+            ("From many points to one figure", "The elevation step measured every run at many points. Here they become figures "
+             "about the whole run: how steep its steepest stretch is, how much of it is flat, whether it leads across the slope. "
+             "The points are not evenly spaced, so each counts for the length it stands for. A stretch never leads from one part "
+             "of a run into another."),
+            ("Runs without a class", "Runs without a rating and runs rated freeride get a prediction in the end, but they teach "
+             "the models nothing and test nothing. Without a rating there is no answer to learn from or to compare with. "
+             "Freeride says what kind of skiing it is, not how hard it is, so it has no place on the scale from easy to expert."),
+            ("When a tag is missing", "Most runs have no tag that says whether they are lit, groomed or gladed. Such a run "
+             "counts as one that is not, because a mapper hardly ever notes what a run does not have. For grooming there is a "
+             "value of its own, `untagged`."),
+            ("What may never be a predictor", "A model must judge the terrain. It must not recognise the run or read its rating. "
+             "So these columns are never offered to one: {model_config.NEVER_COLUMNS}. Names, numbers and places would let a "
+             "model learn resorts by heart. The rating, and what was made from it, would give the answer away. And some figures "
+             "depend on the direction in which a mapper drew the line. Tags whose name speaks of a difficulty, a colour or a "
+             "symbol can give the rating away as well, so a run that has one is marked and the tag is not read. What the place "
+             "and the words in a name would be worth is measured on the page about choosing the predictors. No model uses them."),
+        )),
+    Step(
+        key="cleaning", title="Clean the dataset", scripts=("clean_dataset.py",),
+        what="Decides what every run is used for: to teach and test the models, only to get a prediction, or for nothing. It "
+             "puts ratings that are written oddly right, flags what is doubtful, and works out how each run compares with its "
+             "group. No row is removed; a run that is dropped stays in the table with the rule that dropped it.",
+        why="A wrong height, or a run that no longer exists, teaches a model something false. Every such decision follows a rule "
+            "that can be read here, and its effect can be checked run by run in the review files.",
+        reads=(("model/difficulty_dataset.csv", "the table of the step before"),
+               ("out/ski_nature_merged.gpkg", "the lines of the runs, to find those that are mapped twice")),
+        writes=(("model/difficulty_model_data.csv", "the table with a status, flags, the comparison with the group, and the "
+                 "split of the next page"),
+                ("model/difficulty_cleaning.json", "the record: counts per rule, flag and split"),
+                ("model/difficulty_cleaning_review.html", "every run that a rule changed or dropped, with links to OSM"),
+                ("model/difficulty_cleaning_review.csv", "the same as a table")),
+        manifest="model/difficulty_cleaning.json",
+        settings=(Setting("LIFECYCLE_PREFIXES", "model_config"), Setting("VERY_SHORT_M", "model_config"),
+                  Setting("FLAT_VERTICAL_M", "model_config"), Setting("MIN_SLOPE_SAMPLES", "model_config"),
+                  Setting("SHORT_M", "model_config"), Setting("VERY_LONG_M", "model_config"),
+                  Setting("MAX_MEDIAN_SLOPE_DEG", "model_config"), Setting("DUPLICATE_GAP_M", "model_config"),
+                  Setting("DUPLICATE_GAP_SHARE", "model_config"), Setting("DUPLICATE_OVERLAP_SHARE", "model_config"),
+                  Setting("GAP_PREDICTORS", "model_config"), Setting("MIN_GROUP_RUNS", "model_config"),
+                  Setting("IQR_PER_SD", "model_config"), Setting("GROUP_Z_LIMIT", "model_config")),
+        facts=(("The map as it was at", "input_snapshot"), ("Runs", "rows")),
+        checks=("The dataset must have been built from this map file, with the settings and the code of today, or the script "
+                "stops.",
+                "There must be as many rows as before, each with a status, and a rule must be named for exactly the runs that "
+                "were dropped.",
+                "A run for the models must have a class and all predictors. Only these may be missing: "
+                "{model_config.GAP_PREDICTORS}, and the comparison with the group.",
+                "If any of this fails, nothing is written."),
+        review=("model/difficulty_cleaning_review.html", "model/difficulty_cleaning_review.csv"),
+        more=(
+            ("No rule looks at the rating and the terrain together", "A steep run that is rated easy may be rated wrongly, or it "
+             "may just be an unusual run. Whoever drops or changes it teaches the models that there are no such runs, and makes "
+             "every result look better than it is. So a rating that does not seem to fit the terrain is never a reason to drop "
+             "or change a run."),
+            ("Runs that are mapped twice", "A run counts as a second drawing when a share of at least "
+             "{model_config.DUPLICATE_OVERLAP_SHARE} of it lies within {model_config.DUPLICATE_GAP_M} m of a longer run of its "
+             "group. For very short runs the distance is a share of {model_config.DUPLICATE_GAP_SHARE} of their own length. It "
+             "is dropped only when it has no name or the same one. With another name it is kept and flagged. Runs are compared "
+             "from the longest to the shortest, and only with runs that were kept."),
+            ("Runs that only get a prediction", "Runs without a rating and freeride runs get the status `score_only`. The rules "
+             "that drop a run hold for them too."),
+            ("A run beside its group", "Resorts rate their runs against each other, so it matters how steep a run is for its "
+             "resort. Every run is therefore compared with the others of its group: by steepness, length and drop, and by where "
+             "its top lies between the lowest and the highest point. Groups of fewer than {model_config.MIN_GROUP_RUNS} runs are "
+             "too small for this, and their runs are marked instead. All runs that were not dropped count, also those of the "
+             "test sets. Only their terrain is used, never their rating, and the terrain is known for every run that a model "
+             "will judge."),
+            ("What the review files hold", "A line per run and rule, with the value before and after. Most rules that only set a "
+             "flag are counted and not listed. R16 is listed, and so are the runs that R11 keeps."),
+        )),
+    Step(
+        key="splits", title="Set the test runs aside", scripts=(),
+        what="Divides the runs that have a class into two test sets and the development runs, and the development runs into "
+             "folds. The script of the step before does this too. It has a page of its own because every result depends on it.",
+        why="A model that is scored on runs from which it has learned looks better than it is. So some runs are set aside before "
+            "any model is trained, and are looked at only once, at the end.",
+        reads=(), writes=(),
+        manifest="model/difficulty_cleaning.json",
+        settings=(Setting("N_FOLDS", "model_config"), Setting("CV_SEEDS", "model_config"),
+                  Setting("FOLD_SHARE_RANGE", "model_config"), Setting("MAX_CLASS_GAP", "model_config"),
+                  Setting("MIN_FOLD_CLASS_ROWS", "model_config"), Setting("MAX_SPLIT_TRIES", "model_config"),
+                  Setting("IN_RESORT_SHARE", "model_config")),
+        checks=("No group may have runs in the out-of-resort test set and in another part.",
+                "No trail may have runs in the in-resort test set and among the development runs, and every group of that test "
+                "set must have development runs as well.",
+                "Every development run must have a fold in each repeat, and no group may be divided over two folds.",
+                "If any of this fails, nothing is written."),
+        more=(
+            ("Why whole groups", "Runs of one resort are alike: the same mountain, the same height data, the same people who "
+             "rated them. If a model learned from some of them and was tested on the others, it could do well just by knowing "
+             "the resort. So a group is never divided between learning and the out-of-resort test."),
+            ("Why two test sets", "Two questions matter for the app. How good is a model at a resort that it never saw? The "
+             "out-of-resort set answers this with whole groups. How good is it on a new trail of a resort that it knows? The "
+             "in-resort set answers this with single trails, while the other trails of the same resorts are used for learning. "
+             "The first is the stricter test."),
+            ("What a trail is", "All runs of a group that have the same name are one trail, and a run without a name is a trail "
+             "of its own. The in-resort set is a share of {model_config.IN_RESORT_SHARE} of the trails outside the other test "
+             "set, drawn at random."),
+            ("The folds", "The development runs are divided into {model_config.N_FOLDS} folds, again by whole groups. Each fold "
+             "is held out in turn while a model learns from the others. This is done {len(model_config.CV_SEEDS)} times with "
+             "different folds, called repeats, so that settings need not be chosen on the folds on which the models are compared "
+             "in the end."),
+            ("How the folds are drawn", "The groups are dealt to the folds at random. A draw is used only if every fold holds a "
+             "share of the runs between two limits ({model_config.FOLD_SHARE_RANGE}), and if the share of each class differs "
+             "from that of all runs by {model_config.MAX_CLASS_GAP} at most. A development fold must also hold "
+             "{model_config.MIN_FOLD_CLASS_ROWS} runs of each class. Otherwise the next seed is tried. If "
+             "{model_config.MAX_SPLIT_TRIES} seeds fail, the script stops. A seed is the number from which a random draw starts, "
+             "so that it can be repeated exactly. No seed was chosen by how well a model does, because at this point there is no "
+             "model."),
+            ("In a smoke test", "A quick run of the training never touches the test sets. It sets some of the development runs "
+             "aside and treats them as if they were the test runs. This page shows the real sets in either case."),
+        )),
+    Step(
+        key="selection", title="Choose the predictors", scripts=("variable_analysis.py",),
+        what="Goes from all candidate predictors to the lists that the models use. It drops what is mostly missing, what says "
+             "nothing about the rating and what only repeats a stronger predictor, and it tries whole blocks of predictors to "
+             "see what they are worth.",
+        why="Many of the figures say nearly the same. With too many of them the weights of a linear model can no longer be read, "
+            "and every weak one is another chance to learn what is only chance.",
+        reads=(("model/difficulty_model_data.csv", "the development runs of the cleaned table"),),
+        writes=(("model/feature_spec.json", "the finished lists, and how each predictor is prepared"),
+                ("model/selection_log.csv", "every decision, with its reason"),
+                ("model/variable_analysis.csv", "what is known about each candidate, a line each"),
+                ("model/binning.json", "how the rating changes with each candidate, in a few steps"),
+                ("model/binning_base.json", "the same in finer steps"),
+                ("model/correlation.csv", "how strongly each two candidates go together")),
+        manifest="model/feature_spec.json", compared="model/development.json",
+        settings=(Setting("BASE_BINS", "model_config"), Setting("ZERO_BIN_SHARE", "model_config"),
+                  Setting("CELL_EXTRA", "model_config"), Setting("MONOTONE_RHO", "model_config"),
+                  Setting("MAX_MISSING_SHARE", "model_config"), Setting("MAX_ONE_VALUE_SHARE", "model_config"),
+                  Setting("MIN_IV", "model_config"), Setting("MIN_UNIVARIATE_AR", "model_config"),
+                  Setting("LEAKAGE_AR", "model_config"), Setting("STEEPNESS_BLOCKS", "model_config"),
+                  Setting("TREE_CLUSTER_RHO", "model_config"), Setting("LINEAR_CLUSTER_RHO", "model_config"),
+                  Setting("INDICATOR_ZERO_SHARE", "model_config"), Setting("VIF_LIMIT", "model_config"),
+                  Setting("OPTIONAL_BLOCKS", "model_config"), Setting("DIAGNOSTIC_BLOCKS", "model_config"),
+                  Setting("PROBE_COLUMNS", "model_config"), Setting("PERMUTATION_REPEATS", "model_config"),
+                  Setting("MAX_P", "model_config"), Setting("MAX_RPS_LOSS", "model_config"),
+                  Setting("MAX_LINEAR_PREDICTORS", "model_config")),
+        checks=("Only predictors on the list of allowed ones may be in a finished list, or nothing is written.",
+                "A predictor outside the steepness blocks that puts the runs in order almost perfectly on its own (an accuracy "
+                "ratio over {model_config.LEAKAGE_AR}) must have been made from the ratings. The training stops then."),
+        review=("model/selection_log.csv",),
+        more=(
+            ("How it is run", "This is the first part of the training. `train_models.py` runs it and writes its files at the "
+             "end, together with all others, so there is no command for it alone. It uses development runs only."),
+            ("How strong a predictor is", "The information value says how differently easy and hard runs are spread over the "
+             "values of a predictor. The values are cut into {model_config.BASE_BINS} bins at most, and for each step of the "
+             "scale (harder than easy, harder than intermediate, and so on) the runs above it are compared with those below, bin "
+             "by bin. Zero means that the predictor says nothing. The accuracy ratio says how well this one predictor puts the "
+             "runs in order: zero is chance, and one is perfect."),
+            ("Predictors that repeat each other", "Predictors that go together closely form a cluster, and the strongest of each "
+             "cluster stays. Linear models need more care, because a predictor can also repeat several others at once. The "
+             "variance inflation factor (VIF) of a predictor is high when it can be worked out from all the others, and then its "
+             "weight means little."),
+            ("Which predictor goes for its VIF", "The strongest predictor that is left after the clusters is never dropped for "
+             "its VIF, because otherwise it could be the first to go. As long as any VIF is over {model_config.VIF_LIMIT}, one "
+             "predictor goes at a time, and the first of these rules that fits says which. If there are predictors whose removal "
+             "alone brings every VIF down to the limit, the weakest of them goes, even when its own VIF is fine; so a stronger "
+             "one can stay. If no single removal is enough, the one with the highest VIF goes. If the strongest predictor is the "
+             "only one over the limit, the one goes whose removal lowers its VIF most. The log names the rule that was used."),
+            ("What a block is worth", "Each block is taken out of the list for tree models or added to it, and XGBoost (F4) is "
+             "scored again. This happens before any block can join and before the list is held against random numbers, so the "
+             "figures are not about the finished lists. Blocks repeat each other, so one that hardly matters here may still do "
+             "well alone. The last line starts from the slope summary alone and adds the steepness bands to it."),
+            ("Random numbers as a yardstick", "{len(model_config.PROBE_COLUMNS)} columns of random numbers are put beside the "
+             "predictors of the list for tree models. A predictor is as important as the RPS of held-out runs rises when its "
+             "values are shuffled among them. One that is no more important than the best random column goes."),
+        )),
+    Step(
+        key="transforms", title="Prepare the predictors", scripts=(),
+        what="Brings the predictors into a form that linear models (F1, F2) and the neural network (F6) can use: extreme values "
+             "are capped, gaps are filled, long tails are pulled in, and all are brought to one scale. The tree models (F3, F4 "
+             "and F5) get the raw values.",
+        why="A linear model gives every predictor a weight. A few extreme values could pull that weight away from what is right "
+            "for most runs, and the weight of a length in metres could not be compared with that of a share. A tree only asks "
+            "whether a value is above or below a limit, so it needs none of this. XGBoost can also deal with gaps by itself.",
+        reads=(), writes=(),
+        manifest="model/development.json", compared="model/development.json",
+        settings=(Setting("CLIP_PERCENTILES", "model_config"), Setting("LOG_SKEW", "model_config"),
+                  Setting("INDICATOR_ZERO_SHARE", "model_config"), Setting("SPLINE_SETTINGS", "model_config")),
+        more=(
+            ("Numbers", "Values beyond the percentiles {model_config.CLIP_PERCENTILES} are moved to them; the tables call these "
+             "the caps. A gap gets the middle value of the other runs. A number that is never negative and has a skewness over "
+             "{model_config.LOG_SKEW} is replaced by `log(1 + x)`, so that a few very long runs do not outweigh all others. "
+             "Percentages become shares between zero and one. In the end every column is shifted and stretched to a mean of zero "
+             "and a standard deviation of one, so that the weights can be compared."),
+            ("Predictors that are mostly zero", "Some things are rare: most runs have no cliff near them. When a share of at "
+             "least {model_config.INDICATOR_ZERO_SHARE} of the runs has zero, a linear model only sees whether the value is "
+             "above zero. There is nothing to cap then, and a gap counts as not above zero."),
+            ("Curves", "In the list of F1 a number can follow a curve instead of a straight line. It is then split into several "
+             "smooth columns, whose weights say nothing one by one. Only the curve as a whole can be read."),
+            ("Text", "A predictor that is a word, such as the kind of grooming, becomes one column per word. The first word has "
+             "no column; the others are compared with it."),
+            ("Whose values count", "Caps, middle values, means and standard deviations are taken from the runs that a model is "
+             "fitted on, never from those it is scored on. The caps in the tables are those of all development runs, on which "
+             "the final models are fitted."),
+        )),
+    Step(
+        key="models", title="The models that were tried", scripts=("ordinal_models.py",),
+        what="Tries several kinds of model on the same runs, from a rule with a single predictor to a neural network. Each gives "
+             "every run a probability for each class.",
+        why="A simple model can be read and explained, and a flexible one may be more accurate. Only a comparison shows whether "
+            "the gain is worth it. The baselines show what is easy to achieve: a model that is no better has learned nothing of "
+            "use.",
+        reads=(), writes=(),
+        compared="model/development.json",
+        settings=(Setting("BASELINE_COLUMNS", "model_config"), Setting("FAMILY_LISTS", "model_config"),
+                  Setting("FAMILY_PARAMS", "model_config"), Setting("SEARCH_BUDGETS", "model_config"),
+                  Setting("QUICK_SEARCH_SHARE", "model_config"), Setting("LOGIT_MAX_ITER", "model_config"),
+                  Setting("EARLY_STOP_SHARE", "model_config"), Setting("PROB_FLOOR", "model_config")),
+        more=(
+            ("How the settings are drawn", "The settings of F2 form a grid, and a full run tries all of them. For the other "
+             "kinds they are drawn at random from the ranges in the table, but always the same ones. A setting that is drawn "
+             "twice is tried once, so there can be fewer than planned. A quick run draws only a share of "
+             "{model_config.QUICK_SEARCH_SHARE} of the planned number, also for F2."),
+            ("Steeper is never easier", "Only F5 guarantees this: when one steepness predictor grows and all others stay the "
+             "same, the run is never rated easier. The other kinds usually learn it from the runs, but nothing holds them to "
+             "it."),
+            ("No class is impossible", "Some models can give a class a probability of exactly zero, for example a class that no "
+             "tree has seen. If a run then turns out to be of that class, the model counts as infinitely wrong. So B1, B2, F1, "
+             "F3 and F5 add {model_config.PROB_FLOOR} to the probability of every class and scale the sum back to one. The most "
+             "probable class stays the same. The others need no such floor: B0 gives the shares of the classes, and the formula "
+             "of F2, F4 and F6 never gives zero. The floor is kept in a fitted model, so a later change of the setting does not "
+             "change what that model predicts."),
+            ("When to stop learning", "F4 and F5 add tree after tree. A share of {model_config.EARLY_STOP_SHARE} of the groups "
+             "they learn from is held back, and they stop when these are no longer predicted better. The final models are fitted "
+             "on all development runs, with the middle number of trees of the folds."),
+            ("A fit that does not settle", "An ordered logit (F1, B1, B2) finds its weights step by step, in "
+             "{model_config.LOGIT_MAX_ITER} steps at most. One that has not settled by then counts as failed. F2 is scored all "
+             "the same."),
+        )),
+    Step(
+        key="tuning", title="Train and compare", scripts=("train_models.py",),
+        what="Trains every kind of model with many settings, scores each on runs from which it has not learned, and chooses one "
+             "setting per kind. It sees development runs only, and for a single check the terrain of the runs without a rating.",
+        why="The settings decide how closely a model follows the runs it learns from. Too closely, and it learns their quirks; "
+            "too loosely, and it misses what they have in common. Which setting is right shows only on runs that were held out.",
+        reads=(("model/difficulty_model_data.csv", "the cleaned table"),
+               ("model/difficulty_cleaning.json", "how the runs were split")),
+        writes=(("model/cv_results.csv", "every setting that was tried, with its score on each fold"),
+                ("model/oof_predictions.csv", "a prediction for every development run, by models that did not see it"),
+                ("model/models/*.joblib", "the candidates and baselines, fitted on all development runs"),
+                ("model/development.json", "the record: everything else about the training")),
+        manifest="model/development.json", compared="model/development.json",
+        settings=(Setting("TOP_SETTINGS", "model_config"), Setting("FINAL_REPEATS", "model_config"),
+                  Setting("LEARNING_SHARES", "model_config"), Setting("IN_RESORT_METRICS", "model_config"),
+                  Setting("MAX_SHIFT_AUC", "model_config"), Setting("JOBS", "model_config"),
+                  Setting("QUICK_REPEATS", "model_config"), Setting("QUICK_LEARNING_SHARES", "model_config"),
+                  Setting("QUICK_PARAMS", "model_config")),
+        checks=("The dataset must have been cleaned with the settings and the code of today, or the training stops.",
+                "A setting that cannot be fitted in some fold is out, and a kind of model is out when all its settings are. When "
+                "not a single fit of a kind succeeds, the training stops, because that points to a mistake.",
+                "Every development run must have exactly one out-of-fold prediction of each saved model, and its probabilities "
+                "must add up to one.",
+                "The final fits of the ordered logits (F1, B1, B2) must have settled.",
+                "If any of this fails, nothing is written."),
+        more=(
+            ("The score that decides", "The ranked probability score (RPS) looks at all probabilities of a run and not only at "
+             "the most probable class. A model that expects an easy run to be expert is punished more than one that expects "
+             "intermediate, and one that is unsure less than one that is sure and wrong. Zero is perfect, and lower is better. "
+             "Predictors, settings and candidates are all chosen by it."),
+            ("The standard error", "Two models are compared fold by fold on the same held-out runs. The standard error (SE) says "
+             "how much the mean of these differences could change by chance. The folds share most of the runs they learn from, "
+             "which would make the usual standard error too small, so it is enlarged by the correction of Nadeau and Bengio."),
+            ("The simplest within one standard error", "The best setting of many is often the best by chance. So a kind of model "
+             "gets the simplest of its settings that are at most one standard error worse than the best. Which one is simpler is "
+             "decided parameter by parameter, in the order of the last table; the first difference decides. Of equally simple "
+             "ones the better one is taken."),
+            ("Which folds serve what", "The first repeat of the folds serves every choice up to the settings to try. The best "
+             "{model_config.TOP_SETTINGS} settings of each kind are then scored on the repeats {model_config.FINAL_REPEATS}, and "
+             "from these come all later comparisons and the out-of-fold predictions. So the search for settings is not judged on "
+             "the folds it was made on. A quick run has the first repeat only and uses it for everything."),
+            ("How far these figures can be trusted", "The predictors were chosen on all development runs, and the last choice "
+             "between settings and between models was made on the folds that also give their scores. So the figures of the "
+             "development are slightly too good. Only the results on the test runs say how good a model is."),
+        )),
+    Step(
+        key="candidates", title="Choose the candidates", scripts=(),
+        what="Chooses the models that go to the test, each for a reason of its own, recommends one of them, and freezes them. "
+             "The training script does this as well.",
+        why="Whoever scores many models on the test runs and keeps the best has chosen by the test, and its result then looks "
+            "better than it is. So only a few models go there, and they are fixed before the test runs are looked at.",
+        reads=(("model/difficulty_model_data.csv", "the development runs, on which the models are compared"),),
+        writes=(("model/candidates.json", "the candidates with their settings and reasons, and a list of every look at "
+                 "the test runs"),),
+        manifest="model/candidates.json",
+        settings=(Setting("FAMILY_SIMPLICITY", "model_config"), Setting("PO_LIMIT_SE", "model_config"),
+                  Setting("GATE_SE", "model_config"), Setting("MAX_CV_ACCURACY", "model_config")),
+        facts=(("Frozen", "frozen_at"), ("Fingerprint of the candidates", "candidates_md5"),
+               ("Version of the code in git", "git_commit")),
+        checks=("Every candidate must pass the gates in the table above. A gate that fails stops nothing, but it is shown here "
+                "and on the dashboard.",),
+        more=(
+            ("How the candidates are chosen", "The transparent benchmark is F1, the simplest kind. F2 takes its place when F1 "
+             "has no valid score, or when F1 did not pass the check of its assumption and F2 is better by more than one standard "
+             "error. The best performer is the kind with the lowest RPS among F3 to F6. The challenger is the one with the "
+             "lowest RPS among those that are left. When others are within one standard error of it, F5 goes first, because it "
+             "knows the order of the classes, and after it the simplest."),
+            ("How one is recommended", "Of the candidates that are at most one standard error worse than the best of them, the "
+             "simplest is recommended. Simplicity goes in this order: {model_config.FAMILY_SIMPLICITY}. So a more complicated "
+             "model has to earn its place."),
+            ("The assumption of F1", "F1 uses the same weights at every cut between two classes. To check this, each cut is also "
+             "fitted on its own. Weights that differ by more than {model_config.PO_LIMIT_SE} standard errors do not pass. A cut "
+             "that has no best fit cannot be checked, and that does not count as passed."),
+            ("The gates", "A candidate must beat the slope rule (B1) by more than {model_config.GATE_SE} standard errors. And "
+             "its accuracy at resorts that were held out must not be over {model_config.MAX_CV_ACCURACY}. People do not agree on "
+             "ratings well enough for that, so it would mean that a predictor gives the rating away."),
+            ("What frozen means", "The file holds the settings of each candidate and fingerprints of the data and of the "
+             "settings file, so a later change is noticed. Every look at the test runs is noted in it. After the first look a "
+             "new training stops, because results that were seen must not guide the next choice. It can be forced; the file then "
+             "keeps the history, and the dashboard shows it."),
+        )),
+    Step(
+        key="calibration", title="Correct the probabilities", scripts=(),
+        what="Checks whether the probabilities of the candidates come true, and corrects them with a single number, the "
+             "temperature, where that helps. The training script does this as well.",
+        why="When a model says of many runs that they are expert with a probability of one half, about one half of them should "
+            "be expert. Otherwise the app would sound surer, or less sure, than it can be.",
+        reads=(), writes=(),
+        manifest="model/development.json",
+        settings=(Setting("MAX_ECE", "model_config"), Setting("TEMPERATURE_RANGE", "model_config"),
+                  Setting("QUANTILE_BINS", "model_config")),
+        more=(
+            ("What a temperature does", "A temperature above one makes all probabilities of a model less extreme, and one below "
+             "one makes them more extreme. A temperature of exactly one changes nothing. The most probable class always stays "
+             "the same."),
+            ("When it is used", "Only when two things hold. The calibration error must be over {model_config.MAX_ECE} at some "
+             "threshold, and the temperature must lower the log loss of runs that it was not fitted on. For this each fold is "
+             "corrected with a temperature that was fitted on the others, and the errors after the correction are measured that "
+             "way."),
+            ("The measures", "The calibration error at a threshold, such as harder than easy, sorts the runs by their "
+             "probability into {model_config.QUANTILE_BINS} bins of about equal size. In each bin the mean probability is "
+             "compared with the share of the runs for which it came true. The log loss is high when a model gave the class that "
+             "a run really has a low probability. The RPS is explained on the page about the training. For all of them lower is "
+             "better."),
+        )),
 )
+
+
+def steepness_texts() -> dict[str, str]:
+    """Define the predictors whose names hold a limit of a band, a percentile or the length of a stretch.
+
+    Returns:
+        Name of the predictor -> its definition, for all that the settings give.
+    """
+    ground, along = "Share of the run's length on ground", "Share of the run's length that drops"
+    line, stored = "along the line of the run", "In percent, from the elevation step."
+    points, lowest = "worked out from the measured points", f"{SLOPE_BAND_EDGES[0]:g}"
+    bands = [(f"{low:g}", f"{high:g}") for low, high in zip(SLOPE_BAND_EDGES, SLOPE_BAND_EDGES[1:])]
+    texts = {}
+    for low, high in bands:
+        texts |= {f"slope_{low}_{high}_pct": f"{ground} of {low} to {high} degrees. {stored}",
+                  f"along_{low}_{high}_pct": f"{along} at {low} to {high} degrees {line}. {stored}"}
+    for over in (f"{deg:g}" for deg in SLOPE_OVER_DEG):
+        texts |= {f"slope_over_{over}_pct": f"{ground} of {over} degrees or more. {stored}",
+                  f"along_over_{over}_pct": f"{along} at {over} degrees or more {line}. {stored}"}
+    texts |= {f"slope_0_{lowest}_pct": f"{ground} under {lowest} degrees. In percent, {points}.",
+              f"slope_over_{lowest}_pct": f"{ground} of {lowest} degrees or more. In percent, {points}.",
+              f"along_under_{lowest}_pct": f"Share of the run's length that drops at less than {lowest} degrees {line}, is level "
+                                           f"or climbs. In percent, {points}.",
+              f"along_over_{lowest}_pct": f"{along} at {lowest} degrees or more {line}. In percent, {points}."}
+    texts |= {f"slope_p{p}_deg": f"{p}% of the run's length is on ground that is no steeper than this. In degrees, {points}."
+              for p in mc.SLOPE_PERCENTILES}
+    texts |= {f"along_p{p}_deg": f"{p}% of the run's length drops no more steeply than this {line}. In degrees, {points}."
+              for p in mc.ALONG_PERCENTILES}
+    texts |= {f"steepest_{m}m_deg": f"Mean slope of the ground on the steepest {m} m of the run, or on all of it when no part is "
+                                    f"that long. In degrees, {points}." for m in mc.STEEPEST_WINDOWS_M}
+    texts |= {f"steepest_{m}m_along_deg": f"Mean drop {line} on the {m} m where it drops most steeply. In degrees, {points}."
+              for m in mc.STEEPEST_ALONG_WINDOWS_M}
+    texts |= {f"longest_over_{deg}_m": f"Length of the longest stretch on ground of {deg} degrees or more. A gentler piece "
+                                       f"shorter than {{model_config.BRIDGE_M}} m does not end it. In metres, {points}."
+              for deg in mc.LONGEST_OVER_DEG}
+    return texts | {f"len_over_{deg}_m": f"Length on ground of {deg} degrees or more, all stretches together. In metres, "
+                                         f"{points}." for deg in mc.LENGTH_OVER_DEG}
+
+
+def surroundings_texts() -> dict[str, str]:
+    """Define the shares of a run inside and near each type of feature, as run_features.py measures them."""
+    source = "In percent of its length, from the step that measures the surroundings."
+    types = {"forest": "forest", "scrub": "scrub", "grassland": "grassland", "rock": "bare rock or scree", "glacier": "a glacier",
+             "wetland": "a wetland", "terrain_park": "a terrain park", "cliff": "a cliff area", "water": "water"}
+    beside = {"cliff": "a cliff", "water": "water or a stream", "lift": "a lift", "other_run": "another run",
+              "road_path": "a service road, track or path"}
+    texts = {f"{name}_inside_pct": f"Share of the run inside {words}. {source}" for name, words in types.items()}
+    texts |= {f"{name}_near_pct": f"Share of the run within {{run_features.NEAR_M}} m of {words}"
+                                  f"{', but not inside it' if name in types else ''}. {source}"
+              for name, words in (types | beside).items()}
+    return texts | {
+        "unmapped_pct": f"Share of the run on ground of which nobody has mapped what covers it. {source}",
+        "forest_total_pct": f"Share of the run inside or near forest: the two shares added up. {source}"}
+
+
+PREDICTORS: dict[str, str] = {  # every predictor of model_config.BLOCKS -> what it measures, its unit and where it comes from
+    # A: the slope summary
+    "slope_mean_deg": "Mean slope of the ground under the run. In degrees, from the elevation step.",
+    "slope_p90_deg": "90% of the measured points have ground that is no steeper than this. In degrees, from the elevation step.",
+    "slope_max_deg": "Slope of the ground at the steepest point. In degrees, from the elevation step.",
+    "cross_p90_deg": "How much the ground falls away to the side, left or right: 90% of the measured points have no more than "
+                     "this. In degrees, from the elevation step.",
+    "max_grade_pct": "Steepest grade over any {elevation.GRADE_WINDOW_M} m of the run. In percent, from the elevation step.",
+    "p90_grade_pct": "90% of the grades over {elevation.GRADE_WINDOW_M} m are no steeper than this. In percent, from the "
+                     "elevation step.",
+    "avg_grade_pct": "Difference in height between the two ends of the run, over its length. In percent, from the elevation "
+                     "step.",
+    # B, and the part of C that depends on a setting
+    **steepness_texts(),
+    # C: figures from the measured points
+    "slope_sd_deg": "How much the slope of the ground varies along the run: its standard deviation. In degrees, worked out from "
+                    "the measured points.",
+    "fall_line_ratio": "Whether the run leads straight down: one if it does, zero if it only crosses the slope or climbs. A "
+                       "ratio, worked out from the measured points. Missing on level ground.",
+    "traverse_pct": "Share of the run that crosses a slope: ground of {model_config.TRAVERSE_SLOPE_DEG} degrees or more, on "
+                    "which the run itself drops or climbs by less than {model_config.TRAVERSE_ALONG_DEG}. In percent, worked out "
+                    "from the measured points.",
+    "flat_pct": "Share of the run on ground under {model_config.FLAT_SLOPE_DEG} degrees. In percent, worked out from the "
+                "measured points.",
+    "uphill_pct": "Share of the run that climbs: its slope along the line of the run is under {model_config.UPHILL_ALONG_DEG} "
+                  "degrees, where a negative slope means climbing. In percent, worked out from the measured points.",
+    "cross_mean_abs_deg": "How much the ground falls away to the side on average, left or right. In degrees, worked out from the "
+                          "measured points.",
+    # D: size and shape
+    "length_m": "Length of the run. In metres, from the elevation step.",
+    "vertical_m": "Highest point of the run less its lowest. In metres, worked out from the figures of the elevation step.",
+    "descent_m": "All drops of the run added up. If the line climbs more than it drops, it was drawn uphill, and the climbs are "
+                 "taken. In metres, worked out from the figures of the elevation step.",
+    "ascent_share": "How much of all ups and downs is climbing. A share from zero to one, worked out from the figures of the "
+                    "elevation step.",
+    "sinuosity": "Length of the run over the straight distance between its farthest ends, so one for a straight run. A ratio, "
+                 "worked out from the line on the map. Missing for a closed loop.",
+    "n_parts": "Number of separate parts of the line, more than one where joined pieces do not make a single line. A count, from "
+               "the measured points.",
+    # E: the surroundings
+    **surroundings_texts(),
+    # F: tags
+    "gladed": "Whether it is tagged as a run through trees. One or zero, from the tag `gladed` in OSM.",
+    "grooming_cat": "How it is groomed: classic, mogul, backcountry, other or untagged. A word, from the tag `piste:grooming` in "
+                    "OSM.",
+    "lit": "Whether it is tagged as lit. One or zero, from the tags `lit` and `piste:lit` in OSM.",
+    "oneway": "Whether it is tagged as one-way. One or zero, from the tags `oneway` and `piste:oneway` in OSM.",
+    "is_road": "Whether it is a road or path as well. One or zero, from the tag `highway` in OSM.",
+    # G: the run beside its group
+    "grp_n_runs": "Number of runs in the group of the run. A count, worked out by the cleaning.",
+    "grp_vertical_m": "Highest point of all runs of the group less the lowest. In metres, worked out by the cleaning.",
+    "grp_slope_p90_median": "Middle value of `slope_p90_deg` in the group: how steep its runs usually are. In degrees, worked "
+                            "out by the cleaning.",
+    "grp_slope_p90_iqr": "How much `slope_p90_deg` differs within the group: the width of the middle half of its values. In "
+                         "degrees, worked out by the cleaning.",
+    "slope_p90_grp_rank": "Rank of the run in its group by `slope_p90_deg`. A share up to one, which is the steepest run, worked "
+                          "out by the cleaning.",
+    "slope_p90_grp_z": "How far its `slope_p90_deg` is from the middle value of the group. In standard deviations of the group, "
+                       "at most {model_config.GROUP_Z_LIMIT} either way, worked out by the cleaning.",
+    "steepest_100m_grp_rank": "Rank of the run in its group by `steepest_100m_deg`. A share up to one, worked out by the "
+                              "cleaning.",
+    "length_grp_rank": "Rank of the run in its group by length. A share up to one, which is the longest run, worked out by the "
+                       "cleaning.",
+    "vertical_grp_rank": "Rank of the run in its group by `vertical_m`. A share up to one, worked out by the cleaning.",
+    "ele_top_rel": "Where its highest point lies between the lowest and the highest point of the group. A share from zero, the "
+                   "lowest, to one, worked out by the cleaning.",
+    "ctx_missing": "Whether the group is too small to compare with, under {model_config.MIN_GROUP_RUNS} runs. The other figures "
+                   "of this block are missing then. One or zero, worked out by the cleaning.",
+    # H: how good the heights are
+    "dem_coarse": "Whether some heights come from a coarse elevation model, on which short steep pitches are smoothed away. One "
+                  "or zero, from the flag `coarse` of the elevation step.",
+    # I: which way the ground faces
+    "northness": "How much the ground faces north: one for north, minus one for south. A number, worked out from the main "
+                 "direction that the elevation step found.",
+    "eastness": "How much the ground faces east: one for east, minus one for west. A number, worked out from the main direction "
+                "that the elevation step found.",
+    "aspect_spread": "Whether the ground faces one way all along the run (zero) or every way (one). A number, from the elevation "
+                     "step.",
+    # X1: where the run is
+    "lat": "Latitude of the point halfway along the run. In degrees, from the line on the map.",
+    "lon": "Longitude of the point halfway along the run. In degrees, from the line on the map.",
+    "country": "US or Canada. A word, worked out from the zero level of the heights and the place.",
+    # X2: words in the name
+    **{name: f"Whether its name has one of these words: {', '.join(words)}. One or zero, from the tag `name` in OSM."
+       for name, words in mc.NAME_KEYWORDS.items()},
+}
 
 WORDS: dict[str, str] = {
     # the page as a whole
@@ -508,6 +1046,11 @@ WORDS: dict[str, str] = {
     "took_unknown": "Finished {finished}, run time not recorded.",
     "yes": "yes",
     "no": "no",
+    "skipped": "skipped in quick mode",
+    "nan": "no data",
+    "from_hash": "the code, whose settings have not changed since",
+    "settings_changed": "Settings changed since the candidates were frozen; the values below are today's.",
+    "settings_changed_data": "Settings changed since this data was made; the values below are today's.",
     # heads of the columns
     "col_file": "File",
     "col_holds": "What it holds",
@@ -564,6 +1107,71 @@ WORDS: dict[str, str] = {
     "col_outside": "Points outside the forest",
     "col_inside": "Points inside the forest",
     "col_schema": "Schema",
+    "col_rating": "Rating as mapped",
+    "col_class": "Class",
+    "col_predictor": "Predictor",
+    "col_untagged": "Runs without the tag",
+    "col_defined": "What it measures",
+    "col_missing": "Missing for this share of the development runs",
+    "col_used": "Used by",
+    "col_status": "Status",
+    "col_left": "Runs left",
+    "col_done": "What happens",
+    "col_dropped_share": "Share dropped",
+    "col_part": "Part",
+    "col_easy": "Easy",
+    "col_intermediate": "Intermediate",
+    "col_advanced": "Advanced",
+    "col_expert": "Expert",
+    "col_repeat": "Repeat",
+    "col_fold": "Fold",
+    "col_draw": "What was drawn",
+    "col_first_seed": "First seed tried",
+    "col_seed": "Seed used",
+    "col_group": "Group",
+    "col_stage": "Stage",
+    "col_list": "List",
+    "col_dropped": "Dropped",
+    "col_threshold": "What is dropped",
+    "col_block": "Block",
+    "col_change": "Change",
+    "col_n_predictors": "Predictors",
+    "col_rps_before": "RPS before",
+    "col_rps": "RPS",
+    "col_difference": "Difference",
+    "col_se": "Standard error",
+    "col_result": "Result",
+    "col_names": "Which",
+    "col_steps": "What is done to it",
+    "col_lower_cap": "Lower cap",
+    "col_upper_cap": "Upper cap",
+    "col_why": "Why",
+    "col_family": "Id",
+    "col_name": "Name",
+    "col_how": "How it works",
+    "col_uses": "Predictors it uses",
+    "col_space": "What is tried",
+    "col_budget": "Settings to draw in a full run",
+    "col_tried": "Different settings tried",
+    "col_number": "No.",
+    "col_folds": "On which runs",
+    "col_simpler": "Which setting is simpler, first things first",
+    "col_tuning_fits": "Fits while searching",
+    "col_final_fits": "Fits for the comparison",
+    "col_unsettled": "Fits that did not settle",
+    "col_candidate": "Candidate",
+    "col_params": "Settings",
+    "col_trees": "Trees",
+    "col_temperature": "Temperature",
+    "col_recommended": "Recommended",
+    "col_to_best": "RPS above the best candidate",
+    "col_within": "At most one standard error worse",
+    "col_gate": "Gate",
+    "col_limit": "Limit",
+    "col_corrected": "Used",
+    "col_measure": "Error",
+    "col_error_before": "Before",
+    "col_error_after": "After",
     # titles of the tables, and how to read them
     "chain_title": "The steps, from the map to the result",
     "chain_note": "What a step writes, a later one reads. Pick a step to see its page.",
@@ -594,6 +1202,195 @@ WORDS: dict[str, str] = {
     "matching_title": "How a run or lift gets its id",
     "matching_note": "The rules are tried in this order for every run and lift of the new map, and the first that fits decides. "
                      "Runs are only compared with runs, and lifts with lifts.",
+    "ratings_title": "From rating to class",
+    "ratings_note": "OSM has more ratings than the model has classes. Ratings that say nearly the same share a class.",
+    "no_class": "none, predicted only",
+    "no_rating": "no rating",
+    "other_spellings": "other spellings",
+    "put_right": "put right by R01",
+    "unknown_ratings": "unknown ratings",
+    "class_unknown": "none, dropped by R04",
+    "untagged_title": "Runs without a tag",
+    "untagged_note": "They count as not gladed, not lit and so on; for grooming they have a value of their own.",
+    "predictors_title": "The predictors",
+    "predictors_note": "All figures that may help to predict a rating, by block. A model uses only some of them; the page about "
+                       "choosing the predictors shows how the lists came about. The share that is missing was measured on the "
+                       "development runs.",
+    "not_analysed": "not analysed",
+    "never_used": "never a predictor",
+    "used_by_none": "none",
+    "statuses_title": "What became of the runs",
+    "rules_title": "The rules",
+    "rules_note": "They are applied in this order. Runs left are those with a rating on the scale that no rule has dropped so "
+                  "far. R11 counts the runs it dropped; those it kept have a flag in the next table.",
+    "doubts_title": "The flags",
+    "doubts_note": "A flag changes nothing. It marks a run whose rating or terrain may be less certain, so that the results can "
+                   "be looked at with and without such runs. Runs that were dropped have their flags too.",
+    "dropped_title": "Share of the runs dropped, by class",
+    "dropped_note": "If one class lost far more runs than the others, the models would see a crooked picture of it.",
+    "splits_title": "The parts, and the share of each class in them",
+    "splits_note": "The classes should have about the same share in every part.",
+    "folds_title": "The folds of the development runs",
+    "seeds_title": "The seeds",
+    "seeds_note": "A used seed above the first one means that the draws before it were not even enough. The trails of the "
+                  "in-resort test set are drawn once, with the first seed of the first line.",
+    "seed_test": "Out-of-resort test set",
+    "seed_repeat": "Development folds, repeat {repeat}",
+    "groups_title": "The largest groups of each part",
+    "groups_note": "The numbers of the groups are given anew with every build of the dataset.",
+    "funnel_title": "The stages, in order",
+    "funnel_note": "A line per stage and list. In the first stages one list serves all models; later linear models and tree "
+                   "models have lists of their own. A stage that had nothing to do has a dash.",
+    "blocks_title": "What each block is worth",
+    "blocks_note": "RPS of XGBoost (F4) on held-out development runs, {folds}. Lower is better, so a difference above zero means "
+                   "that the list is worse after the change.",
+    "taken_out": "taken out",
+    "added": "added",
+    "joins": "joins the lists",
+    "joins_not": "does not join",
+    "joins_never": "only measured",
+    "lists_title": "The finished lists",
+    "prepared:linear": "This is the list of F1.",
+    "prepared:linear_full": "This is the list of F2.",
+    "prepared:tree": "Only the neural network (F6) gets this list in the form shown here. F3, F4 and F5 use the same predictors "
+                     "with their raw values and gaps.",
+    "families_title": "Baselines and models",
+    "tried_title": "The settings that were tried",
+    "tried_note": "What is not listed here is the same for every try; see `FAMILY_PARAMS` above.",
+    "stages_title": "The stages",
+    "stages_note": "One run of the script goes through all of them. Everything is about development runs, and every score is "
+                   "that of runs that the model did not see.",
+    "fits_title": "How often each model was fitted",
+    "order_title": "Which setting is simpler",
+    "order_note": "For the rule of the simplest within one standard error.",
+    "smaller": "{name}: smaller is simpler",
+    "larger": "{name}: larger is simpler",
+    "nothing_to_tune": "nothing to tune",
+    "candidates_title": "The candidates",
+    "recommended_title": "Why one is recommended",
+    "recommended_note": "The simplest comes first. RPS on held-out development runs, {folds}. The recommended candidate is the "
+                        "first that is at most one standard error worse than the best.",
+    "gates_title": "The gates",
+    "gates_note": "Figures of held-out development runs, {folds}.",
+    "passed": "passed",
+    "failed_because": "failed: {message}",
+    "temperatures_title": "The temperatures",
+    "errors_title": "The errors before and after a correction",
+    "errors_note": "Out-of-fold predictions of the development runs, {folds}. After means after the correction, also where it "
+                   "was not used in the end because it did not help or was not needed.",
+    # the blocks of predictors
+    "block:A": "What the elevation step says about the whole run.",
+    "block:B": "How much of the run is how steep, once for the ground and once along the run.",
+    "block:C": "Figures that the elevation step does not have, worked out from every measured point of the run.",
+    "block:D": "How long the run is, how far it drops, and what its line looks like.",
+    "block:E": "What lies around the run. The limits for inside and near are on the page about the surroundings.",
+    "block:F": "What mappers noted about the run besides its rating. Such notes are often missing.",
+    "block:G": "How the run compares with the others of its resort. Resorts rate their runs against each other.",
+    "block:H": "How good the heights are.",
+    "block:I": "Which way the ground faces. The sun and the wind change the snow, but not the terrain.",
+    "block:X1": "Where the run is. A model must not learn resorts by heart, so these are never used. What they would add is only "
+                "measured, on the page about choosing the predictors.",
+    "block:X2": "Words in the name. A name can give the rating away, so these are never used either. What they would add is only "
+                "measured.",
+    # what became of a run in clean_dataset.py
+    "status:model": "Has a class and no fault: it teaches or tests the models.",
+    "status:score_only": "Has no class, because it has no rating or is rated freeride: it only gets a prediction.",
+    "status:dropped": "A rule dropped it: it teaches nothing, tests nothing and gets no prediction.",
+    "done:repair": "put right",
+    "done:score_only": "only gets a prediction",
+    "done:drop": "dropped",
+    "done:flag": "flagged",
+    "doubt:very_short": "Shorter than {model_config.VERY_SHORT_M} m.",
+    "doubt:flat": "Less than {model_config.FLAT_VERTICAL_M} m between its highest and its lowest point.",
+    "doubt:overlaps_longer_run": "Lies along a longer run that has another name.",
+    "doubt:drawn_uphill": "The line does not end lower than it starts: it was drawn uphill.",
+    "doubt:steep_flag": "Has a grade over {elevation.STEEP_PCT}%.",
+    "doubt:dem_coarse": "Some heights come from a coarse elevation model.",
+    "doubt:mixed_sources": "The heights come from more than one elevation model.",
+    "doubt:label_conflict": "Its pieces had different ratings. The hardest was kept.",
+    "doubt:short": "At least {model_config.VERY_SHORT_M} m long, but shorter than {model_config.SHORT_M} m.",
+    "doubt:very_long": "Longer than {model_config.VERY_LONG_M} m.",
+    "doubt:is_road": "Is a road or path as well.",
+    "doubt:closed_loop": "Ends about where it starts, so it has no sinuosity.",
+    "doubt:aspect_missing": "The ground is so flat that it faces nowhere. Its direction is set to neutral values.",
+    "split:dev": "Development: the models learn from these runs, and every choice is made on them.",
+    "split:test": "Out-of-resort test: whole groups that no model has seen.",
+    "split:test_in": "In-resort test: trails of groups of which the models know other trails.",
+    # the stages of selection_log.csv, by stage and list
+    "stage:allowlist/both": "What is not on the list of allowed predictors. The blocks {model_config.OPTIONAL_BLOCKS} come "
+                            "later, as whole blocks.",
+    "stage:quality/both": "What is missing for more than a share of {model_config.MAX_MISSING_SHARE} of the runs, or has the "
+                          "same value for more than {model_config.MAX_ONE_VALUE_SHARE} of them.",
+    "stage:power/both": "What says next to nothing about the rating: a mean information value under {model_config.MIN_IV} and an "
+                        "accuracy ratio under {model_config.MIN_UNIVARIATE_AR}, both at once.",
+    "stage:redundancy/tree": "All but the strongest of each cluster with a correlation over {model_config.TREE_CLUSTER_RHO}.",
+    "stage:redundancy/linear": "The single steepness bands, because linear models use the shares over an angle. What does not "
+                               "rise or fall steadily with the rating (rank correlation under {model_config.MONOTONE_RHO} over "
+                               "the bins) or goes against the expected direction. All but the strongest of each cluster with a "
+                               "correlation over {model_config.LINEAR_CLUSTER_RHO}. Then one at a time until no VIF is over "
+                               "{model_config.VIF_LIMIT}.",
+    "stage:block join/both": "Each of the blocks {model_config.OPTIONAL_BLOCKS} that does not lower the RPS by more than one "
+                             "standard error.",
+    "stage:redundancy with blocks/linear": "The same as for the list of the linear models before, once more, because a block has "
+                                           "joined it.",
+    "stage:pruning/tree": "What is no more important to XGBoost (F4) than the best of {len(model_config.PROBE_COLUMNS)} columns "
+                          "of random numbers, unless the list is worse by more than one standard error without all of these.",
+    "stage:backward elimination/linear": "For F1 only: one at a time what has the wrong sign or a p-value over "
+                                         "{model_config.MAX_P}, as long as the RPS rises by {model_config.MAX_RPS_LOSS} at most. "
+                                         "More go if over {model_config.MAX_LINEAR_PREDICTORS} are left.",
+    "stage:spline/linear": "Nothing. For F1 only: a predictor gets a curve instead of a straight line when that lowers the RPS "
+                           "by more than one standard error.",
+    # the baselines and the kinds of model
+    "family:B0": "Gives every run the shares that the classes have among the runs it learned from, whatever the terrain.",
+    "family:B1": "An ordered logit with a single predictor, `slope_p90_deg`: a rule that looks only at how steep the steep part "
+                 "of a run is.",
+    "family:B2": "An ordered logit with a single predictor, `slope_p90_grp_rank`: how steep the run is among the runs of its "
+                 "group.",
+    "family:F1": "One weighted sum of the predictors says how hard a run is, and a cut between each two classes divides this "
+                 "scale. Every weight can be read. The same weights must do for every cut.",
+    "family:F2": "A weighted sum for each class. The larger the sum, the more probable the class. It does not know that the "
+                 "classes have an order. Large weights cost something, so that weak predictors get small ones or none.",
+    "family:F3": "The mean of many decision trees. Each is grown on a random part of the runs and looks at a random part of the "
+                 "predictors at every fork.",
+    "family:F4": "Many small decision trees, one after the other, each correcting the mistakes of those before it. A single "
+                 "model gives the probabilities of all classes.",
+    "family:F5": "The same kind of trees, but a model of its own for every step of the scale: is the run harder than easy, "
+                 "harder than intermediate, and so on. A step can't be more probable than the one below it; where it comes out "
+                 "so, it is lowered. When a steepness predictor grows, the answer may not fall.",
+    "family:F6": "A small neural network: layers of weighted sums with a bend in between, which can follow any curve. How long "
+                 "it learns is one of its settings.",
+    # the stages of train_models.py, and the runs each looks at
+    "train:1": "Describe every candidate predictor, and drop the weak ones and those that repeat others.",
+    "train:2": "Take each block of predictors out or add it, to see what it is worth. The blocks "
+               "{model_config.OPTIONAL_BLOCKS} join only if they help.",
+    "train:3": "Drop from the list for tree models what is no better than random numbers.",
+    "train:4": "Shorten the list of F1, and look for curves.",
+    "train:5": "Repeat the choice of the predictors on parts of the runs, to see how much it depends on them.",
+    "train:6": "Try many settings of every kind of model that has some.",
+    "train:7": "Score the best {model_config.TOP_SETTINGS} settings of each kind, F1 and the baselines again, and choose one "
+               "setting per kind.",
+    "train:8": "Check the assumption of F1: the same weights at every cut between two classes.",
+    "train:9": "Choose the candidates, and correct their probabilities where that helps.",
+    "train:10": "Fit the candidates on fewer runs, to see whether more runs would make them better.",
+    "train:11": "See how much easier new trails of known resorts are, and whether the runs without a rating look different.",
+    "train:12": "Fit the candidates and the baselines on all development runs, and freeze the candidates.",
+    "folds:1": "all development runs",
+    "folds:2": "{first}",
+    "folds:3": "{first}",
+    "folds:4": "{first}; signs and p-values from all development runs",
+    "folds:5": "the runs outside each fold of the first repeat",
+    "folds:6": "{first}",
+    "folds:7": "{final}",
+    "folds:8": "all development runs",
+    "folds:9": "the scores from which the settings were chosen; for the correction out-of-fold predictions, {second}",
+    "folds:10": "{second}",
+    "folds:11": "folds of whole trails; for the comparison also the runs without a rating, but only their terrain",
+    "folds:12": "all development runs",
+    # the gates of train_models.py
+    "gate:better than the slope rule": "Its RPS less that of the slope rule (B1). It must be below the limit, which is "
+                                       "{model_config.GATE_SE} standard errors under zero.",
+    "gate:no sign of leakage": "Its accuracy at resorts that were held out. It must not be over the limit: that would be too "
+                               "good to be true.",
     # the rules of clean_features.py
     "keep:natural": "Anything tagged `natural`: woods, single trees, peaks, cliffs, rock, glaciers, wetlands. Not water bodies, "
                     "and not clearcuts that are mapped as forest.",
@@ -676,4 +1473,11 @@ CHECKED: dict[str, str] = {
     "run_features.py": "1a6dbf1ca62173224634ada63b5412c8",
     "load_database.py": "61d1a269373ff6307dff4d75c90304c0",
     "feature_ids.py": "ff537a0fd852e303eff7c19d1bdbd0cf",
+    "build_dataset.py": "36c2755e18fe219ef05cfdf173a38a9b",
+    "sample_features.py": "4e7af66ca2d5ae955227541a051a2394",
+    "run_groups.py": "447c64418202264e1aedf08c66d4234a",
+    "clean_dataset.py": "7b0ec4a7f82c5b5bf13da993060e51d9",
+    "variable_analysis.py": "351c20a863bb1edec2dbd62852e40079",
+    "ordinal_models.py": "4ea1664123bf37c6829a574c81adf15b",
+    "train_models.py": "e19bdd5125d82d546d554330f856a890",
 }

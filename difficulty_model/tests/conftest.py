@@ -3,7 +3,7 @@
 make_model_frame returns a small frame with the columns and the structure of
 difficulty_model_data.csv, so that training, evaluation and dashboard tests need no real data.
 quick_model_dir is a data folder with that dataset and everything a --quick run makes of it, up to the
-dashboard.
+dashboard and the process pages.
 SPEC and CANDS stand for the predictor lists and the three candidates where any will do.
 """
 
@@ -28,6 +28,7 @@ import clean_dataset as cd  # noqa: E402
 import evaluate_models as ev  # noqa: E402
 import model_config as mc  # noqa: E402
 import model_dashboard as md  # noqa: E402
+import process_pages as pp  # noqa: E402
 import run_groups as rg  # noqa: E402
 import train_models as tm  # noqa: E402
 from merge_features import map_link  # noqa: E402
@@ -257,8 +258,8 @@ def make_manifests(frame: pd.DataFrame) -> dict[str, dict]:
 def quick_model_dir(tmp_path_factory, model_frame) -> Path:
     """A data folder with the made-up dataset, on which the scripts have run once with --quick.
 
-    The dataset files are in <folder>/model, the results of training and evaluation and the dashboard in
-    <folder>/model/quick. Shared by all tests, so copy it before changing anything.
+    The dataset files are in <folder>/model; the results of training and evaluation, the dashboard and the
+    process pages are in <folder>/model/quick. Shared by all tests, so copy it before changing anything.
     """
     data_dir = tmp_path_factory.mktemp("quick")
     folder = mc.model_dir(data_dir)
@@ -272,4 +273,5 @@ def quick_model_dir(tmp_path_factory, model_frame) -> Path:
         tm.main(["--data-dir", str(data_dir), "--quick", "--jobs", "4"])
     ev.main(["--data-dir", str(data_dir), "--quick", "--jobs", "4"])
     md.main(["--data-dir", str(data_dir), "--quick"])
+    pp.main(["--data-dir", str(data_dir), "--quick"])
     return data_dir

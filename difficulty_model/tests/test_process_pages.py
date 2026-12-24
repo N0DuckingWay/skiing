@@ -10,20 +10,26 @@ import dataclasses
 import hashlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 from html import unescape
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE_DIR))
 
+import build_dataset as bd  # noqa: E402
+import clean_dataset as cd  # noqa: E402
 import model_config as mc  # noqa: E402
 import model_dashboard as md  # noqa: E402
+import model_metrics as mm  # noqa: E402
 import process_pages as pp  # noqa: E402
 import process_text as pt  # noqa: E402
+import train_models as tm  # noqa: E402
 
 import download_dem  # noqa: E402
 import elevation  # noqa: E402
@@ -59,6 +65,11 @@ def page_of(data_dir, quick=False):
     return without_docstrings((folder / "difficulty_model_process.html").read_text(encoding="utf-8"))
 
 
+def process(quick_model_dir):
+    """The pages about the quick run on the made-up dataset."""
+    return page_of(quick_model_dir, quick=True)
+
+
 def text_of(html, key):
     """The page of one step."""
     return re.search(rf'<section class="step" id="{key}".*?</section>', html, re.S)[0]
@@ -73,6 +84,20 @@ def rows_of(html):
     """The cells of every table row, as plain text; a row of heads is an empty list."""
     return [[unescape(re.sub(r"<[^>]+>", "", cell)).strip() for cell in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)]
             for row in re.findall(r"<tr[^>]*>.*?</tr>", html, re.S)]
+
+
+@pytest.fixture
+def copy_of_quick(quick_model_dir, tmp_path):
+    """A copy of the quick run that a test may change, and how to build its pages again."""
+    shutil.copytree(quick_model_dir, tmp_path / "copy")
+
+    def rebuilt(name=None, **changes):
+        if name:
+            path = tmp_path / "copy" / "model" / "quick" / name
+            path.write_text(json.dumps(json.loads(path.read_text()) | changes))
+        pp.main(["--data-dir", str(tmp_path / "copy"), "--quick"])
+        return process(tmp_path / "copy")
+    return tmp_path / "copy" / "model" / "quick", rebuilt
 
 
 # ---------------------------------------------------------------- texts
@@ -110,6 +135,20 @@ def test_a_text_that_may_be_out_of_date_says_so(monkeypatch):
     assert set(pt.CHECKED) == {script for step in pt.STEPS for script in step.scripts} - {"process_text.py"}
     monkeypatch.setitem(pt.CHECKED, "merge_features.py", "older")
     assert "merge_features.py" in pp.stale_texts() and "since this text was last checked" in pp.step_html(STEP["merge"], {})
+
+
+def test_every_predictor_is_defined_and_its_numbers_are_its_own():
+    assert set(pt.PREDICTORS) == {name for block in mc.BLOCKS.values() for name in block} and all(pt.PREDICTORS.values())
+    for name, text in pt.PREDICTORS.items():
+        assert not typed_numbers(text, allowed=re.findall(r"\d+", name)), (name, text)  # "over 30 degrees" for slope_over_30_pct
+
+
+def test_texts_of_the_steepness_columns_say_what_their_names_say():
+    assert "10 to 20 degrees" in pt.PREDICTORS["slope_10_20_pct"] and "10 to 20 degrees" in pt.PREDICTORS["along_10_20_pct"]
+    assert "30 degrees or more" in pt.PREDICTORS["slope_over_30_pct"] and "under 10 degrees" in pt.PREDICTORS["slope_0_10_pct"]
+    assert "climb" in pt.PREDICTORS["along_under_10_pct"] and "climb" not in pt.PREDICTORS["slope_0_10_pct"]
+    assert "steepest 200 m" in pt.PREDICTORS["steepest_200m_deg"] and "75%" in pt.PREDICTORS["slope_p75_deg"]
+    assert all(word in pt.PREDICTORS["name_glade"] for word in mc.NAME_KEYWORDS["name_glade"])
 
 
 # ---------------------------------------------------------------- settings and numbers in sentences
@@ -173,6 +212,51 @@ def test_settings_recorded_under_another_name():
     spacing = rows["MIN_SPACING_M"]                                                             # its path is a place in a list
     assert (spacing["value"], spacing["code_now"]) == (2.0, elevation.MIN_SPACING_M)
     assert (rows["MAX_SPACING_M"]["value"], rows["MAX_SPACING_M"]["code_now"]) == (30.0, None)
+
+
+def test_a_value_that_nobody_has_comes_from_nowhere():
+    step = dataclasses.replace(STEP["filter"], settings=(pt.Setting("Distance from a run", path="settings.miles"),))
+    [row] = pp.settings_rows(step, {})
+    assert (row["value"], row["source"]) == ("not recorded", "")
+    assert rows_of(pp.settings_table(step, {}))[-1] == ["Distance from a run", "not recorded", "", ""]
+    [row] = pp.settings_rows(step, {"out/manifest.json": {"settings": {"miles": 10.0}}})
+    assert (row["value"], row["source"]) == (10.0, "manifest")
+
+
+MODEL_STEPS = ("selection", "transforms", "models", "tuning", "candidates", "calibration")
+
+
+@pytest.mark.parametrize("key", MODEL_STEPS)
+def test_settings_of_the_models_count_as_recorded_while_the_hash_is_the_same(key):
+    note = "Settings changed since the candidates were frozen; the values below are today's."
+    for stored, sources, notes in ((mc.config_hash(), {"manifest"}, 0), ("other", {"code"}, 1), (None, {"code"}, 0)):
+        records = {"model/candidates.json": {"config_hash": stored}} if stored else {}
+        assert {row["source"] for row in pp.settings_rows(STEP[key], records)} == sources
+        html = unescape(pp.step_html(STEP[key], records))
+        assert html.count(note) == notes and "the code now says" not in html
+        if notes:
+            assert html.index(pt.WORDS["head_settings"]) < html.index(note) < html.index(STEP[key].settings[0].label)
+
+
+@pytest.mark.parametrize("key", ["dataset", "cleaning", "splits"])
+def test_settings_of_the_dataset_are_compared_with_its_own_record(key):
+    step, other = STEP[key], {"model/candidates.json": {"config_hash": "other"}}
+    for record, sources, notes in (({"rules": {"config_hash": mc.config_hash()}}, {"manifest"}, 0),
+                                   ({"rules": {"config_hash": "other"}}, {"code"}, 1), ({}, {"code"}, 0)):
+        records = other | {step.manifest: record}
+        assert {row["source"] for row in pp.settings_rows(step, records)} == sources
+        html = unescape(pp.step_html(step, records))
+        assert html.count(pt.WORDS["settings_changed_data"]) == notes and pt.WORDS["settings_changed"] not in html
+    today = {"dataset": bd, "cleaning": cd, "splits": cd}[key].rules_hash()        # it covers the settings as well
+    assert {row["source"] for row in pp.settings_rows(step, {step.manifest: {"rules_hash": today}})} == {"manifest"}
+
+
+def test_the_table_of_settings_is_for_readers():
+    record = {"model/candidates.json": {"config_hash": mc.config_hash()}}
+    assert {row[3] for row in rows_of(pp.settings_table(STEP["tuning"], record)) if row} == {pt.WORDS["from_hash"]}
+    assert "\N{DAGGER}" not in pp.step_html(STEP["calibration"], record)
+    meaning = {row[0]: row[2] for row in rows_of(pp.settings_table(STEP["dem"], {})) if row}["KEEP_MARGIN_M"]
+    assert "set to no data" in meaning and "NaN" in pp.constant_notes(download_dem.__file__)["KEEP_MARGIN_M"]
 
 
 def test_constant_notes_come_from_the_source():
@@ -309,6 +393,7 @@ def test_a_data_folder_without_any_record_still_gives_all_pages(tmp_path):
     pp.main(["--data-dir", str(tmp_path)])
     html = page_of(tmp_path)
     assert html.count('<section class="step"') == len(pt.STEPS)
+    assert re.search(r'<nav class="steps">\s*<ol aria-label="Steps">', html)
     assert re.findall(r'<nav class="steps">.*?</nav>', html, re.S)[0].count('href="#') == len(pt.STEPS)
     assert html.count("No record of this step was found") == sum(s.manifest is not None for s in pt.STEPS)
     assert not re.search(r"<script[^>]+src=", html)
@@ -601,3 +686,283 @@ def test_tables_cope_with_records_that_lack_a_part(step):
     for record in ({}, {"layers": {}, "summary": {}, "regions": [], "sources": []}, {"layers": {"lines": {}}, "regions": [{}],
                                                                                      "sources": [{}]}):
         assert "<section" in pp.step_html(step, {step.manifest: record} if step.manifest else {})
+
+
+# ---------------------------------------------------------------- from the dataset to calibration
+
+def test_cleaning_page_shows_every_rule_with_this_runs_counts(quick_model_dir):
+    lines = {row[0]: row for row in rows_of(text_of(process(quick_model_dir), "cleaning")) if row and row[0] in cd.RULES}
+    funnel = json.loads((quick_model_dir / "model" / "difficulty_cleaning.json").read_text())["funnel"]
+    assert list(lines) == list(cd.RULES)
+    for row in funnel:
+        assert lines[row["rule"]][1:4] == [cd.RULES[row["rule"]][1], f'{row["n"]:,}', f'{row["n_left"]:,}']
+
+
+def test_cleaning_page_shows_what_became_of_the_runs(quick_model_dir):
+    record = json.loads((quick_model_dir / "model" / "difficulty_cleaning.json").read_text())
+    html = text_of(process(quick_model_dir), "cleaning")
+    lines = {row[0]: row for row in rows_of(html) if row}
+    assert list(pp.words_for("status")) == list(cd.STATUSES) and list(pp.words_for("doubt")) == list(cd.FLAGS)
+    assert all(lines[status][-1] == f"{record['status_counts'].get(status, 0):,}" for status in cd.STATUSES)
+    assert all(lines[flag][-2:] == [rule, f"{record['flag_counts'][flag]:,}"] for flag, rule in cd.FLAGS.items())
+    changed = {"dropped_share_by_class": {"easy": 0.125, "unlabelled": 0.5}, "status_counts": {"model": 5}}
+    rows = rows_of(pp.TABLES["cleaning"](STEP["cleaning"], {"model/difficulty_cleaning.json": changed}))
+    assert ["easy", "12.5%"] in rows and ["no rating", "50.0%"] in rows and ["advanced", md.DASH] in rows
+    assert next(row for row in rows if row and row[0] == "dropped")[-1] == "not recorded"    # by scripts nobody knows
+
+
+def test_dataset_page_leads_from_rating_to_class(copy_of_quick):
+    folder, rebuilt = copy_of_quick
+    path = folder.parent / "difficulty_dataset.json"
+    counts = {"easy": 4111, "Easy": 6, "Advanced": 4, bd.NO_LABEL: 1203, "freeride": 1663}
+    path.write_text(json.dumps(json.loads(path.read_text()) | {"rows_by_raw_label": counts}))
+    lines = [row[:3] for row in rows_of(text_of(rebuilt(), "dataset"))]
+    assert all([rating, mc.CLASS_NAMES[k], f"{counts.get(rating, 0):,}"] in lines for rating, k in mc.TARGET_MAP.items())
+    assert ["no rating", "none, predicted only", "1,203"] in lines and ["freeride", "none, predicted only", "1,663"] in lines
+    assert ["other spellings", "put right by R01", "10"] in lines
+
+
+def test_a_share_among_the_counts_is_a_percentage():
+    record = {"model/difficulty_dataset.json": {"groups": {"n_groups": 909, "largest_share": 0.0400273}}}
+    values = {row["label"]: row["value"] for row in pp.fact_rows(STEP["dataset"], record)}
+    assert values["Largest group, as a share of all runs"] == "4.0%" and values["Groups of runs"] == "909"
+    assert values["Runs"] == pt.WORDS["not_recorded"]
+    empty = {row["label"]: row["value"] for row in pp.fact_rows(STEP["dataset"], {})}
+    assert set(empty.values()) == {pt.WORDS["not_recorded"]}
+
+
+def test_ratings_nobody_knows_are_not_put_right():
+    def lines(counts):
+        records = {"model/difficulty_dataset.json": {"rows_by_raw_label": counts}} if counts else {}
+        return {row[0]: row[1:3] for row in rows_of(pp.TABLES["dataset"](STEP["dataset"], records)) if row}
+
+    found = lines({"easy": 2, "easy;expert": 3, "purple": 4})
+    assert found["other spellings"][1] == "3" and found["unknown ratings"] == ["none, dropped by R04", "4"]
+    assert "unknown ratings" not in lines({"easy": 2})
+    assert lines({})["easy"] == ["easy", "not recorded"] and lines({})["no rating"][1] == "not recorded"
+
+
+def test_dataset_page_defines_every_predictor(quick_model_dir):
+    folder = quick_model_dir / "model" / "quick"
+    spec, html = json.loads((folder / "feature_spec.json").read_text()), text_of(process(quick_model_dir), "dataset")
+    analysed = pd.read_csv(folder / "variable_analysis.csv").set_index("variable")["missing_pct"]
+    lines = {row[0]: row[1:] for row in rows_of(html) if len(row) == 4 and row[0] in pt.PREDICTORS}
+    assert list(lines) == [name for block in mc.BLOCKS.values() for name in block]
+    assert all(f"<h4>{md.block_text(block)}</h4>" in html for block in mc.BLOCKS)
+    for name, (text, missing, used) in lines.items():
+        assert text
+        if name in mc.BLOCKS["X1"] + mc.BLOCKS["X2"]:
+            assert (missing, used) == ("not analysed", "never a predictor")
+            continue
+        users = [family for family, which in mc.FAMILY_LISTS.items() if name in spec[which]["columns"]]
+        assert missing == f"{analysed[name]:.1f}%" and [one for one in used.split(", ") if one in mc.FAMILY_LISTS] == users
+    assert "B1" in lines["slope_p90_deg"][2] and "B2" in lines["slope_p90_grp_rank"][2]
+    assert "difficulty_raw" in words_of(html) and "merge_conflicts" in words_of(html)           # what may never be a predictor
+    bare = {row[0]: row[2:] for row in rows_of(pp.TABLES["dataset"](STEP["dataset"], {})) if len(row) == 4}
+    assert bare["length_m"] == ["not recorded", "not recorded"] and bare["lat"] == ["not analysed", "never a predictor"]
+
+
+def test_splits_page_shows_sizes_seeds_and_classes(quick_model_dir):
+    splits = json.loads((quick_model_dir / "model" / "difficulty_cleaning.json").read_text())["splits"]
+    rows = rows_of(text_of(process(quick_model_dir), "splits"))
+    total = sum(splits["rows_by_split"].values())
+    assert list(pp.words_for("split")) == list(cd.SPLITS)
+    for name, n in splits["rows_by_split"].items():
+        [row] = [row for row in rows if row and row[0] == name]
+        shares = splits["class_shares"][name]
+        assert row[2:] == [f"{n:,}", f"{100 * n / total:.1f}%", *(f"{100 * shares[c]:.1f}%" for c in mc.CLASS_NAMES)]
+    for repeat in (1, 2, 3):
+        for fold, n in enumerate(splits["fold_sizes"][f"r{repeat}"]):
+            shares = splits["class_shares"][f"r{repeat}"][fold]
+            assert [str(repeat), str(fold), f"{n:,}", *(f"{100 * shares[c]:.1f}%" for c in mc.CLASS_NAMES)] in rows
+    seeds = [row[1:] for row in rows if len(row) == 3 and row[2].isdigit()]
+    first_seeds = {"test": mc.SEED} | {f"r{i}": seed for i, seed in enumerate(mc.CV_SEEDS, start=1)}
+    assert seeds == [[str(first), str(splits["seeds"][name])] for name, first in first_seeds.items()]
+    largest = splits["largest_groups"]["test"][0]
+    assert [md.SPLIT_NAMES["test"], largest["group_id"], f"{largest['rows']:,}", f"{100 * largest['share']:.1f}%"] in rows
+
+
+def test_selection_page_counts_the_log(quick_model_dir):
+    log = pd.read_csv(quick_model_dir / "model" / "quick" / "selection_log.csv")
+    counted = pd.crosstab([log["stage"], log["list"]], log["decision"]).reindex(columns=["kept", "dropped"], fill_value=0)
+    lines = {tuple(row[:2]): row for row in rows_of(text_of(process(quick_model_dir), "selection")) if len(row) >= 4}
+    for (stage, name), numbers in counted.iterrows():
+        assert lines[stage, name][2:4] == [f"{numbers['kept']:,}", f"{numbers['dropped']:,}"], (stage, name)
+
+
+def test_selection_page_has_every_stage_in_order_and_says_what_was_skipped(quick_model_dir):
+    log = pd.read_csv(quick_model_dir / "model" / "quick" / "selection_log.csv")
+    stages = [tuple(name.split("/")) for name in pp.words_for("stage")]
+    in_log = list(log[["stage", "list"]].drop_duplicates().itertuples(index=False, name=None))
+    assert [stage for stage in stages if stage in in_log] == in_log and (tm.AGAIN, "linear") in stages
+
+    def lines(log, quick):
+        records = {"model/selection_log.csv": log, "quick": quick} if log is not None else {"quick": quick}
+        return {tuple(row[:2]): row[2:4] for row in rows_of(pp.TABLES["selection"](STEP["selection"], records)) if len(row) == 5}
+
+    assert list(lines(log, True)) == stages and lines(log, True)[tm.SPLINE, "linear"] == ["skipped in quick mode"] * 2
+    assert tm.SPLINE not in set(log["stage"]) and lines(log, False)[tm.SPLINE, "linear"] == [md.DASH] * 2
+    assert lines(log[log["stage"] != tm.AGAIN], True)[tm.AGAIN, "linear"] == [md.DASH] * 2       # no block joined: nothing to do
+    assert set(map(tuple, lines(None, False).values())) == {("not recorded", "not recorded")}
+    more = pd.concat([log, log.tail(1).assign(stage="a new stage")])
+    assert lines(more, True)["a new stage", log["list"].iloc[-1]] in (["1", "0"], ["0", "1"])
+
+
+def test_selection_page_shows_the_blocks_and_the_lists(quick_model_dir):
+    folder = quick_model_dir / "model" / "quick"
+    ablation = json.loads((folder / "development.json").read_text())["block_ablation"]
+    spec, html = json.loads((folder / "feature_spec.json").read_text()), text_of(process(quick_model_dir), "selection")
+    rows = {row[0]: row for row in rows_of(html) if len(row) == 8}
+    assert set(rows) == {md.block_text(row["block"]) for row in ablation}
+    for row in ablation:
+        own = rows[md.block_text(row["block"])]
+        assert own[1] == {"removed": "taken out", "added": "added"}[row["change"]]
+        assert own[3:7] == [f"{row['rps_before']:.4f}", f"{row['rps']:.4f}", f"{row['diff']:+.4f}", f"{row['se']:.4f}"]
+        assert (own[7] == "joins the lists") == row["joins"]
+    assert "mean of 4 folds, repeat 1" in words_of(html)
+    lists = {row[0]: row[1:] for row in rows_of(html) if len(row) == 4 and row[0] in md.LIST_NAMES.values()}
+    for name, title in md.LIST_NAMES.items():
+        users = ", ".join(family for family, own in mc.FAMILY_LISTS.items() if own == name)
+        assert lists[title] == [users, str(len(spec[name]["columns"])), ", ".join(spec[name]["columns"])]
+
+
+def test_transforms_page_says_what_is_done_and_why(quick_model_dir):
+    folder = quick_model_dir / "model" / "quick"
+    transforms = json.loads((folder / "development.json").read_text())["transforms"]
+    html = text_of(process(quick_model_dir), "transforms")
+    rows = [row for row in rows_of(html) if len(row) == 5]
+    assert [row[:2] for row in rows] == [[entry["variable"], entry["steps"]] for name in ("linear", "linear_full", "tree")
+                                         for entry in transforms if entry["list"] == name]
+    assert all(row[4] for row in rows) and {row[2] for row in rows if "above 0 or not" in row[1]} <= {md.DASH}
+    capped = next(entry for entry in transforms if entry["upper_cap"] is not None)
+    assert any(row[0] == capped["variable"] and row[3] == pp.format_value(capped["upper_cap"]) for row in rows)
+    assert "raw values" in words_of(html)
+
+
+def test_model_pages_show_what_the_code_and_the_run_say(quick_model_dir):
+    html, folder = process(quick_model_dir), quick_model_dir / "model" / "quick"
+    frozen, tried = json.loads((folder / "candidates.json").read_text()), pd.read_csv(folder / "cv_results.csv")
+    assert all(family in text_of(html, "models") for family in ("B0", "B1", "B2", *mc.FAMILY_LISTS))
+    assert all(c["reason"] in unescape(text_of(html, "candidates")) for c in frozen["candidates"])
+    assert all(str(name) in text_of(html, "models") for space in mc.SEARCH_SPACES.values() for name in space)
+    lines = {row[0]: row for row in rows_of(text_of(html, "models")) if row}
+    assert all(str(n) in lines[family] for family, n in tried.groupby("family")["setting_id"].nunique().items()
+               if family in mc.SEARCH_SPACES)
+    assert "smoke test, not results" in html and not re.search(r"\bNaN\b", html)
+    assert "Settings changed since the candidates were frozen" not in html
+
+
+def test_every_family_and_stage_and_gate_has_its_words(quick_model_dir):
+    assert list(pp.words_for("family")) == [*tm.BASELINES, *mc.FAMILY_LISTS]
+    assert list(pp.words_for("block")) == list(mc.BLOCKS)
+    development = json.loads((quick_model_dir / "model" / "quick" / "development.json").read_text())
+    assert set(pp.words_for("gate")) == {row["gate"] for row in development["gates"]["checks"]}
+    stages = re.findall(r"^    (\d+)\. ", tm.__doc__, re.M)
+    assert stages == list(pp.words_for("train")) == list(pp.words_for("folds"))
+
+
+def test_tuning_page_shows_the_stages_the_fits_and_what_is_simpler(quick_model_dir):
+    fits = pd.read_csv(quick_model_dir / "model" / "quick" / "cv_results.csv")
+    html = text_of(process(quick_model_dir), "tuning")
+    rows = rows_of(html)
+    stages = [row for row in rows if len(row) == 3 and row[0].isdigit()]
+    assert [row[0] for row in stages] == [str(i + 1) for i in range(len(pp.words_for("train")))]
+    assert "4 folds, repeat 1" in stages[5][2] and "{" not in html
+    lines = {row[0]: row[2:] for row in rows if len(row) == 5}
+    for family, own in fits.groupby("family"):
+        numbers = [(own["stage"] == "tune").sum(), (own["stage"] == "final").sum(), int(own["not_converged"].sum())]
+        assert lines[family] == [f"{n:,}" for n in numbers], family
+    order = {row[0]: row[2] for row in rows if len(row) == 3 and row[0] in mc.COMPLEXITY}
+    assert order["F2"] == "C: smaller is simpler; l1_ratio: larger is simpler" and order["F1"] == "nothing to tune"
+
+
+def test_candidates_page_shows_settings_gates_and_the_recommended_one(copy_of_quick):
+    folder, rebuilt = copy_of_quick
+    frozen, development = (json.loads((folder / name).read_text()) for name in ("candidates.json", "development.json"))
+    rows = rows_of(text_of(process(folder.parents[1]), "candidates"))
+    name = {c["slot"]: f"{c['slot']}: {c['family']} {md.FAMILIES[c['family']]}" for c in frozen["candidates"]}
+    chosen = [row for row in rows if len(row) == 6 and row[0] in name.values() and row[1] not in pp.words_for("gate")]
+    assert [row[0] for row in chosen] == list(name.values())
+    for row, c in zip(chosen, frozen["candidates"]):
+        assert row[1:4] == [md.params_text(c["params"]), pp.format_value(c["n_trees"]), pp.format_value(c["temperature"])]
+        assert row[4] == c["reason"]
+        assert row[5] == ("yes" if c["slot"] == frozen["recommended"] else "no")
+    [close] = [row for row in rows if len(row) == 5 and row[0] == name[frozen["recommended"]]]
+    assert close[4] == "yes"                                                                 # within one SE of the best
+    scores = {row["family"]: row["rps"] for row in development["leaderboard"]}
+    assert close[1] == f"{scores[close[0].split()[1]]:.4f}"
+    checks = [row for row in rows if len(row) == 6 and row[1] in pp.words_for("gate")]
+    assert [row[5].partition(":")[0] == "passed" for row in checks] == [row["passed"] for row in development["gates"]["checks"]]
+    failed = development["gates"]["checks"][0] | {"passed": False, "message": "no better than <the> slope rule"}
+    html = text_of(rebuilt("development.json", gates={"checks": [failed], "info": []}), "candidates")
+    assert "failed: no better than <the> slope rule" in words_of(html) and "<the>" not in html
+
+
+def test_a_result_that_lacks_something_never_stops_a_page(quick_model_dir):
+    records = pp.load_records(quick_model_dir, True)
+    results = [name for name, record in records.items() if name.startswith("model/")]
+    assert {pp.CANDIDATES, pp.TRAINING, pp.LISTS, *pp.TABLE_FILES} <= set(results)
+    for name in results:
+        record, lesser = records[name], [{key: value for key, value in records.items() if key != name}]
+        for key, value in record.items() if isinstance(record, dict) else ():
+            lesser.append(records | {name: {other: own for other, own in record.items() if other != key}})
+            lesser += [records | {name: record | {key: {other: own for other, own in value.items() if other != inner}}}
+                       for inner in (value if name == pp.LISTS and isinstance(value, dict) else ())]
+        for found in lesser:
+            for key in (step.key for step in pt.STEPS if step.manifest is None or step.manifest.startswith("model/")):
+                assert "<section" in pp.step_html(STEP[key], found)
+
+
+def test_calibration_page_shows_the_errors_before_and_after(quick_model_dir):
+    folder = quick_model_dir / "model" / "quick"
+    calibration = json.loads((folder / "development.json").read_text())["calibration"]
+    frozen, html = json.loads((folder / "candidates.json").read_text()), text_of(process(quick_model_dir), "calibration")
+    rows = rows_of(html)
+    assert "Out-of-fold" in words_of(html) and "4 folds, repeat 1" in words_of(html)
+    for c in frozen["candidates"]:
+        name, found = f"{c['slot']}: {c['family']} {md.FAMILIES[c['family']]}", calibration[f"candidate_{c['slot']}"]
+        assert [name, f"{found['temperature']:.3f}", "yes" if found["used"] else "no"] in rows
+        for measure, before in found["before"].items():
+            assert [name, md.METRICS[measure][0], f"{before:.4f}", f"{found['after'][measure]:.4f}"] in rows
+
+
+def test_times_of_files_without_their_own_come_from_the_training(copy_of_quick):
+    _, rebuilt = copy_of_quick
+    html = rebuilt("development.json", started="2026-12-23T10:00:00+00:00", finished="2026-12-23T10:37:00+00:00")
+    assert all("37 min" in text_of(html, key) for key in ("selection", "tuning", "candidates"))  # feature_spec.json has no time
+
+
+def test_figures_of_the_runs_a_model_was_fitted_on_are_never_shown(copy_of_quick, quick_model_dir):
+    _, rebuilt = copy_of_quick
+    before = process(quick_model_dir)
+    html = rebuilt("development.json", train_metrics={m: dict.fromkeys(mm.METRIC_KEYS, 0.12345) for m in tm.MODEL_NAMES})
+    assert all(text_of(html, step.key) == text_of(before, step.key) for step in pt.STEPS if step.key != "provenance")
+    assert "0.123" not in html
+
+
+def test_settings_changed_since_the_freeze_are_announced(copy_of_quick):
+    _, rebuilt = copy_of_quick
+    html = rebuilt("candidates.json", config_hash="other")
+    assert [key for key in STEP if "Settings changed since the candidates were frozen" in text_of(html, key)] == list(MODEL_STEPS)
+
+
+@pytest.mark.parametrize("key, name", [("selection", "development.json"), ("tuning", "development.json")])
+def test_a_changed_model_script_is_named(quick_model_dir, key, name):
+    records = pp.load_records(quick_model_dir, quick=True)
+    assert "changed after the data was made" not in pp.script_state(STEP[key], records)
+    records[f"model/{name}"] = records[f"model/{name}"] | {"rules_hash": "older"}
+    assert "changed after the data was made" in pp.script_state(STEP[key], records)
+
+
+def test_a_quick_page_never_shows_numbers_of_the_full_training(copy_of_quick, tmp_path):
+    folder, _ = copy_of_quick
+    names = ["development.json", "metrics.json", "candidates.json", "feature_spec.json", "selection_log.csv", "cv_results.csv"]
+    for name in names:
+        shutil.move(folder / name, folder.parent / name)
+    records = pp.load_records(tmp_path / "copy", quick=True)
+    assert not {f"model/{name}" for name in names} & set(records) and "model/difficulty_cleaning.json" in records
+
+
+def test_nested_settings_can_be_told_apart():
+    assert pp.format_value({"F2": {"C": 1, "l1": 2}, "F3": {"depth": 3}}) == "F2: C: 1, l1: 2; F3: depth: 3"
+    assert pp.format_value({"alpha": ["log", 1], "size": [2]}) == "alpha: log, 1; size: 2"
