@@ -72,7 +72,7 @@ DATASET_STEMS = {"difficulty_dataset", "run_sample_features", "difficulty_model_
 CANDIDATES, TRAINING, LISTS = "model/candidates.json", "model/development.json", "model/feature_spec.json"
 SELECTION_LOG, ANALYSIS, FITS = "model/selection_log.csv", "model/variable_analysis.csv", "model/cv_results.csv"
 DATASET, CLEANING, RESULTS = "model/difficulty_dataset.json", "model/difficulty_cleaning.json", "model/metrics.json"
-VIEWER = f"model/{md.VIEWER_RECORD}"
+VIEWER, DATA = f"model/{md.VIEWER_RECORD}", "model/difficulty_model_data.csv"      # of DATA only size and time are looked at
 MORE_RECORDS = (CANDIDATES, TRAINING, RESULTS)                  # read besides those of the steps
 TABLE_FILES = (SELECTION_LOG, ANALYSIS, FITS)                   # read as tables
 TIMES_FROM = {LISTS: TRAINING, CANDIDATES: TRAINING}            # record without a time -> that of the training behind it
@@ -85,6 +85,7 @@ RULES_MODULES = {"merge_features", "elevation", "run_features"}     # their rule
 PLACEHOLDER = re.compile(r"\{(len\()?([\w-]+(?:\.[\w-]+)*)(\))?\}")     # what fill can fill in
 LEFT_OVER = re.compile(r"\{[^{}<]*\}?|\}")     # any brace on a finished page: a placeholder that fill left, or half of one
 MISSING = object()                      # returned by look_up for a place that a record does not have
+CHANGED = {pt.WORDS[name] for name in ("script_changed", "scripts_behind_changed")}     # what script_state says of a change
 
 
 # ---------------------------------------------------------------- scripts
@@ -201,8 +202,9 @@ def load_records(data_dir: Path, quick: bool) -> dict:
         ones. Beside them, under names that are no paths:
             quick             as given
             results_problem   a sentence that says so when metrics.json was left out, else ""
-            links             path of each review file that exists and is not empty -> its address from the page
-            signatures        size and time of every file that was read
+            links             path of each review file that exists and is not empty -> its address from the page, or None for
+                              a file that metrics.json came with when that was left out: it is about the other candidates too
+            signatures        size and time of every file that was read, and of DATA
     """
     wanted = [path for step in pt.STEPS for path in (step.manifest, step.compared) if path]
     records, signatures = {}, {}
@@ -211,15 +213,35 @@ def load_records(data_dir: Path, quick: bool) -> dict:
         if file.exists():
             records[path] = mc.read_table(file) if path in TABLE_FILES else read_json(file)
             signatures[path] = file_signature(file)
-    problem = md.results_problem(records.get(CANDIDATES), records.get(RESULTS))
+    if (data_dir / DATA).exists():
+        signatures[DATA] = file_signature(data_dir / DATA)
+    problem = told(md.results_problem, records.get(CANDIDATES), records.get(RESULTS))
     if problem:
         del records[RESULTS]
     page_folder, links = mc.model_dir(data_dir, quick), {}
-    for path in (path for step in pt.STEPS for path in step.review):
+    for step, path in ((step, path) for step in pt.STEPS for path in step.review):
         file = data_dir / place_of(path, quick)
         if file.exists() and file.stat().st_size:
-            links[path] = Path(os.path.relpath(file, page_folder)).as_posix()
+            of_others = problem and step.manifest == RESULTS
+            links[path] = None if of_others else Path(os.path.relpath(file, page_folder)).as_posix()
     return records | {"quick": quick, "results_problem": problem, "links": links, "signatures": signatures}
+
+
+def told(say: Callable[..., str], *about: object) -> str:
+    """Let a function of model_dashboard.py say something about some records.
+
+    Args:
+        say: The function, such as md.results_problem.
+        *about: Its arguments.
+
+    Returns:
+        What it says, or "" when a record lacks a part that it asks for. The log then warns.
+    """
+    try:
+        return say(*about)
+    except KeyError as error:
+        log.warning("%s can't tell: a record lacks %s", say.__name__, error)
+        return ""
 
 
 def look_up(record: object, path: str) -> object:
@@ -540,13 +562,16 @@ def script_state(step: pt.Step, records: dict) -> str:
         records: What load_records read.
 
     Returns:
-        A sentence of pt.WORDS: the same, changed since, or not compared (scripts_unchanged). "" for a step that names
-        neither scripts nor a record to compare (compared).
+        A sentence of pt.WORDS: the same, changed since (one of CHANGED: a step without scripts of its own speaks of those
+        behind it), or not compared (scripts_unchanged). "" for a step that names neither scripts nor a record to compare
+        (compared).
     """
     if not (step.scripts or step.compared):
         return ""
     same = scripts_unchanged(step.compared or step.manifest, records)
-    return pt.WORDS["script_not_compared" if same is None else "script_same" if same else "script_changed"]
+    if same is None:
+        return pt.WORDS["script_not_compared"]
+    return pt.WORDS["script_same" if same else "script_changed" if step.scripts else "scripts_behind_changed"]
 
 
 def times_of(record: dict) -> tuple[str | None, str | None]:
@@ -590,10 +615,8 @@ def opening_line(step: pt.Step, records: dict) -> str:
     frozen, quick = records.get(CANDIDATES), bool(records.get("quick"))
     if frozen is None:
         return md.freeze_line(None, None, quick)
-    try:
-        return f"{md.opening_words(frozen, records.get(RESULTS), quick)}."
-    except KeyError:                                        # candidates.json lacks a part
-        return pt.WORDS["opening_unknown"]
+    words = told(md.opening_words, frozen, records.get(RESULTS), quick)
+    return f"{words}." if words else pt.WORDS["opening_unknown"]
 
 
 def missing_record(step: pt.Step, records: dict) -> str:
@@ -1236,10 +1259,11 @@ def provenance_tables(step: pt.Step, records: dict) -> Markup:
         if other.manifest and other.key not in UNTIMED:
             pages.setdefault(TIMES_FROM.get(other.manifest, other.manifest), []).append(other.title)
     times = [(where(path), "; ".join(titles), *times_of(records.get(path, {}))) for path, titles in pages.items()]
-    versions = part_of(dataclasses.replace(step, manifest=TRAINING), records, "versions")
+    versions, quick = part_of(dataclasses.replace(step, manifest=TRAINING), records, "versions"), bool(records.get("quick"))
+    notes = ("all_commands_note", "all_commands_quick" if quick else "all_commands_test", "all_commands_heights")
     commands = Markup('<h3>{}</h3>\n<p>{}</p>\n<pre>{}</pre>\n').format(
-        pt.WORDS["all_commands_title"], fill(pt.WORDS["all_commands_note"], step, records),
-        "\n".join(command for other in pt.STEPS for command in commands_of(other)))
+        pt.WORDS["all_commands_title"], Markup(" ").join(fill(pt.WORDS[name], step, records) for name in notes),
+        "\n".join(command for other in pt.STEPS for command in commands_of(other, quick)))
     return (table("facts_title", [("col_what", "text"), ("col_value", "text")], facts)
             + table("hashes_title", [("col_record", "text"), ("col_hash", "text"), ("col_same_today", "text")], hashes,
                     "hashes_note")
@@ -1409,12 +1433,13 @@ def review_lines(step: pt.Step, records: dict) -> list[tuple[Markup, Markup]]:
         records: What load_records read. Uses links.
 
     Returns:
-        (link, or the name of a file that is missing or empty, with these words; what it holds) per file.
+        (link; what it holds) per file. A file that is missing or empty, or belongs to other candidates, has no link but its
+        name with these words.
     """
     notes, links, lines = dict(step.writes), records.get("links", {}), []
     for path in step.review:
-        name = path.rpartition("/")[2]
-        file = md.file_link(links[path]) if path in links else Markup("{} ({})").format(name, pt.WORDS["review_missing"])
+        why_not = pt.WORDS["review_of_others" if path in links else "review_missing"]
+        file = md.file_link(links[path]) if links.get(path) else Markup("{} ({})").format(path.rpartition("/")[2], why_not)
         lines.append((file, fill(notes.get(path, ""), step, records)))
     return lines
 
@@ -1424,14 +1449,78 @@ def docstring_of(script: str) -> str:
     return ast.get_docstring(ast.parse(script_path(script).read_text(encoding="utf-8")))
 
 
-def commands_of(step: pt.Step) -> list[str]:
-    """The commands that run the scripts of a step; a helper that can't be run alone has none."""
-    commands = []
-    for path in map(script_path, step.scripts):
-        if '__name__ == "__main__"' in path.read_text(encoding="utf-8"):
-            words = pt.WORDS.get(f"command_{path.name}", pt.WORDS["command"])
-            commands.append(words.format(folder=path.parent.name, script=path.name))
+def runnable(step: pt.Step) -> list[Path]:
+    """The scripts of a step that can be run; the others are helpers."""
+    return [path for path in map(script_path, step.scripts) if '__name__ == "__main__"' in path.read_text(encoding="utf-8")]
+
+
+def has_quick_results(step: pt.Step) -> bool:
+    """Whether a quick run makes the files of a step anew, in its own folder. The scripts of the step then know --quick."""
+    return any(place_of(path, quick=True) != path for path, _ in step.writes)
+
+
+def commands_of(step: pt.Step, quick: bool = False) -> list[str]:
+    """The commands that run the scripts of a step.
+
+    Args:
+        step: The step.
+        quick: Whether the pages are about a quick run. A script that has results of its own there gets --quick, and never
+            --final-test, which does not go with it.
+
+    Returns:
+        A line per script; none for a helper that can't be run alone.
+    """
+    commands = [pt.WORDS.get(f"command_{path.name}", pt.WORDS["command"]).format(folder=path.parent.name, script=path.name)
+                for path in runnable(step)]
+    if quick and has_quick_results(step):
+        commands = [pt.WORDS["quick_command"].format(command=command.removesuffix(" --final-test")) for command in commands]
     return commands
+
+
+def maker_of(step: pt.Step, quick: bool) -> str | None:
+    """Name the script that makes the record of a step.
+
+    Args:
+        step: The step.
+        quick: Whether the pages are about a quick run.
+
+    Returns:
+        The file name of the first script that can be run among the steps with this record, for a quick run with --quick if it
+        has results of its own there. None for a step without a record.
+    """
+    path = step.compared or step.manifest
+    record = TIMES_FROM.get(path, path)
+    makers = [(script.name, other) for other in pt.STEPS if record and other.manifest == record for script in runnable(other)]
+    if not makers:
+        return None
+    script, other = makers[0]
+    return pt.WORDS["quick_command"].format(command=script) if quick and has_quick_results(other) else script
+
+
+def tables_of(step: pt.Step, records: dict) -> Markup:
+    """The tables of a step (TABLES).
+
+    Args:
+        step: The step.
+        records: What load_records read.
+
+    Returns:
+        HTML; nothing for a step without tables. When a file that they are made from lacks a part of an entry, or a column, a
+        note stands in their place, and the log warns.
+
+    Raises:
+        KeyError, ValueError: No file is behind these tables, so it is a mistake in the code.
+    """
+    if step.key not in TABLES:
+        return Markup("")
+    try:
+        return TABLES[step.key](step, records)
+    except (KeyError, ValueError) as error:
+        script = maker_of(step, bool(records.get("quick")))
+        if script is None:
+            raise
+        log.warning("%s: no tables, because a file that they are made from lacks a part (%r)", step.key, error)
+        return Markup('<p class="warn">{}</p>\n').format(said("tables_missing", script=script))
 
 
 def step_html(step: pt.Step, records: dict) -> str:
@@ -1451,7 +1540,7 @@ def step_html(step: pt.Step, records: dict) -> str:
     place = keys.index(step.key) if step.key in keys else 0
     changed, stale = script_state(step, records), stale_texts()
     warnings = [pt.WORDS["stale"].format(script=script) for script in step.scripts if script in stale]
-    if changed == pt.WORDS["script_changed"]:
+    if changed in CHANGED:
         warnings, changed = [changed, *warnings], ""
     missing = missing_record(step, records)
     facts = [] if missing else [(filled(row["label"]), row["value"]) for row in fact_rows(step, records)]
@@ -1462,10 +1551,10 @@ def step_html(step: pt.Step, records: dict) -> str:
         "reads": files_table(step.reads, step, records), "writes": files_table(step.writes, step, records),
         "settings_note": settings_note(step, records), "settings": settings_table(step, records),
         "facts": table("", [("col_fact", "text"), ("col_value", "number")], facts),
-        "tables": TABLES[step.key](step, records) if step.key in TABLES else Markup(""),
+        "tables": tables_of(step, records),
         "checks": [filled(check) for check in step.checks], "review": review_lines(step, records),
         "more": [(heading, filled(text)) for heading, text in step.more],
-        "commands": commands_of(step), "commands_note": filled(pt.WORDS["commands_note"]),
+        "commands": commands_of(step, bool(records.get("quick"))), "commands_note": filled(pt.WORDS["commands_note"]),
         "docstrings": [(pt.WORDS["docstring"].format(script=script), docstring_of(script)) for script in step.scripts]}
     marked = any('class="mark"' in str(part) for part in parts.values())
     return SECTION.render(step=step, words=pt.WORDS, marked=marked, before=pt.STEPS[place - 1] if place else None,
@@ -1614,6 +1703,27 @@ def rules_hash(records: dict | None = None) -> str:
     return md5_of(rules(records))
 
 
+def banners(records: dict) -> list[tuple[str, str]]:
+    """The warnings above all pages. The dashboard gives the same ones, in the same words but for the first.
+
+    Args:
+        records: What load_records read.
+
+    Returns:
+        (title, text) of each, in the order of md.BANNER_TITLES.
+    """
+    frozen, training, metrics, viewer = (records.get(name) for name in (CANDIDATES, TRAINING, RESULTS, VIEWER))
+    quick, data = bool(records.get("quick")), records.get("signatures", {}).get(DATA)
+    of_other_training = told(md.training_problem, frozen, training)
+    texts = {
+        "quick": pt.WORDS["quick_text"] if quick else "", "training": of_other_training,
+        "results": records.get("results_problem"),
+        "data": told(md.data_problem, frozen, None if of_other_training else training, metrics,
+                     data and [data["size"], data["mtime_ns"]]),
+        "viewer": told(md.viewer_problem, frozen, viewer, metrics, quick)}
+    return [(title, texts[about]) for about, title in md.BANNER_TITLES.items() if texts[about]]
+
+
 def render(records: dict) -> str:
     """Write all pages as one HTML file.
 
@@ -1623,17 +1733,11 @@ def render(records: dict) -> str:
     Returns:
         The HTML.
     """
-    frozen, metrics, quick = (records.get(name) for name in (CANDIDATES, RESULTS, "quick"))
-    banners = [(pt.WORDS["quick_title"], pt.WORDS["quick_text"])] if quick else []
-    if records.get("results_problem"):
-        banners.append((pt.WORDS["other_title"], records["results_problem"]))
-    viewer_problem = md.viewer_problem(frozen, records.get(VIEWER), metrics, bool(quick))
-    if viewer_problem:
-        banners.append((pt.WORDS["viewer_title"], viewer_problem))
+    freeze = told(md.freeze_line, records.get(CANDIDATES), records.get(RESULTS), bool(records.get("quick")))
     return PAGE.render(
         words=pt.WORDS, steps=pt.STEPS, rules_hash=rules_hash(records), css=Markup(f"{md.PAGE_CSS}\n{STEPS_CSS}"),
         theme_js=Markup(md.THEME_JS), steps_js=Markup(STEPS_JS), top_bar=Markup(md.top_bar("process")),
-        freeze=md.freeze_line(frozen, metrics, bool(quick)), banners=banners,
+        freeze=freeze or pt.WORDS["opening_unknown"], banners=banners(records),
         subtitle=pt.WORDS["subtitle"].format(time=format_time(now_iso())),
         sections=[Markup(step_html(step, records)) for step in pt.STEPS])
 
@@ -1664,8 +1768,7 @@ def attention(records: dict) -> list[str]:
     """What the person who builds the pages should know: missing records, missing values, and texts that may be out of date."""
     lines = [f"{step.key}: {line}" for step in pt.STEPS if (line := missing_record(step, records))]
     lines += [f"{key}: the record has no {path}" for key, path in missing_facts(records)]
-    lines += [f"{step.key}: {pt.WORDS['script_changed']}" for step in pt.STEPS
-              if script_state(step, records) == pt.WORDS["script_changed"]]
+    lines += [f"{step.key}: {state}" for step in pt.STEPS if (state := script_state(step, records)) in CHANGED]
     return lines + [f"{script} changed since its text was last checked. Read the text against it, then write into CHECKED: "
                     f'"{script}": "{hashlib.md5(script_path(script).read_bytes()).hexdigest()}"' for script in stale_texts()]
 

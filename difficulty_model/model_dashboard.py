@@ -4554,8 +4554,10 @@ def habits_part(art: dict) -> dict:
                    [("Candidate", "who", "text"), ("Intraclass correlation", "icc", "number")],
                    [{"who": model_cell(art, m), "icc": bias[m]["icc"]} for m in ev.CANDIDATES]),
         text="A resort rates its runs against each other, so one resort's advanced run can be another's intermediate one. No "
-             "model can know this habit at a resort it never saw. Mind the signs: here and in the list above it is the rating "
-             "less the score, while the bias in section 11 is the score less the rating, with the opposite sign.")
+             "model can know this habit at a resort it never saw. But what the misses of a resort have in common need not be its "
+             "habit: it can also be something about the resort that the predictors miss, such as coarse heights or a resort that "
+             "is only half mapped. These figures cannot tell the two apart. Mind the signs: here and in the list above it is the "
+             "rating less the score, while the bias in section 11 is the score less the rating, with the opposite sign.")
 
 
 def conflict_table(art: dict, test_set: str) -> dict:

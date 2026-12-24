@@ -600,7 +600,7 @@ STEPS: tuple[Step, ...] = (
         why="A model that is scored on runs from which it has learned looks better than it is. So some runs are set aside before "
             "any model is trained, and are looked at only once, at the end.",
         reads=(), writes=(),
-        manifest="model/difficulty_cleaning.json",
+        manifest="model/difficulty_cleaning.json", compared="model/difficulty_cleaning.json",
         settings=(Setting("N_FOLDS", "model_config"), Setting("CV_SEEDS", "model_config"),
                   Setting("FOLD_SHARE_RANGE", "model_config"), Setting("MAX_CLASS_GAP", "model_config"),
                   Setting("MIN_FOLD_CLASS_ROWS", "model_config"), Setting("MAX_SPLIT_TRIES", "model_config"),
@@ -772,7 +772,8 @@ STEPS: tuple[Step, ...] = (
         writes=(("model/cv_results.csv", "every setting that was tried, with its score on each fold"),
                 ("model/oof_predictions.csv", "a prediction for every development run, by models that did not see it"),
                 ("model/models/*.joblib", "the candidates and baselines, fitted on all development runs"),
-                ("model/development.json", "the record: everything else about the training")),
+                ("model/development.json", "the record: everything else about the training, with the fingerprints of the model "
+                 "files, of the out-of-fold predictions and of the code")),
         manifest="model/development.json", compared="model/development.json",
         settings=(Setting("TOP_SETTINGS", "model_config"), Setting("FINAL_REPEATS", "model_config"),
                   Setting("LEARNING_SHARES", "model_config"), Setting("IN_RESORT_METRICS", "model_config"),
@@ -803,8 +804,9 @@ STEPS: tuple[Step, ...] = (
              "ones the better one is taken."),
             ("Which folds serve what", "The first repeat of the folds serves every choice up to the settings to try. The best "
              "{model_config.TOP_SETTINGS} settings of each kind are then scored on the repeats {model_config.FINAL_REPEATS}, and "
-             "from these come all later comparisons and the out-of-fold predictions. So the search for settings is not judged on "
-             "the folds it was made on. A quick run has the first repeat only and uses it for everything."),
+             "from these come all later comparisons with their standard errors. The first of them alone gives the out-of-fold "
+             "predictions, the temperatures and the learning curves. So the search for settings is not judged on the folds it "
+             "was made on. A quick run has the first repeat only and uses it for everything."),
             ("How far these figures can be trusted", "The predictors were chosen on all development runs, and the last choice "
              "between settings and between models was made on the folds that also give their scores. So the figures of the "
              "development are slightly too good. Only the results on the test runs say how good a model is."),
@@ -818,7 +820,7 @@ STEPS: tuple[Step, ...] = (
         reads=(("model/difficulty_model_data.csv", "the development runs, on which the models are compared"),),
         writes=(("model/candidates.json", "the candidates with their settings and reasons, and a list of every look at "
                  "the test runs"),),
-        manifest="model/candidates.json",
+        manifest="model/candidates.json", compared="model/development.json",
         settings=(Setting("FAMILY_SIMPLICITY", "model_config"), Setting("PO_LIMIT_SE", "model_config"),
                   Setting("GATE_SE", "model_config"), Setting("MAX_CV_ACCURACY", "model_config")),
         facts=(("Frozen", "frozen_at"), ("Fingerprint of the candidates", "candidates_md5"),
@@ -852,7 +854,7 @@ STEPS: tuple[Step, ...] = (
         why="When a model says of many runs that they are expert with a probability of one half, about one half of them should "
             "be expert. Otherwise the app would sound surer, or less sure, than it can be.",
         reads=(), writes=(),
-        manifest="model/development.json",
+        manifest="model/development.json", compared="model/development.json",
         settings=(Setting("MAX_ECE", "model_config"), Setting("TEMPERATURE_RANGE", "model_config"),
                   Setting("QUANTILE_BINS", "model_config")),
         more=(
@@ -916,8 +918,9 @@ STEPS: tuple[Step, ...] = (
              "later starts, for example after a change of an analysis, work on from the file and open nothing. And from the "
              "first opening on the training refuses to train again, unless it is forced. A forced training keeps the list of "
              "all looks."),
-            ("Run it once", "Only the option `--final-test` opens the test runs. Without it the script says whether the "
-             "results are up to date and what it would do. Finish every change of the settings and of the models before."),
+            ("Run it once", "The test runs are opened only when the script is told to do so with an option of its own, which a "
+             "quick run cannot be given. Without it the script says whether the results are up to date and what it would do. "
+             "Finish every change of the settings and of the models before."),
             ("How much a result could change by chance", "The test runs are only a sample of all resorts. With other resorts "
              "in it every figure would be a little different. The bootstrap imitates this: each draw takes as many groups as "
              "there are, some of them several times and some not at all, and works out the main measures again from all runs "
@@ -939,7 +942,9 @@ STEPS: tuple[Step, ...] = (
              "The comparison by whole groups is the one to go by."),
             ("New trails against new resorts", "The two test sets have no group in common, and their draws start from "
              "different seeds. So their difference can be taken draw by draw as well. It shows how much easier it is to rate a "
-             "new trail when the model knows the resort."),
+             "new trail when the model knows the resort. But the two sets hold different resorts, so part of the gap is the "
+             "resorts themselves. The cross-validation makes the same comparison on the same runs, once with whole groups held "
+             "out and once with single trails: `in_resort_cv` in `development.json`, which the dashboard shows beside this gap."),
         )),
     Step(
         key="analyses", title="A closer look at the results", scripts=(),
@@ -986,8 +991,9 @@ STEPS: tuple[Step, ...] = (
              "{model_config.QUANTILE_BINS} bins of about equal size and compares the share of the other runs in each bin. Zero "
              "means no difference; the note on `stability` in the table above says from which value on runs count as shifted. "
              "The scores of the test runs, the unrated and the freeride runs are compared in this way, and within the "
-             "development runs those of the two countries, and of fine and coarse heights. The same is done for every "
-             "predictor. A shift does not make a model wrong, but it is a reason to look closer."),
+             "development runs those of the two countries, and of fine and coarse heights. Every predictor is compared in the "
+             "same way between the development runs and the out-of-resort test set. A shift does not make a model wrong, but it "
+             "is a reason to look closer."),
             ("What a model relies on", "The values of one predictor are shuffled among the test runs, so that they say nothing "
              "any more. The rise of the RPS shows how much the model relied on them. This is done "
              "{model_config.PERMUTATION_REPEATS} times for each predictor, and the mean counts. Predictors that say nearly the "
@@ -1110,8 +1116,10 @@ STEPS: tuple[Step, ...] = (
              "has a gap. It is no hole and no cliff. Gaps are not filled, because invented ground would look like measured "
              "ground."),
             ("What the page keeps back", "Until the final test of the candidates is finished, the page shows neither the "
-             "rating of a test run nor a prediction for it. They are not in the files either, because whoever has a file can "
-             "read it."),
+             "rating of a test run nor a prediction for it. A run that the cleaning dropped shows no rating either when its "
+             "group holds test runs. It may be one of them, mapped a second time, and which run it repeats is not stored. None "
+             "of this is in the files, because whoever has a file can read it. The page of a quick run keeps the real test runs "
+             "back for good."),
             ("How to run it for real", "The ground is measured as in the elevation step, so this script needs the same "
              "correction grids from the internet. Activate the conda env before you run it (`conda activate "
              "coding-projects`; it sets `PROJ_NETWORK=ON`), and make sure that `cdn.proj.org` can be reached. Otherwise "
@@ -1157,6 +1165,7 @@ STEPS: tuple[Step, ...] = (
         what="Names what to keep in mind before relying on a prediction or a result.",
         why="Every figure on these pages answers one narrow question. Most mistakes come from reading more into it.",
         reads=(), writes=(),
+        settings=(Setting("MIN_GROUP_RUNS", "model_config"),),
         more=(
             ("A rating is a convention", "Each resort rates its runs against each other, by its own custom. A model learns the "
              "average custom. So even a perfect model would disagree with many ratings, and a disagreement is no proof that "
@@ -1165,9 +1174,9 @@ STEPS: tuple[Step, ...] = (
              "terrain. Tags for glades and grooming come from mappers, and a run without such a tag may still be gladed or "
              "groomed."),
             ("Runs that get no prediction", "Runs that are mapped only as an area get none, because the models rate lines. "
-             "Neither do runs that the cleaning dropped: those with too few measured points, out of use, with heights from "
-             "different zero levels, too steep to be true, mapped twice, or with a rating that nobody knows. The page about "
-             "the cleaning counts them."),
+             "Neither do runs that the cleaning dropped: those without heights for all or part of their length or with too few "
+             "measured points, out of use, with heights from different zero levels, too steep to be true, mapped twice, or with "
+             "a rating that nobody knows. The page about the cleaning counts them."),
             ("Figures of the development", "They are slightly too good. The predictors were chosen on all development runs, "
              "and the last choice between settings and between candidates was made on the folds that also give their scores. "
              "Only the results on the test runs say how good a model is."),
@@ -1182,17 +1191,18 @@ STEPS: tuple[Step, ...] = (
             ("The run beside its resort", "The figures of block G compare a run with the other runs of its resort. So the "
              "whole resort must be mapped first, and a prediction can change when runs are added. Groups under "
              "{model_config.MIN_GROUP_RUNS} runs get no such figures (`ctx_missing`). Some of them are the same for all runs "
-             "of a resort, so part of the better results at known resorts is the model recognising a resort it has seen."),
+             "of a resort. So a model that uses these predictors can recognise a resort it has seen, which is part of why "
+             "results at known resorts are better."),
             ("The check of proportional odds", "The rows of one curve or one category belong together and cannot be read one "
              "by one. A row that could not be estimated says \"not estimable\" and never \"passes\"."),
             ("Stability of the choice", "How often a predictor was chosen again is counted on the lists as they are before the "
              "tree list is pruned and before the backward elimination."),
-            ("Runs without a rating", "All predictions for runs without a rating are extrapolation: these runs differ from the "
-             "rated ones. `covariate_shift_auc` says how much."),
+            ("Runs without a rating", "All predictions for runs without a rating are extrapolation: these runs can differ from "
+             "the rated ones. `covariate_shift_auc` says how much."),
             ("Two names for one thing", "`p90_grade_pct` and `along_p90_deg` are nearly identical. Which of them leads a list "
              "is close to a coin toss; read both as \"steepness along the run\"."),
-            ("Files of the models", "The files of B1 and B2 hold the ratings of the development runs they were fitted on. Do "
-             "not hand them on as they are."),
+            ("Files of the models", "The files of B1 and B2, and of F1, when it is a candidate, hold the ratings of the "
+             "development runs they were fitted on. Do not hand them on as they are."),
         )),
     Step(
         key="provenance", title="Data, settings and commands", scripts=("model_config.py", "process_text.py", "process_pages.py"),
@@ -1460,11 +1470,8 @@ WORDS: dict[str, str] = {
     "previous": "Previous",
     "next": "Next",
     "turn": "Previous and next step",
-    "quick_title": md.BANNER_TITLES["quick"],
     "quick_text": "Everything from the training on comes from a --quick run: a smoke test, not results. It only proves that the "
                   "scripts work. The map data and the dataset are those of the full run.",
-    "other_title": md.BANNER_TITLES["results"],
-    "viewer_title": md.BANNER_TITLES["viewer"],
     # the parts of every page
     "head_what": "What it does",
     "head_why": "Why",
@@ -1481,6 +1488,7 @@ WORDS: dict[str, str] = {
     "no_checks": "This step has no checks of its own.",
     "no_review": "This step writes no file for review.",
     "review_missing": "missing or empty",
+    "review_of_others": "belongs to other candidates",
     "commands_note": "Run it from the main folder of the project, with the Python of the `coding-projects` environment.",
     "docstring": "{script}, as its code describes it",
     "command": 'python {folder}/{script} --data-dir "<data folder>"',
@@ -1488,10 +1496,13 @@ WORDS: dict[str, str] = {
     "command_resort_viewer.py": 'PROJ_NETWORK=ON python {folder}/{script} --data-dir "<data folder>"',
     "command_feature_ids.py": 'python {folder}/{script} --data-dir "<data folder>" --report',
     "command_evaluate_models.py": 'python {folder}/{script} --data-dir "<data folder>" --final-test',
+    "quick_command": "{command} --quick",
     # what is said about a record, a value or a script
     "not_recorded": "not recorded",
     "no_record": "No record of this step was found ({path}).",
     "other_candidates": "The record of this step belongs to other candidates ({path}).",
+    "tables_missing": "The tables of this step are not shown, because a file that they are made from lacks a part that they "
+                      "need. Run {script} again, and then the steps after it.",
     "from_manifest": "the record of the data",
     "from_code": "from today's code; the data file does not record it",
     "mark_note": "from today's code; the data file does not record it",
@@ -1501,6 +1512,9 @@ WORDS: dict[str, str] = {
     "script_changed": "Note: this script changed after the data was made. Settings that the record holds are shown as they were "
                       "then. The texts on this page, also those that say what a setting means, describe the script as it is now, "
                       "so parts of them may not hold for this data.",
+    "scripts_behind_changed": "Note: the scripts behind this page changed after the data was made. Settings that the record "
+                              "holds are shown as they were then. The texts on this page, also those that say what a setting "
+                              "means, describe the scripts as they are now, so parts of them may not hold for this data.",
     "script_not_compared": "Whether the scripts of this step changed since the data was made is not compared.",
     "stale": "{script}: this script changed since this text was last checked, so the text may be out of date.",
     "took": "The last run took {time} and finished {finished}.",
@@ -1517,6 +1531,8 @@ WORDS: dict[str, str] = {
     "setting:MONOTONE_UP": "steepness predictors with a rule in F5: when one of them grows and the others stay, the expected "
                            "difficulty never falls (before a temperature); the most probable class can still become an easier "
                            "one",
+    "setting:SEGMENT_BANDS": "kinds of runs made from a number: the name of each band and the value that it ends below; the last "
+                             "band has no end",
     # heads of the columns
     "col_file": "File",
     "col_holds": "What it holds",
@@ -1819,14 +1835,18 @@ WORDS: dict[str, str] = {
     "all_commands_title": "All commands, in order",
     "all_commands_note": "Each needs the results of those before it. A step that is started again does nothing while its files, "
                          "settings and code are the same. The exception is the download, which fetches what has changed on the "
-                         "map since. When a step makes its files anew, the steps that use them must be run again as well. The "
-                         "command with `--final-test` is meant to be run once: it opens the test runs, and only the first look "
-                         "is blind. From then on the training refuses to train again, unless `--refreeze` forces it, which stays "
-                         "on record. And when the modelled runs have changed, they no longer fit the frozen models, and "
-                         "`evaluate_models.py` stops. So finish the download and every other change before the test. "
-                         "Activate the conda env before you run `elevation.py` or `resort_viewer.py` (`conda activate "
-                         "coding-projects`; it sets `PROJ_NETWORK=ON`), and make sure that `cdn.proj.org` can be reached. "
-                         "Otherwise heights on USGS data differ slightly.",
+                         "map since. When a step makes its files anew, the steps that use them must be run again as well.",
+    "all_commands_test": "The command with `--final-test` is meant to be run once: it opens the test runs, and only the first "
+                         "look is blind. From then on the training refuses to train again, unless `--refreeze` forces it, which "
+                         "stays on record. And when the modelled runs have changed, they no longer fit the frozen models, and "
+                         "`evaluate_models.py` stops. So finish the download and every other change before the test.",
+    "all_commands_quick": "These are the commands of a quick run. The scripts with `--quick` have a folder of their own for "
+                          "what they make, `model/quick/`; the map and the dataset are those of the full run. They test on "
+                          "development runs that were set aside, so the real test sets stay closed, and their results mean "
+                          "nothing.",
+    "all_commands_heights": "Activate the conda env before you run `elevation.py` or `resort_viewer.py` (`conda activate "
+                            "coding-projects`; it sets `PROJ_NETWORK=ON`), and make sure that `cdn.proj.org` can be reached. "
+                            "Otherwise heights on USGS data differ slightly.",
     "measures_title": "The measures",
     "symbols": "The symbols in the formulas: y is the official class as a number ({classes}), p_k the predicted probability of "
                "class k, s = Σ k·p_k the expected score, and h the class with the highest probability. P(y > k) is the sum of "
@@ -2080,10 +2100,10 @@ CHECKED: dict[str, str] = {
     "train_models.py": "c8ca96f59d6aacb60bcf66e56a1f1e3f",
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
     "evaluate_models.py": "81c72bcb8aafb7126a91ed1bea149dee",
-    "model_dashboard.py": "62fdec1f87787cfe5f060b849e0c2591",
+    "model_dashboard.py": "df00e1a25d914da1a562571253af09cb",
     "resort_viewer.py": "62a96cd56e0f03183cb1f83dbd955b9d",
     "resort_shapes.py": "97efd5ff8e7850a483c9eeca858d1ddc",
     "resort_page.py": "8ab9ee537c999fb1975ad5f62a7c4114",
     "model_config.py": "a375e60d8d07abdc895876edb788edcd",
-    "process_pages.py": "ebc7b1602df7f1dfac8da49d7c70a591",
+    "process_pages.py": "a8ac8b7a59efc3f9f504b65cb2934c10",
 }

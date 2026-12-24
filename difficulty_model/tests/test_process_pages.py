@@ -227,7 +227,8 @@ def test_a_value_that_nobody_has_comes_from_nowhere():
     assert (row["value"], row["source"]) == (10.0, "manifest")
 
 
-MODEL_STEPS = ("selection", "transforms", "models", "tuning", "candidates", "calibration", "test", "analyses", "provenance")
+MODEL_STEPS = ("selection", "transforms", "models", "tuning", "candidates", "calibration", "test", "analyses", "limits",
+               "provenance")
 
 
 @pytest.mark.parametrize("key", MODEL_STEPS)
@@ -349,10 +350,24 @@ def test_each_record_is_compared_with_todays_hash(key, record):
     assert pp.script_state(step, {}) == pt.WORDS["script_not_compared"]
 
 
-def test_a_step_without_scripts_says_nothing_about_them():
+def test_a_step_without_scripts_and_without_a_record_to_compare_says_nothing_about_them():
     step = dataclasses.replace(STEP["merge"], scripts=())
     assert pp.script_state(step, {}) == "" and pt.WORDS["script_not_compared"] not in pp.step_html(step, {})
-    assert all(pp.script_state(STEP[key], {}) == "" for key in ("splits", "candidates", "calibration", "limits", "glossary"))
+    assert [key for key in STEP if pp.script_state(STEP[key], {}) == ""] == ["limits", "glossary"]
+
+
+def test_a_page_about_the_scripts_of_another_step_says_when_these_changed():
+    behind = {key: STEP[key].compared for key in STEP if STEP[key].compared and not STEP[key].scripts}
+    assert behind == {"splits": pp.CLEANING, "analyses": pp.RESULTS,
+                      **dict.fromkeys(("transforms", "candidates", "calibration"), pp.TRAINING)}
+    for key, record in behind.items():
+        records = {record: {"rules_hash": "older"}}
+        assert "the scripts behind this page changed after the data was made" in pp.script_state(STEP[key], records)
+        assert f'<p class="warn">{pt.WORDS["scripts_behind_changed"]}</p>' in pp.step_html(STEP[key], records)
+        assert f"{key}: {pt.WORDS['scripts_behind_changed']}" in pp.attention(records)
+        own = {pp.CLEANING: "cleaning", pp.TRAINING: "tuning", pp.RESULTS: "test"}[record]      # the page of the scripts
+        assert pp.script_state(STEP[own], records) == pt.WORDS["script_changed"]
+        assert f"{own}: {pt.WORDS['script_changed']}" in pp.attention(records)
 
 
 def test_a_fact_the_manifest_lacks_is_named():
@@ -409,8 +424,14 @@ def test_results_of_other_candidates_are_left_out(tmp_path, monkeypatch):
     frozen = {"candidates_md5": "now", "frozen_at": "2026-12-23T10:00:00+00:00", "openings": []}
     (tmp_path / "model" / "candidates.json").write_text(json.dumps(frozen))
     (tmp_path / "model" / "metrics.json").write_text(json.dumps({"candidates_md5": "then"}))
+    (tmp_path / "model" / "difficulty_model_errors.csv").write_text("the errors of the others")
     records = pp.load_records(tmp_path, quick=False)
     assert "model/metrics.json" not in records and "made for other candidates" in records["results_problem"]
+    pp.main(["--data-dir", str(tmp_path)])
+    for own in (text_of(page_of(tmp_path), key) for key in ("test", "analyses")):       # the list of errors is theirs as well
+        assert 'href="difficulty_model_errors' not in own
+        assert "difficulty_model_errors.csv (belongs to other candidates)" in own
+        assert "difficulty_model_errors.html (missing or empty)" in own                 # there is no such file
     step = dataclasses.replace(STEP["merge"], key="other", manifest="model/metrics.json", settings=(), facts=())
     monkeypatch.setattr(pt, "STEPS", (step,))
     pp.main(["--data-dir", str(tmp_path)])
@@ -577,16 +598,51 @@ def test_a_quick_page_says_what_it_is(tmp_path):
         assert ("smoke test, not results" in html[:html.index("<section")]) == bool(flags)
 
 
-def test_the_banners_have_the_titles_of_the_dashboard(quick_model_dir):
-    records = pp.load_records(quick_model_dir, quick=True)
-    of_others = {"candidates_md5": "another"}
-    html = pp.render(records | {pp.VIEWER: of_others, "results_problem": "The test numbers are those of others."})
-    here = [unescape(title) for title in re.findall(r'<div class="banner" role="note"><p><strong>&#9888; (.*?)\.</strong>', html)]
-    art = md.load_artifacts(quick_model_dir / "model" / "quick")
-    mixed = md.drop_other_candidates(art | {"metrics": art["metrics"] | of_others, "viewer": of_others})
-    there = [banner["title"] for banner in md.banners(mixed)]
-    assert len(here) == 3 and here == [title for title in there if title in here]
-    assert here == [title for title in md.BANNER_TITLES.values() if title in here]
+def banners_of(html):
+    """Title -> text of every banner above the steps."""
+    found = re.findall(r'<div class="banner" role="note"><p><strong>&#9888; (.*?)\.</strong> (.*?)</p></div>', html, re.S)
+    return {unescape(title): unescape(text) for title, text in found}
+
+
+def test_the_banners_are_those_of_the_dashboard(copy_of_quick, monkeypatch):
+    folder, rebuilt = copy_of_quick
+    monkeypatch.setattr(pt, "STEPS", (STEP["viewer"], STEP["limits"]))          # the banners are above the steps
+    assert list(banners_of(rebuilt())) == [md.BANNER_TITLES["quick"]]
+    with (folder.parent / "difficulty_model_data.csv").open("a") as file:
+        file.write("\n")                                        # the dataset was made anew, so the pages are built again
+    assert list(banners_of(rebuilt())) == [md.BANNER_TITLES[about] for about in ("quick", "data")]
+    (folder / "resorts").mkdir()
+    (folder / "resorts" / "manifest.json").write_text(json.dumps({"candidates_md5": "another"}))
+    here = banners_of(rebuilt("candidates.json", candidates_md5="of a newer training"))
+    assert list(here) == [title for about, title in md.BANNER_TITLES.items() if about != "data"]
+    art = md.load_artifacts(folder)
+    there = {banner["title"]: banner["text"] for banner in md.banners(art)}
+    assert [title for title in there if title in here] == list(here)
+    assert here[md.BANNER_TITLES["training"]] == there[md.BANNER_TITLES["training"]]
+    assert "train_models.py --quick" in here[md.BANNER_TITLES["training"]]
+    rebuilt("metrics.json", candidates_md5="of a newer training")
+    here = banners_of(rebuilt("development.json", candidates_md5="of a newer training"))
+    assert list(here) == [md.BANNER_TITLES[about] for about in ("quick", "data", "viewer")]
+    assert here[md.BANNER_TITLES["data"]] == md.dataset_text(md.load_artifacts(folder))
+
+
+def test_a_record_that_lacks_what_a_banner_asks_for_does_not_stop_the_build(quick_model_dir, monkeypatch, caplog):
+    monkeypatch.setattr(pt, "STEPS", (STEP["test"],))
+    records = pp.load_records(quick_model_dir, quick=True) | {pp.VIEWER: {}}
+    for name, lost in ((pp.CANDIDATES, "candidates_md5"), (pp.CANDIDATES, "frozen_at"), (pp.CANDIDATES, "openings"),
+                       (pp.TRAINING, "candidates_md5"), (pp.RESULTS, "candidates_md5"), (pp.RESULTS, "inputs")):
+        caplog.clear()
+        html = pp.render(records | {name: {key: value for key, value in records[name].items() if key != lost}})
+        assert pp.page_problems(html) == [] and list(banners_of(html)) == [md.BANNER_TITLES["quick"]]
+        assert "candidates_md5" in caplog.text                  # the record of the 3D page has none
+
+
+def test_results_of_unknown_candidates_do_not_stop_the_build(copy_of_quick, monkeypatch):
+    folder, rebuilt = copy_of_quick
+    monkeypatch.setattr(pt, "STEPS", (STEP["test"],))
+    frozen = json.loads((folder / "candidates.json").read_text())
+    (folder / "candidates.json").write_text(json.dumps({key: own for key, own in frozen.items() if key != "candidates_md5"}))
+    assert pt.WORDS["opening_unknown"] in rebuilt()
 
 
 def test_conventions(tmp_path):
@@ -762,6 +818,66 @@ def test_tables_cope_with_records_that_lack_a_part(step):
     for record in ({}, {"layers": {}, "summary": {}, "regions": [], "sources": []}, {"layers": {"lines": {}}, "regions": [{}],
                                                                                      "sources": [{}]}):
         assert "<section" in pp.step_html(step, {step.manifest: record} if step.manifest else {})
+
+
+def without(record, *way):
+    """A copy of a record without the entry at the end of the way."""
+    copy = as_json(record)
+    *parents, last = way
+    inner = copy
+    for name in parents:
+        inner = inner[name]
+    del inner[last]
+    return copy
+
+
+@pytest.mark.parametrize("key, name, less, script", [
+    ("cleaning", pp.CLEANING, lambda record: without(record, "funnel", 0, "rule"), "clean_dataset.py"),
+    ("selection", pp.TRAINING, lambda record: without(record, "block_ablation", 0, "change"), "train_models.py --quick"),
+    ("selection", pp.SELECTION_LOG, lambda log: log.drop(columns="decision"), "train_models.py --quick"),
+    ("tuning", pp.FITS, lambda fits: fits.drop(columns="not_converged"), "train_models.py --quick"),
+    ("models", pp.FITS, lambda fits: fits.drop(columns="setting_id"), "train_models.py --quick"),
+    ("candidates", pp.CANDIDATES, lambda record: without(record, "candidates", 0, "n_trees"), "train_models.py --quick"),
+    ("calibration", pp.TRAINING, lambda record: without(record, "calibration", "candidate_2", "after"),
+     "train_models.py --quick"),
+    ("match", pp.RESULTS, lambda record: record | {"confusion": {"out": {"candidate_1": [[1, 2], [3]]}}},
+     "evaluate_models.py --quick")])
+def test_tables_that_lack_an_inner_part_are_replaced_by_a_note(quick_model_dir, caplog, key, name, less, script):
+    records = pp.load_records(quick_model_dir, quick=True)
+    assert "lacks a part that they need" not in pp.step_html(STEP[key], records)
+    html = pp.step_html(STEP[key], records | {name: less(records[name])})
+    note = pt.WORDS["tables_missing"].format(script=script)
+    assert f'<p class="warn">{note}</p>' in html and script in note
+    assert STEP[key].title in html and STEP[key].more[0][0] in html                     # the rest of the page is there
+    assert key in caplog.text and "lacks a part" in caplog.text
+
+
+def test_the_note_on_missing_tables_names_the_script_that_makes_the_record(monkeypatch):
+    def broken(step, records):
+        raise KeyError("lost")
+
+    named, without_a_record = {}, []
+    for key in list(pp.TABLES):
+        monkeypatch.setitem(pp.TABLES, key, broken)
+        try:
+            named[key] = re.search(r"Run (\S+\.py) again", pp.tables_of(STEP[key], {}))[1]
+        except KeyError:
+            without_a_record.append(key)
+    assert without_a_record == ["overview", "database", "glossary"]     # nothing but the code can be wrong there
+    assert named == {
+        "download": "download_osm.py", "filter": "filter_near_runs.py", "clean": "clean_features.py",
+        "merge": "merge_features.py", "dem": "download_dem.py", "elevation": "elevation.py", "surroundings": "run_features.py",
+        "dataset": "build_dataset.py",
+        **dict.fromkeys(("cleaning", "splits"), "clean_dataset.py"), "viewer": "resort_viewer.py",
+        **dict.fromkeys(("selection", "transforms", "models", "tuning", "candidates", "calibration", "provenance"),
+                        "train_models.py"),
+        **dict.fromkeys(("test", "analyses", "match"), "evaluate_models.py")}
+
+
+def test_no_page_of_a_whole_run_lacks_its_tables(quick_model_dir, tmp_path):
+    (tmp_path / "model").mkdir()
+    pp.main(["--data-dir", str(tmp_path)])
+    assert "lacks a part that they need" not in process(quick_model_dir) + page_of(tmp_path)
 
 
 # ---------------------------------------------------------------- from the dataset to calibration
@@ -1124,15 +1240,17 @@ def test_settings_changed_since_the_freeze_are_announced(copy_of_quick):
     assert told == [key for key in MODEL_STEPS if key not in ("test", "analyses")]       # metrics.json has a hash of its own
 
 
-@pytest.mark.parametrize("key, name", [("selection", "development.json"), ("transforms", "development.json"),
-                                       ("tuning", "development.json"), ("test", "metrics.json"), ("analyses", "metrics.json"),
-                                       ("match", "metrics.json")])
+@pytest.mark.parametrize("key, name", [
+    ("cleaning", "difficulty_cleaning.json"), ("splits", "difficulty_cleaning.json"), ("selection", "development.json"),
+    ("transforms", "development.json"), ("tuning", "development.json"), ("candidates", "development.json"),
+    ("calibration", "development.json"), ("test", "metrics.json"), ("analyses", "metrics.json"), ("match", "metrics.json")])
 def test_a_changed_model_script_is_named(quick_model_dir, key, name):
     records = pp.load_records(quick_model_dir, quick=True)
     assert pp.script_state(STEP[key], records) == pt.WORDS["script_same"]
     records[f"model/{name}"] = records[f"model/{name}"] | {"rules_hash": "older"}
-    assert "changed after the data was made" in pp.script_state(STEP[key], records)
-    assert words_of(pp.step_html(STEP[key], records)).count("this script changed after the data was made") == 1
+    changed = "this script" if STEP[key].scripts else "the scripts behind this page"
+    assert f"{changed} changed after the data was made" in pp.script_state(STEP[key], records)
+    assert words_of(pp.step_html(STEP[key], records)).count("changed after the data was made") == 1
 
 
 def test_a_quick_page_never_shows_numbers_of_the_full_training(copy_of_quick, tmp_path):
@@ -1292,7 +1410,8 @@ def test_viewer_page_says_when_a_count_was_not_made():
     "add no measurable accuracy", "never lowers the expected difficulty", "most probable class can still change to an easier one",
     "the whole resort must be mapped first", "cannot be read one by one", "before the tree list is pruned",
     "predictions for runs without a rating are extrapolation", "close to a coin toss",
-    "hold the ratings of the development runs"])
+    "hold the ratings of the development runs", "and of F1, when it is a candidate", "can differ from the rated ones",
+    "can recognise a resort it has seen", "without heights for all or part of their length"])
 def test_every_known_limit_is_named(quick_model_dir, words):
     assert words in unescape(re.sub(r"<[^>]+>|\s+", " ", text_of(process(quick_model_dir), "limits"))).replace("  ", " ")
 
@@ -1311,9 +1430,33 @@ def test_no_page_promises_more_of_steeper_runs_than_f5_keeps(quick_model_dir):
     assert "expected difficulty" in meaning and "most probable class" in meaning
 
 
+def all_commands(html):
+    """The list of all commands on the page about the data, settings and commands."""
+    blocks = map(unescape, re.findall(r"<pre>(.*?)</pre>", text_of(html, "provenance"), re.S))
+    return next(block for block in blocks if "download_osm.py" in block)
+
+
+@pytest.mark.parametrize("quick", [False, True])
+def test_the_commands_are_those_of_the_run_that_the_pages_are_about(tmp_path, quick):
+    (tmp_path / "model").mkdir()
+    pp.main(["--data-dir", str(tmp_path), *(["--quick"] if quick else [])])
+    html = page_of(tmp_path, quick)
+    listed = all_commands(html)
+    lines = {re.search(r"/(\w+\.py)", line)[1]: line for line in listed.splitlines()}
+    with_quick = {name for name, line in lines.items() if line.endswith(" --quick")}
+    knows = {name for name in lines if '"--quick"' in pp.script_path(name).read_text(encoding="utf-8")}
+    assert "train_models.py" in knows and with_quick == (knows if quick else set())
+    assert ("--final-test" in html) == (not quick) and ("--quick" in listed) == quick
+    for step in pt.STEPS:                                       # the page of each step has the same commands as the list
+        assert all(line in unescape(text_of(html, step.key)) for name, line in lines.items() if name in step.scripts)
+    words = words_of(text_of(html, "provenance"))
+    assert ("the real test sets stay closed" in words) == quick and ("meant to be run once" in words) == (not quick)
+    assert "make sure that cdn.proj.org can be reached" in words and "The exception is the download" in words
+
+
 def test_provenance_lists_every_command_in_order_and_warns_of_the_test(quick_model_dir):
-    html = text_of(process(quick_model_dir), "provenance")
-    [listed] = [block for block in map(unescape, re.findall(r"<pre>(.*?)</pre>", html, re.S)) if "download_osm.py" in block]
+    html = pp.step_html(STEP["provenance"], pp.load_records(quick_model_dir, quick=True) | {"quick": False})
+    listed = all_commands(html)
     scripts = re.findall(r"python \S+/(\w+\.py)", listed)
     assert scripts == [re.search(r"\w+\.py", command)[0] for step in pt.STEPS for command in pp.commands_of(step)]
     order = ["download_osm.py", "merge_features.py", "elevation.py", "build_dataset.py", "clean_dataset.py", "train_models.py",

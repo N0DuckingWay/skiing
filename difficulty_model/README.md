@@ -16,8 +16,9 @@ The scripts read the outputs of `osm_data/elevation.py` and `osm_data/run_featur
 | 2 | `clean_dataset.py` | Repairs, flags or drops doubtful runs, lists them for review with OSM links, and sets the test runs aside |
 | 3 | `train_models.py` | Chooses predictors, tunes the models and fixes the three candidates, without looking at the test runs |
 | 4 | `evaluate_models.py` | Scores the candidates once on both sets of test runs |
-| 5 | `model_dashboard.py` | Puts all results on one HTML page |
-| 6 | `process_pages.py` | Writes the pages that document every step |
+| 5 | `resort_viewer.py` | Draws every resort in 3D with its runs, each with its official rating beside what the models predict |
+| 6 | `model_dashboard.py` | Puts all results on one HTML page |
+| 7 | `process_pages.py` | Writes the pages that document every step |
 
 Run each from the repository root and always pass the data folder of the main checkout. Steps 1 to 3:
 
@@ -29,7 +30,7 @@ python difficulty_model/train_models.py --data-dir "/Users/zdhoffman/Coding Proj
 
 The command of step 4 is not in this block, because it opens the test runs. It is in the section on step 4, with what to know before you run it.
 
-The 3D page of the resorts is made by `resort_viewer.py`, with the same `--data-dir`. Run it between steps 4 and 5: the pages of steps 5 and 6 check whether the 3D page shows the same models as they do. It reads heights, as `elevation.py` does. So activate the conda env before you run `resort_viewer.py` (`conda activate coding-projects`; it sets `PROJ_NETWORK=ON`), and make sure that `cdn.proj.org` can be reached. Otherwise heights on USGS data differ by up to 0.3 m. It stops when the map or the heights changed since step 1: run the steps again from step 1 first. Until the final test of the present candidates is finished, the page and its files show neither the rating of a test run nor a prediction for it. A dropped run whose group holds such test runs shows no rating either, because it may be one of them mapped a second time.
+Steps 5 to 7 make the pages, in this order, and each has its command in its own section. The pages of steps 6 and 7 check whether the 3D page of step 5 shows the same models as they do.
 
 All results go to `<data-dir>/model/`, which git ignores. A script does nothing when its inputs, the settings and its code are the same as last time. `--force` runs it anyway, and `--report` prints the summary without writing anything.
 
@@ -39,6 +40,9 @@ Run times on the full data:
 - Step 2: 13 s and 0.5 GB. It leaves 27,550 runs for modeling (18,745 for development, 5,502 in the out-of-resort test, 3,303 in the in-resort test); 2,866 are only scored and 313 dropped.
 - Step 3 - timing: to be measured on the final run. A first full run took 24 min 30 s with `--jobs 6` and 2.6 GB.
 - Step 4 - timing: to be measured on the first real run.
+- Step 5 - timing: to be measured on the final run. A build on the results of a smoke test (`--quick`) took 2 min 45 s and wrote 94 MB.
+- Step 6 - timing: to be measured on the final run.
+- Step 7 - timing: to be measured on the final run.
 
 ## Target
 The four classes the models predict, and the OSM ratings (`piste:difficulty`) each one holds:
@@ -214,18 +218,72 @@ So the difference between the two rows shows what fitting without the other runs
 
 When the runs allow no fit, the figures are missing and `note` says why; the log says it too. The file has no rows when `model_config.py` changed since the candidates were frozen, because such refits would say nothing about them.
 
-## Step 5: the dashboard (`model_dashboard.py`)
+## Step 5: the 3D page (`resort_viewer.py`)
+Draws every resort in 3D with its ground, runs, run areas and lifts, and sets the official rating of each run beside what the three candidates predict. It only shows predictions that steps 3 and 4 stored; it fits and predicts nothing.
+
+It reads heights, as `elevation.py` does. So activate the conda env before you run it (`conda activate coding-projects`; it sets `PROJ_NETWORK=ON`), and make sure that `cdn.proj.org` can be reached. Otherwise heights on USGS data differ by up to 0.3 m.
+
+```bash
+PROJ_NETWORK=ON python difficulty_model/resort_viewer.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
+```
+
+| File | Contents |
+|---|---|
+| `difficulty_model_resorts.html` | The page. It opens in any browser without a network |
+| `resorts/index.js` | The list of all resorts, and what they share |
+| `resorts/<key>.js` | One resort: its ground, runs, run areas and lifts |
+| `resorts/manifest.json` | What it was built from, counts, times |
+
+The folder `resorts/` must stay beside the page, or the page has nothing to show. The links from and to the other two pages work as long as all three stay in one folder.
+
+**Test runs stay hidden until the final test.** Until the final test of the present candidates is finished, neither the page nor its files hold the rating of a test run or a prediction for it. A dropped run whose group holds such test runs shows no rating either, because it may be one of them mapped a second time.
+
+The script stops and leaves the old files as they are:
+
+- when the map or the heights changed since step 1: run the steps again from step 1 first;
+- when fewer than half of the points of a resort's runs have known ground below them. Then the heights could not be read, most likely because `cdn.proj.org` was out of reach.
+
+| Option | What it does |
+|---|---|
+| `--quick` | Works on the results of the smoke test in `model/quick/`, which mean nothing. The real test runs stay hidden there for good |
+| `--resorts TEXT ...` | Builds only the resorts whose label contains one of the texts, for a quick look. They get a page of their own, `difficulty_model_resorts_part.html`, with its files in `resorts_part/`; the full page stays as it is |
+| `--report` | Prints what a build would hold: the runs by kind, and the resorts with coarse ground. Writes nothing |
+| `--force` | Builds everything again. Without it, files that are up to date are left alone, and when only the code of the page changed, only the page is written again |
+
+**In a full build, run steps 5, 6 and 7 in this order.** The dashboard and the process pages warn when the 3D page shows other models than the present candidates, or was built before their final test.
+
+What the fields of the page do:
+
+| Field | What it does |
+|---|---|
+| Resort | Type a part of the name and pick a resort. Return takes the row marked with the arrow keys, else the first one |
+| Run | The same for a run, by its name or its OpenStreetMap id. The id also finds a run of another resort |
+| Colour by | The model beside the official rating, the official rating, or the rating by the model |
+| Model | Which of the three candidates |
+| Official rating, Only runs the model rates differently | Show only some of the runs |
+| Heights | Draws the heights 1, 1.5 or 2 times as large |
+| Whole resort | Shows the whole resort again and clears the chosen run |
+| Counted here | Below the view: whether the shares and the list of disagreements are about development runs or test runs. The two are never added up |
+
+In the view:
+
+- Drag to turn it, and drag with the right button to move it. The wheel zooms after a click into the view, until the pointer leaves it; before that it scrolls the page.
+- Click a run to choose it. Its panel shows the official rating, what the model predicts and how far to trust that, its height profile, and how it compares with the runs around it.
+- `n` and `p` step through the runs that the model rates differently, and `Esc` clears the chosen run. These keys do nothing while you type in a field.
+- The address of the page names the chosen run (`#run=w123`), so a link opens it directly.
+
+## Step 6: the dashboard (`model_dashboard.py`)
 Puts the saved results on one page, `difficulty_model_dashboard.html`. It fits and scores nothing, so it can be run at any time and never touches the test runs.
 
 ```bash
 python difficulty_model/model_dashboard.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 ```
 
-The page is a single file that opens in any browser without a network, in a light or a dark theme (the button is in the bar at the top). The bar also links two more pages: "3D resorts", written by `resort_viewer.py`, and "How it was made", written by `process_pages.py` (step 6). The line under the title says which models the page is about and how far the final test is. "How this was made" beside the title of a section opens the page of step 6 on that subject. All these links work as long as the pages stay in one folder. Click a column heading to sort a table. A table that is wider than its box says so and scrolls sideways. Each section can be collapsed with the button beside its heading; the list at the side marks the section in view, and picking one there opens it again. Where results exist for both sets of test runs, a switch at the top of the section shows one or the other. Where there is a set of figures per candidate, metric or predictor, buttons or a list let you pick one.
+The page is a single file that opens in any browser without a network, in a light or a dark theme (the button is in the bar at the top). The bar also links two more pages: "3D resorts", written by `resort_viewer.py` (step 5), and "How it was made", written by `process_pages.py` (step 7). The line under the title says which models the page is about and how far the final test is. "How this was made" beside the title of a section opens the page of step 7 on that subject. All these links work as long as the pages stay in one folder. Click a column heading to sort a table. A table that is wider than its box says so and scrolls sideways. Each section can be collapsed with the button beside its heading; the list at the side marks the section in view, and picking one there opens it again. Where results exist for both sets of test runs, a switch at the top of the section shows one or the other. Where there is a set of figures per candidate, metric or predictor, buttons or a list let you pick one.
 
 | Section | What it shows |
 |---|---|
-| 1. Summary | A card per candidate and baseline with the main metrics on both sets of test runs, the recommended model and why, what to keep in mind, and how often each model gives the official rating. Warnings come first: a smoke test, development figures of another training or test results of other candidates than the present ones, a dataset or settings that changed since, a repeated test, replaced candidates, failed checks, or a 3D page that shows other models or was built before the final test (run `resort_viewer.py` again) |
+| 1. Summary | A card per candidate and baseline with the main metrics on both sets of test runs, the recommended model and why, what to keep in mind, and how often each model gives the official rating. Warnings come first: a smoke test, development figures of another training or test results of other candidates than the present ones, a dataset or settings that changed since, a repeated test, replaced candidates, failed checks, or a 3D page that shows other models or was built before the final test (run step 5 again) |
 | 2. Data and target | What the cleaning did, which rating becomes which class, the splits, and the groups of runs |
 | 3. Steepness bands (Part A) | How much of a run lies in each band of steepness, by rating, for the slope of the ground and along the run, and what the bands add to the older slope figures |
 | 4. Variable analysis | Every candidate predictor with what it says about the rating and why it was kept or dropped, a chart for each of them, which ones say the same, what each block of predictors is worth, and whether other runs would give the same choice |
@@ -244,7 +302,7 @@ The page is a single file that opens in any browser without a network, in a ligh
 
 Before step 4 has run, the page shows the development and says "not available" or "not evaluated yet" where the test results will be. The same happens to results of an older `evaluate_models.py` that lack something the page needs: it names what is missing and asks you to run that script again. Test results of other candidates than the present ones, and development figures of another training, are not shown either: their places say so and name the command to run. Runs without a resort name appear under the resort that most runs of their group carry ("Snow Valley, runs without a resort name"), or as "unnamed area near" their latitude and longitude when no run of the group has one, because the group ids are new with every build of the dataset. When the dataset was built again after the results, a warning says so and groups go by their id alone. The page never shows where the files lie on your computer; the review files are links that work as long as the page stays in its folder. It is built again when a file it reads, the settings, the code or the version of plotly changed. `--force` builds it anyway, `--report` prints the main results without writing, and `--quick` shows the smoke test of the other scripts (in `model/quick/`), whose results mean nothing. The quick page takes only the dataset files from `model/`; results that are missing in `model/quick/` are "not available", even when the full run has them. A page of more than 12 MB is not written.
 
-## Step 6: how it was made (`process_pages.py`)
+## Step 7: how it was made (`process_pages.py`)
 Writes `difficulty_model_process.html`, which documents how the data and the results were made, one page per step. It reads what the other scripts recorded and changes nothing, so it can be run at any time.
 
 ```bash
@@ -258,7 +316,9 @@ There are twenty-five pages:
 - the results: the test, the further analyses, the 3D map, and the agreement with the official rating with an example to count along;
 - about everything: what the numbers do not show, where all of it comes from (state of the map, every setting, seeds, hashes, versions, run times, and all commands in order), and what each measure means and how it is worked out.
 
-The pages on the test, the further analyses and the agreement say how far the final test is. Until it is finished for the present candidates they explain the method and show no result. Like the dashboard, the pages warn when the 3D page shows other models than the present candidates, or was built before their final test.
+The pages on the test, the further analyses and the agreement say how far the final test is. Until it is finished for the present candidates they explain the method and show no result.
+
+The pages give the same warnings at the top as the dashboard: a smoke test, development figures of another training, test results of other candidates than the present ones, a dataset that was built again after the results, and a 3D page that shows other models or was built before the final test. Test results of other candidates are left out, and so are the links to their list of the largest errors.
 
 Every page of a step says what its step does and why, which files it reads and writes, its settings, the counts of the last run, what is checked, where the review files are and how to run it. Pick a step in the list at the side, or add its name to the address (`#merge`). Without JavaScript all pages stand one below the other.
 
@@ -268,8 +328,9 @@ No setting, count or other number in the sentences is typed by hand. (What a set
 - A value that the record does not hold comes from the code as it is now and is marked with †.
 - The settings in `model_config.py` are not recorded one by one, only their hash. While it is the same as when the data was made, the candidates were frozen or, for the pages on the test and the further analyses, the results were worked out, their values hold. When it is not, the page says so above the table of settings.
 - A step without a record says so, and a value that a record lacks is "not recorded". That is not the same as 0: an older version of a script may not have counted it.
+- A record that lacks a part which a table needs does not stop the build. The page then says so in the place of its tables and names the script to run again.
 
-A page also says when its script changed after the data was made, as far as the record allows this to be compared. Its texts describe the script as it is now, so parts of them may then not hold for the data. And it says when its text was not compared with the script since the script changed. `--report` lists all of this and writes nothing. The page is written again when a record, a review file, a text or any script changed; `--force` writes it anyway. `--quick` documents the smoke test in `model/quick/`. A page with a mistake (a number that was not filled in, a link to a step that does not exist, more than 4 MB) is not written, and the older one stays.
+A page also says when its script changed after the data was made, as far as the record allows this to be compared. Its texts describe the script as it is now, so parts of them may then not hold for the data. And it says when its text was not compared with the script since the script changed. `--report` lists all of this and writes nothing. The page is written again when a record, a review file, a text or any script changed; `--force` writes it anyway. `--quick` documents the smoke test in `model/quick/`, and its pages show the commands of a smoke test. A page with a mistake (a number that was not filled in, a link to a step that does not exist, more than 4 MB) is not written, and the older one stays.
 
 After you change a script, read its text in `process_text.py` against it. Then copy the line that `--report` prints into `CHECKED` in that file, and the note on the page goes away.
 
