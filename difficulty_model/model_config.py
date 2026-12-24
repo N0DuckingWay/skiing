@@ -215,9 +215,10 @@ FAMILY_PARAMS = {  # settings a family is built with unless others are given; fo
     "F4": {"n_estimators": 800, "early_stopping_rounds": 50, "learning_rate": 0.1},
     "F5": {"n_estimators": 800, "early_stopping_rounds": 50, "learning_rate": 0.1},
 }
-LOGIT_MAX_ITER = 500        # steps the ordered logit may take to find its coefficients
+LOGIT_MAX_ITER = 500        # steps an ordered logit, or a logit that checks its assumption, may take to find its coefficients
 CLIP_PERCENTILES = (0.5, 99.5)  # linear models: values beyond these percentiles of the training runs are moved to them
 SPLINE_SETTINGS = {"n_knots": 4, "degree": 3, "include_bias": False}    # curve of a spline predictor: 5 columns
+PROB_FLOOR = 0.001          # F5: added to the probability of every class before scaling to 1, so that no class gets exactly 0
 EARLY_STOP_SHARE = 0.15     # share of the training groups that decides when boosting stops
 TEMPERATURE_RANGE = (0.05, 20)  # temperatures tried when probabilities are recalibrated; 1 changes nothing
 PO_LIMIT_SE = 2             # slopes of two thresholds further apart than this many standard errors are not proportional
@@ -250,7 +251,7 @@ SEARCH_SPACES = {  # settings tried for each family; F1 and the baselines have n
     "F3": {"max_features": ["sqrt", 0.3, 0.5], "min_samples_leaf": ("whole", 1, 50), "max_depth": [None, 12, 20]},
     "F4": BOOSTING_SPACE,
     "F5": BOOSTING_SPACE,
-    "F6": {"hidden_layer_sizes": [[32], [64], [64, 32]], "alpha": ("log", 1e-5, 1e-1), "max_iter": [50, 100, 200]},
+    "F6": {"hidden_layer_sizes": [[32], [64], [64, 32]], "alpha": ("log", 1e-5, 3.0), "max_iter": [50, 100, 200]},
 }
 SEARCH_BUDGETS = {"F3": 15, "F4": 20, "F5": 20, "F6": 15, "F2": 36}     # settings tried; the 36 of F2 are its whole grid
 QUICK_SEARCH_SHARE = 0.25   # share of these budgets that a --quick run tries

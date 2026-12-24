@@ -456,8 +456,8 @@ def within_one_se(families: Iterable[str], best: str, pair_diff: pd.DataFrame) -
 def choose_candidates(leaderboard: pd.DataFrame, pair_diff: pd.DataFrame, po_violated: bool) -> list[dict]:
     """Choose the three families that go to the test.
 
-    1. The transparent benchmark: F1. It is F2 instead when F1 has no valid score, or when a
-       predictor of F1 breaks its proportional-odds assumption and F2 beats F1 by more than one SE.
+    1. The transparent benchmark: F1. It is F2 instead when F1 has no valid score, or when F1 did not
+       pass the check of its proportional-odds assumption and F2 beats F1 by more than one SE.
     2. The best performer: the lowest RPS among F3 to F6.
     3. The challenger: the lowest RPS among the families that are left. When others are within one
        SE of it, F5 goes first, then the simplest (FAMILY_SIMPLICITY).
@@ -466,7 +466,8 @@ def choose_candidates(leaderboard: pd.DataFrame, pair_diff: pd.DataFrame, po_vio
         leaderboard: One row per family: family, rps and valid (whether it was fitted and scored in
             every fold). Rows of baselines are ignored.
         pair_diff: The differences between the families, as for within_one_se.
-        po_violated: Whether proportional_odds_check found a predictor of F1 that violates it.
+        po_violated: Whether F1 did not pass that check: some row of odds_check violates the assumption,
+            or could not be estimated, which must not count as a pass.
 
     Returns:
         Three dicts with slot (1 to 3, as above), family and reason (why, for people to read).
@@ -487,11 +488,11 @@ def choose_candidates(leaderboard: pd.DataFrame, pair_diff: pd.DataFrame, po_vio
     elif not po_violated:
         benchmark, why = "F1", "the simplest family"
     elif "F2" in rps.index and "F1" not in within_one_se(["F1"], "F2", pair_diff):
-        benchmark, why = "F2", ("a predictor of F1 breaks its proportional-odds assumption, and F2 is better by more than "
-                                "one SE")
+        benchmark, why = "F2", ("F1 did not pass the check of its proportional-odds assumption, and F2 is better by more "
+                                "than one SE")
     else:
-        benchmark, why = "F1", ("the simplest family; a predictor breaks its proportional-odds assumption, but F2 is not "
-                                "better by more than one SE")
+        benchmark, why = "F1", ("the simplest family; it did not pass the check of its proportional-odds assumption, but F2 "
+                                "is not better by more than one SE")
     best = rps.drop(["F1", "F2"], errors="ignore").idxmin()
     left = rps.drop([benchmark, best])
     lowest = left.idxmin()
@@ -803,11 +804,32 @@ def keep_numbers(clusters: pd.Series, earlier: pd.Series) -> pd.Series:
     return clusters.map(number.astype(int).to_dict()).astype("Int64")
 
 
-def join_blocks(spec: dict, data: pd.DataFrame, ablation: pd.DataFrame, log_so_far: pd.DataFrame) -> tuple[dict, pd.DataFrame]:
-    """Add the blocks that earned it to both predictor lists.
+def add_blocks(spec: dict, data: pd.DataFrame, blocks: Collection[str]) -> tuple[dict, pd.DataFrame]:
+    """Add all predictors of some blocks to both predictor lists.
 
     Tree models get every predictor of the block; prune_tree_list sorts them out. The linear list goes
     through linear_redundancy once more, because the new predictors may repeat each other or old ones.
+
+    Args:
+        spec: The predictor lists from selection_funnel (linear_full and tree). It is not changed.
+        data: The development runs, or some of them.
+        blocks: The blocks to add, at least one.
+
+    Returns:
+        A (spec, log) tuple: the lists with the blocks, and the log of linear_redundancy.
+    """
+    new = block_columns(blocks)
+    candidates = spec["linear_full"]["columns"] + new
+    indicator = va.indicator_columns(data, candidates)
+    categorical = [c for c in candidates if not is_numeric_dtype(data[c])]
+    table = va.bivariate_table(data, data["y"], candidates)
+    linear, log_again = va.linear_redundancy(data, data["y"], candidates, table, indicator, categorical)
+    return {"linear_full": va.spec_entry(data, linear, indicator),
+            "tree": va.spec_entry(data, spec["tree"]["columns"] + new)}, log_again
+
+
+def join_blocks(spec: dict, data: pd.DataFrame, ablation: pd.DataFrame, log_so_far: pd.DataFrame) -> tuple[dict, pd.DataFrame]:
+    """Add the blocks that earned it to both predictor lists (add_blocks), and write down why.
 
     Args:
         spec: The predictor lists from selection_funnel (linear_full and tree). It is not changed.
@@ -830,18 +852,13 @@ def join_blocks(spec: dict, data: pd.DataFrame, ablation: pd.DataFrame, log_so_f
         reasons |= dict.fromkeys(mc.BLOCKS[block], text)
     new = block_columns(joining)
     decided = stage_rows("both", "block join", list(reasons), reasons, [c for c in reasons if c not in new])
-    if not new:
+    if not joining:
         return spec, decided
 
-    candidates = spec["linear_full"]["columns"] + new
-    indicator = va.indicator_columns(data, candidates)
-    categorical = [c for c in candidates if not is_numeric_dtype(data[c])]
-    table = va.bivariate_table(data, data["y"], candidates)
-    linear, again = va.linear_redundancy(data, data["y"], candidates, table, indicator, categorical)
+    spec, again = add_blocks(spec, data, joining)
     earlier = log_so_far[log_so_far["list"] == "linear"].set_index("variable")["cluster"]
     again = again.assign(stage=AGAIN, reason=again["reason"].str.replace("redundancy", AGAIN, n=1),
                          cluster=keep_numbers(again.set_index("variable")["cluster"], earlier).array)
-    spec = {"linear_full": va.spec_entry(data, linear, indicator), "tree": va.spec_entry(data, spec["tree"]["columns"] + new)}
     return spec, pd.concat([decided, again], ignore_index=True)
 
 
@@ -1039,6 +1056,11 @@ def refine_linear(spec: dict, data: pd.DataFrame, splines: bool = True) -> tuple
 def stability(spec: dict, data: pd.DataFrame, joined: Collection[str]) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Repeat the choice of predictors and the fit of F1 on the training runs of each fold of repeat 1.
 
+    The choice is repeated as it was made: selection_funnel without the blocks of OPTIONAL_BLOCKS, then
+    add_blocks for those that joined. Whether a block joins is not asked again. Nor are the steps after
+    that: the counts are about the lists before tree pruning (prune_tree_list) and backward elimination
+    (refine_linear), so a predictor kept in every fold need not be in the finished lists.
+
     Args:
         spec: The finished predictor lists.
         data: The development runs.
@@ -1053,11 +1075,12 @@ def stability(spec: dict, data: pd.DataFrame, joined: Collection[str]) -> tuple[
             F1 could not be fitted), coef_mean, coef_sd, positive_folds (folds with a coefficient above
             0) and n_folds (folds with one). The columns are standardized, so the sizes compare.
           survival: one row per candidate predictor, with variable, tree_folds and linear_full_folds (in
-            how many folds selection_funnel keeps it for the tree and the linear list) and n_folds. The
+            how many folds it is in the tree and the linear list that this gives) and n_folds. The
             candidates are those of stage 1 and the blocks that joined.
     """
-    left_out = block_columns(block for block in mc.OPTIONAL_BLOCKS if block not in joined)
-    candidates = [c for c in mc.ALLOWLIST if c not in left_out]
+    joining = [block for block in mc.OPTIONAL_BLOCKS if block in joined]
+    stage_1 = [c for c in mc.ALLOWLIST if c not in block_columns(mc.OPTIONAL_BLOCKS)]
+    candidates = [c for c in mc.ALLOWLIST if c in stage_1 + block_columns(joining)]
     entry = spec["linear"]
     coefs, survivors = {}, []
     for fold, train, _ in training_folds(data):
@@ -1072,7 +1095,8 @@ def stability(spec: dict, data: pd.DataFrame, joined: Collection[str]) -> tuple[
         else:
             log.warning("fold %d: no coefficients of F1: %s", fold, failure)
             coefs[fold] = pd.Series(dtype=float)
-        survivors.append(va.selection_funnel(runs, runs["y"], candidates, set(candidates), mc.EXPECTED_SIGN)[0])
+        chosen, _ = va.selection_funnel(runs, runs["y"], stage_1, set(stage_1), mc.EXPECTED_SIGN)
+        survivors.append(add_blocks(chosen, runs, joining)[0] if joining else chosen)
 
     each = pd.DataFrame(coefs)
     variable = [predictor_of(name, entry["columns"]) for name in each.index]
@@ -1320,7 +1344,11 @@ def tree_count(best_iterations: pd.Series) -> int | list[int] | None:
 
 def score_finalists(finalists: dict[str, list[dict]], spec: dict, data: pd.DataFrame, repeats: Collection[int],
                     jobs: int) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
-    """Score the settings that got through the tuning on fresh folds.
+    """Score the settings that got through the tuning on folds not used for tuning.
+
+    The folds are new, the runs are not: all development runs have helped to choose the predictors. The last
+    choice among these settings and the choice of the candidates are made on the same folds. So the scores are
+    slightly optimistic, and only the results on the test runs are quoted as the performance of a model.
 
     Args:
         finalists: The settings of each family or baseline.
@@ -1424,11 +1452,17 @@ def odds_check(spec: dict, data: pd.DataFrame) -> pd.DataFrame:
 
     Returns:
         The table of ordinal_models.proportional_odds_check: one row per column of F1's design matrix, with
-        variable (its predictor) and column (its name, which differs for curves and categories) in front.
+        variable (its predictor) and column (its name, which differs for curves and categories) in front,
+        and predictor_violates at the end. The columns of one curve or category belong together, so this
+        judges the predictor as a whole: True if any of its columns violates the assumption, None if none
+        does but one could not be estimated, else False.
     """
     design = om.build_model("F1", {}, spec)[:-1].fit_transform(data)        # needs no fit of the logit itself
     table = om.proportional_odds_check(design, data["y"], data["group_id"]).rename_axis("column").reset_index()
     table.insert(0, "variable", [predictor_of(name, spec["linear"]["columns"]) for name in table["column"]])
+    found = {name: set(own) for name, own in table.groupby("variable")["violates"]}
+    table["predictor_violates"] = pd.Series([True if True in found[name] else None if None in found[name] else False
+                                             for name in table["variable"]], dtype=object)
     return table
 
 
@@ -1690,7 +1724,8 @@ def develop(data: pd.DataFrame, score_only: pd.DataFrame, jobs: int, quick: bool
 
     log.info("stage 9: the three candidates")
     entries, calibration = {}, {}
-    for chosen in choose_candidates(leaderboard, pair_diff, po_violated=bool(odds["violates"].any())):
+    passed = odds["violates"].eq(False).all()           # None (not estimable) is no pass
+    for chosen in choose_candidates(leaderboard, pair_diff, po_violated=not passed):
         name, setting = f"candidate_{chosen['slot']}", facts.loc[chosen["family"], "setting_id"]
         own = final[final["setting_id"] == setting]
         temperature, calibration[name] = calibrate(held_out[setting], y, data[f"cv_fold_r{repeats[0]}"].to_numpy())

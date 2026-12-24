@@ -316,7 +316,7 @@ def test_vif_prune_lowers_the_vif_of_the_protected_variable_too(toy):
 
 @pytest.mark.parametrize("closeness, own_vif_too_high", [(0.55, False), (0.3, True)])
 def test_vif_prune_spares_what_has_nothing_to_do_with_the_protected_variable(toy, closeness, own_vif_too_high):
-    """The pair has the highest VIF after the lead, but only the lead's parts can bring that of the lead down.
+    """The pair has the highest VIF after the lead and says the least, but only the lead's parts bring its VIF down.
 
     When the pair is over the limit itself, one of the two goes first and for its own sake.
     """
@@ -328,17 +328,63 @@ def test_vif_prune_spares_what_has_nothing_to_do_with_the_protected_variable(toy
     assert first.drop("lead").idxmax() in pair and first["lead"] > mc.VIF_LIMIT
     assert (first[list(pair)].max() > mc.VIF_LIMIT) == own_vif_too_high and first[list(parts)].max() < mc.VIF_LIMIT
 
-    kept, log = va.vif_prune(df, list(df), protected="lead")
+    iv = pd.Series({"pair_0": 0.01, "pair_1": 0.02, "part_0": 0.3, "part_1": 0.6, "part_2": 0.1, "part_3": 0.2, "lead": 2.0})
+    kept, log = va.vif_prune(df, list(df), protected="lead", iv=iv)
     dropped = log[log["decision"] == "dropped"].set_index("variable")
     assert "lead" in kept and (log.loc[log["decision"] == "kept", "vif"] < mc.VIF_LIMIT).all()
     assert len(set(pair) & set(kept)) == (1 if own_vif_too_high else 2)
     if own_vif_too_high:
         assert dropped.index[0] in pair and "lead" not in dropped["reason"].iloc[0]
         dropped = dropped[1:]
-    assert dropped.index.tolist() == ["part_1"]             # the largest part explains the lead best
+    assert dropped.index.tolist() == ["part_2"]             # any part is enough, and this one says the least
     before, after = (va.vif_prune(df, cols, limit=1000)[1].set_index("variable").loc["lead", "vif"]
-                     for cols in ([*kept, "part_1"], kept))
-    assert dropped["reason"].iloc[0].endswith(f"lowers the VIF of lead most, from {before:.3g} to {after:.3g}")
+                     for cols in ([*kept, "part_2"], kept))
+    assert f"the VIF of lead falls under the limit, from {before:.3g} to {after:.3g}" in dropped["reason"].iloc[0]
+    assert "weakest" in dropped["reason"].iloc[0]
+
+
+def test_vif_prune_drops_what_helps_most_while_no_single_variable_is_enough(toy):
+    """The echo repeats the lead, so its VIF stays over the limit whichever part goes. After one part any other is enough.
+
+    The part that helps most goes first although it is the strongest; then the weakest, not the echo, which helps most.
+    """
+    rng = np.random.default_rng(0)
+    parts = pd.DataFrame(rng.normal(size=(len(toy), 4)) * [1, 1.4, 1.1, 1.2]).add_prefix("part_")
+    df = parts.assign(lead=parts.sum(axis=1) + rng.normal(0, 0.9, len(toy)))
+    df["echo"] = df["lead"] + rng.normal(0, 1.45, len(toy))
+
+    def vif_of_lead(*without):
+        """The VIF of the lead when these are gone."""
+        return va.vif_prune(df, [c for c in df if c not in without], limit=1000)[1].set_index("variable").loc["lead", "vif"]
+
+    others = ["part_0", "part_1", "part_2", "part_3", "echo"]
+    assert va.vif_prune(df, list(df), limit=1000)[1].set_index("variable").loc[others, "vif"].max() < mc.VIF_LIMIT
+    first = {c: vif_of_lead(c) for c in others}
+    assert min(first.values()) > mc.VIF_LIMIT and min(first, key=first.get) == "part_1"
+    second = {c: vif_of_lead("part_1", c) for c in others if c != "part_1"}
+    assert max(second.values()) < mc.VIF_LIMIT and min(second, key=second.get) == "echo"
+
+    iv = pd.Series({"lead": 2.0, "part_1": 0.9, "echo": 0.8, "part_3": 0.3, "part_2": 0.2, "part_0": 0.1})
+    log = va.vif_prune(df, list(df), protected="lead", iv=iv)[1].set_index("variable")
+    dropped = log[log["decision"] == "dropped"]
+    assert dropped.index.tolist() == ["part_1", "part_0"]
+    assert f"lowers the VIF of lead most, from {vif_of_lead():.3g} to {first['part_1']:.3g}" in dropped["reason"].iloc[0]
+    assert f"falls under the limit, from {first['part_1']:.3g} to {second['part_0']:.3g}" in dropped["reason"].iloc[1]
+    again = va.vif_prune(df, list(df), protected="lead")[0]         # without iv all are equally strong: what helps most goes
+    assert set(df) - set(again) == {"part_1", "echo"}
+
+
+def test_linear_redundancy_gives_up_the_weakest_variable_for_the_strongest(toy):
+    """Every part explains the lead well enough to bring its VIF down, the largest one best. The smallest says the least."""
+    rng = np.random.default_rng(2)
+    parts = pd.DataFrame(rng.normal(size=(len(toy), 4)) * [1.2, 1.4, 1, 1.1]).add_prefix("part_")
+    df = parts.assign(lead=parts.sum(axis=1) + rng.normal(0, 0.8, len(toy)))
+    y = pd.qcut(df["lead"] + rng.normal(0, 1, len(toy)), 4, labels=False)
+    table = va.bivariate_table(df, y, list(df))
+    assert table.set_index("variable")["iv_mean"].sort_values().index.tolist() == ["part_2", "part_3", "part_0", "part_1", "lead"]
+    kept, log = va.linear_redundancy(df, y, list(df), table, indicator=[], categorical=[])
+    assert kept == ["part_0", "part_1", "part_3", "lead"]
+    assert "weakest" in log.set_index("variable").loc["part_2", "reason"]
 
 
 def test_vif_prune_does_not_protect_a_constant(toy):

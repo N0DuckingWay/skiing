@@ -756,6 +756,35 @@ def test_stability_counts_signs_and_survivals():
     assert set(survival["variable"]) == set(mc.ALLOWLIST) - set(mc.BLOCKS["F"])
 
 
+def test_stability_adds_joined_blocks_as_the_real_choice_does():
+    """Joined blocks skip the stages that would drop them: three figures that say the same, and a tag that says nothing."""
+    data = signals(slope_p90_deg=1, slope_p90_grp_z=1, length_m=0.7, oneway=0)
+    data["oneway"] = (data["oneway"] > 0).astype(int)
+    rng = np.random.default_rng(1)
+    for name, noise in (("slope_p90_grp_rank", 0.1), ("steepest_100m_grp_rank", 0.15)):
+        data[name] = data["slope_p90_grp_z"] + rng.normal(0, noise, len(data))
+    data = data.assign(**dict.fromkeys([c for c in mc.ALLOWLIST if c not in data], 1.0))
+    stage_1 = [c for c in mc.ALLOWLIST if c not in OPTIONAL]
+    ablation = pd.DataFrame({"block": ["F", "G"], "diff": -0.01, "se": 0.001, "joins": True})
+
+    def real_lists(runs):
+        """The lists after stage 2 when they are made on these runs."""
+        spec, log = va.selection_funnel(runs, runs["y"], stage_1, set(stage_1), mc.EXPECTED_SIGN)
+        return tm.join_blocks(spec, runs, ablation, log)[0]
+
+    survival = tm.stability(lists(data, ["slope_p90_deg", "length_m"]), data, ["F", "G"])[1].set_index("variable")
+    assert set(survival.index) == set(mc.ALLOWLIST) and (survival["n_folds"] == 5).all()
+    assert (survival.loc[["slope_p90_grp_z", "slope_p90_grp_rank", "steepest_100m_grp_rank", "oneway"], "tree_folds"] == 5).all()
+    assert survival.loc["oneway", "linear_full_folds"] == 5
+    by_fold = [real_lists(data[data["cv_fold_r1"] != fold]) for fold in range(5)]
+    for name in ("tree", "linear_full"):
+        times = {c: sum(c in chosen[name]["columns"] for chosen in by_fold) for c in survival.index}
+        assert survival[f"{name}_folds"].to_dict() == times
+        assert (survival.loc[real_lists(data)[name]["columns"], f"{name}_folds"] > 0).all()
+    alike = ["slope_p90_grp_z", "slope_p90_grp_rank", "steepest_100m_grp_rank"]
+    assert survival.loc[alike, "linear_full_folds"].sum() == 5              # the linear list takes one of them in each fold
+
+
 def test_stability_goes_on_when_a_fold_cannot_be_fitted(monkeypatch, caplog):
     data = signals(length_m=1, sinuosity=0)
     data = data.assign(**dict.fromkeys([c for c in mc.ALLOWLIST if c not in data], 1.0))
@@ -1054,7 +1083,8 @@ def test_search_settings_lie_in_the_ranges():
             assert all(low <= v <= high for v in values(family, name)) and len(set(values(family, name))) == 20, name
     assert np.median(values("F4", "reg_lambda")) < 5            # on a log scale the middle is 1.7, on an even one 15
     assert {tuple(v) for v in values("F6", "hidden_layer_sizes")} <= {(32,), (64,), (64, 32)}
-    assert all(1e-5 <= v <= 1e-1 for v in values("F6", "alpha")) and set(values("F6", "max_iter")) <= {50, 100, 200}
+    assert all(1e-5 <= v <= 3 for v in values("F6", "alpha")) and set(values("F6", "max_iter")) <= {50, 100, 200}
+    assert max(values("F6", "alpha")) > 0.5                     # in the first real run the best ones were near the old limit, 0.1
 
 
 def test_search_settings_drop_repeated_draws(monkeypatch):
@@ -1196,6 +1226,59 @@ def test_training_stops_after_stage_7_when_a_baseline_failed(dev, short_search, 
         tm.develop(dev, dev[:0], jobs=2, quick=False)
     assert all(text in stopped.value.code for text in ("B1", "repeat 3, fold 3", "no luck")) and "B2" not in stopped.value.code
     assert "stage 7" in caplog.text and "stage 8" not in caplog.text
+
+
+# ---------------------------------------------------------------- the assumption of F1 (stage 8)
+
+@pytest.mark.parametrize("violates, po_violated",
+                         [([False, False], False), ([False, True], True), ([False, None], True), ([], False)])
+def test_f1_passes_only_when_every_row_could_be_checked(dev, monkeypatch, violates, po_violated):
+    """A row that could not be estimated has not passed. The last case has no rows: F1 had no valid score."""
+    boosted = {"max_depth": 2, "min_child_weight": 1, "reg_lambda": 1, "gamma": 0}
+    rows = final_rows([("F1", {}, 0 if violates else np.nan), ("F4", boosted, 0.01),
+                       *((baseline, {}, 0.1) for baseline in ("B0", "B1", "B2"))])
+    if not violates:            # some folds went well, so the run goes on
+        rows.loc[(rows["family"] == "F1") & (rows["fold"] < 3), "rps"] = 0.1
+    table = pd.DataFrame({"violates": pd.Series(violates, dtype=object), "estimable": [v is not None for v in violates]})
+    monkeypatch.setattr(tm, "build_feature_spec", lambda *args: (SPEC, {}))
+    monkeypatch.setattr(tm, "tune", lambda *args: rows[rows["family"] == "F4"])
+    monkeypatch.setattr(tm, "score_finalists", lambda *args: (rows, {}))
+    monkeypatch.setattr(tm, "odds_check", lambda *args: table)
+    asked = []
+
+    def choose(leaderboard, pair_diff, po_violated):
+        asked.append(po_violated)
+        raise SystemExit("far enough")
+
+    monkeypatch.setattr(tm, "choose_candidates", choose)
+    with pytest.raises(SystemExit, match="far enough"):
+        tm.develop(dev, dev[:0], jobs=1, quick=False)
+    assert asked == [po_violated]
+
+
+def test_odds_check_judges_a_curve_or_category_as_a_whole(dev, spec, monkeypatch):
+    """The table has a row per column of the design matrix; a predictor passes only when all its columns do."""
+    seen = {}
+
+    def check(X, y, groups):
+        curve, category = (X.columns.str.startswith(f"{name}_") for name in ("slope_p90_deg", "grooming_cat"))
+        verdicts = pd.Series(False, index=X.columns, dtype=object)
+        verdicts[X.columns[curve][:2]] = [None, True]           # one column violates, another can't be estimated
+        verdicts[X.columns[category][1]] = None                 # none violates, one can't be estimated
+        seen["columns"] = list(X.columns)
+        return pd.DataFrame({"max_gap_se": 1.0, "estimable": verdicts.notna(), "violates": verdicts}, index=X.columns)
+
+    monkeypatch.setattr(om, "proportional_odds_check", check)
+    curved = spec["linear"] | {"spline": ["slope_p90_deg"]}
+    table = tm.odds_check({"linear": curved}, dev)
+    assert table["column"].tolist() == seen["columns"] and list(table)[:2] == ["variable", "column"]
+    n_columns = table.groupby("variable").size().to_dict()
+    assert n_columns == {"slope_p90_deg": 5, "length_m": 1, "forest_total_pct": 1, "grooming_cat": 4}
+    whole = {name: set(own) for name, own in table.groupby("variable")["predictor_violates"]}
+    assert whole == {"slope_p90_deg": {True}, "length_m": {False}, "forest_total_pct": {False}, "grooming_cat": {None}}
+    rows = json.loads(json.dumps(tm.records(table)))            # None stays apart from False in development.json
+    assert [row["predictor_violates"] for row in rows] == table["predictor_violates"].tolist()
+    assert [row["violates"] for row in rows].count(None) == 2 and [row["estimable"] for row in rows].count(False) == 2
 
 
 # ---------------------------------------------------------------- calibration (stage 9)
@@ -1441,7 +1524,8 @@ def test_development_figures_are_complete(quick_model_dir):
     assert len(development["gates"]["checks"]) == 6 and len(development["gates"]["info"]) == 3
     po = pd.DataFrame(development["proportional_odds"])
     linear = json.loads((quick_model_dir / "model" / "quick" / "feature_spec.json").read_text())["linear"]
-    assert {"variable", "column", "slope_0", "se_2", "max_gap_se", "violates"} <= set(po) and set(po["variable"]) == set(linear["columns"])
+    assert {"variable", "column", "slope_0", "se_2", "max_gap_se", "estimable", "violates", "predictor_violates"} <= set(po)
+    assert set(po["variable"]) == set(linear["columns"]) and (po["violates"].isna() == ~po["estimable"]).all()
     cleaning = json.loads((quick_model_dir / "model" / "difficulty_cleaning.json").read_text())
     assert development["splits"] == cleaning["splits"] and {"python", "scikit-learn", "xgboost", "statsmodels"} <= set(development["versions"])
     data = quick_model_dir / "model" / "difficulty_model_data.csv"

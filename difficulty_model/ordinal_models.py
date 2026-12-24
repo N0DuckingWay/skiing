@@ -156,19 +156,28 @@ class CumulativeOrdinalClassifier(ProbabilityClassifier):
     likely to be harder than class 2 than to be harder than class 1, so an answer above that of
     the threshold before it is lowered to it. The class probabilities are the differences.
 
+    Lowering an answer leaves nothing for the class between the two thresholds, but no class is
+    impossible. So a little is added to every class, and the row is scaled to add up to 1 again. This
+    changes the answers to one threshold by the same rule for every run: the run that was more likely to
+    be harder than class k still is, and monotone_columns still holds.
+
     Args:
         base_estimator: The yes/no classifier.
         monotone_columns: Columns of X whose growth must never lower the answers. base_estimator
             must be an XGBClassifier then, and X a DataFrame. None or empty for no such rule.
+        prob_floor: What is added to the probability of every class. With K classes none is then under
+            prob_floor / (1 + K * prob_floor). It is kept with the fitted model, so a later change of
+            PROB_FLOOR does not change what a saved model predicts.
 
     Attributes:
         classes_: The classes, easiest first.
         estimators_: The K - 1 fitted classifiers, one per threshold.
     """
 
-    def __init__(self, base_estimator, monotone_columns: list[str] | None = None):
+    def __init__(self, base_estimator, monotone_columns: list[str] | None = None, prob_floor: float = mc.PROB_FLOOR):
         self.base_estimator = base_estimator
         self.monotone_columns = monotone_columns
+        self.prob_floor = prob_floor
 
     def fit(self, X, y, eval_set: list[tuple] | None = None, verbose: bool = False,
             n_trees: int | list[int] | None = None) -> CumulativeOrdinalClassifier:
@@ -210,8 +219,8 @@ class CumulativeOrdinalClassifier(ProbabilityClassifier):
     def predict_proba(self, X) -> np.ndarray:
         """Probability of each class: (n, K) array."""
         harder = np.column_stack([model.predict_proba(X)[:, 1] for model in self.estimators_]).astype(float)
-        harder = np.minimum.accumulate(harder, axis=1)
-        return -np.diff(harder, axis=1, prepend=1, append=0)
+        proba = -np.diff(np.minimum.accumulate(harder, axis=1), axis=1, prepend=1, append=0)
+        return (proba + self.prob_floor) / (1 + proba.shape[1] * self.prob_floor)
 
 
 class GroupedEarlyStopping(ProbabilityClassifier):
@@ -508,7 +517,7 @@ def build_model(family: str, params: dict, spec: dict, n_trees: int | list[int] 
     else:
         model = XGBClassifier(tree_method="hist", n_jobs=1, random_state=mc.SEED, **params)
         if family == "F5":
-            model = CumulativeOrdinalClassifier(model, monotone_columns=list(entry["monotone"]))
+            model = CumulativeOrdinalClassifier(model, monotone_columns=list(entry["monotone"]), prob_floor=mc.PROB_FLOOR)
         model = GroupedEarlyStopping(model, n_trees_fixed=n_trees)
     prepare = tree_preprocessor if family in ("F3", "F4", "F5") else linear_preprocessor
     return Pipeline([("prepare", prepare(entry)), ("model", model)])
@@ -533,6 +542,36 @@ def fit_model(model, X, y, groups):
 
 # ---------------------------------------------------------------- the assumption behind F1
 
+def threshold_slopes(harder: np.ndarray, X: pd.DataFrame, groups: np.ndarray) -> tuple[pd.Series, pd.Series]:
+    """Fit a plain logit that answers one yes/no question about every run.
+
+    There is not always a best fit. When all runs with some property have the same answer, the slope of
+    that property grows without end, and wherever the search is cut short it leaves a slope and a
+    standard error that look real but mean nothing. Such a fit counts as no fit. A sound fit may still be
+    certain about some runs (a probability of 0 or 1 to the last digit).
+
+    Args:
+        harder: The answer for each run, True or False.
+        X: The predictors, as for proportional_odds_check.
+        groups: Group of each run, as a number.
+
+    Returns:
+        A (slopes, errors) tuple: the slope of each predictor (the index) and its standard error, which
+        counts groups as independent. All are missing when there is no best fit.
+    """
+    design = sm.add_constant(X, has_constant="add")
+    model, missing = sm.Logit(harder.astype(float), design), pd.Series(np.nan, index=X.columns)
+    try:
+        # statsmodels' ridge would make a search without an end stop somewhere, as if it had found a best fit.
+        fit = model.fit(method="newton", maxiter=mc.LOGIT_MAX_ITER, ridge_factor=0, disp=0, cov_type="cluster",
+                        cov_kwds={"groups": groups})
+        # Without full rank the runs say nothing about some slope. Its error can be a number all the same.
+        found = fit.mle_retvals["converged"] and np.linalg.matrix_rank(model.hessian(fit.params)) == design.shape[1]
+    except np.linalg.LinAlgError:
+        found = False
+    return (fit.params.drop("const"), fit.bse.drop("const")) if found else (missing, missing)
+
+
 def proportional_odds_check(X: pd.DataFrame, y, groups) -> pd.DataFrame:
     """Check whether each predictor matters equally at every threshold, as the ordered logit assumes.
 
@@ -548,21 +587,21 @@ def proportional_odds_check(X: pd.DataFrame, y, groups) -> pd.DataFrame:
         groups: Group of each run. The standard errors count groups, not runs, as independent.
 
     Returns:
-        One row per predictor (the index), with slope_<k> and se_<k> (slope at threshold k and its
-        standard error), max_gap_se (largest gap between two of its slopes, in standard errors of
-        the gap: the root of the sum of the two squared standard errors) and violates (whether
-        max_gap_se is above PO_LIMIT_SE).
+        One row per column of X (the index), with slope_<k> and se_<k> (slope at threshold k and its
+        standard error; missing when threshold_slopes finds no best fit), max_gap_se (largest gap
+        between two of its slopes, in standard errors of the gap: the root of the sum of the two
+        squared standard errors), estimable (whether every slope and error is there) and violates
+        (whether max_gap_se is above PO_LIMIT_SE). When a row is not estimable, max_gap_se is missing
+        and violates is None: not every gap could be looked at, so the row has not passed.
     """
     y, codes = np.asarray(y), pd.factorize(np.asarray(groups))[0]
-    design = sm.add_constant(X, has_constant="add")
     slopes, errors = {}, {}
     for k in map(int, np.unique(y)[:-1]):
-        fit = sm.GLM((y > k).astype(float), design, family=sm.families.Binomial()).fit(
-            cov_type="cluster", cov_kwds={"groups": codes})
-        slopes[k], errors[k] = fit.params.drop("const"), fit.bse.drop("const")
+        slopes[k], errors[k] = threshold_slopes(y > k, X, codes)
     gaps = pd.DataFrame({(a, b): (slopes[a] - slopes[b]).abs() / np.hypot(errors[a], errors[b])
                          for a, b in itertools.combinations(slopes, 2)})
     table = pd.DataFrame({f"slope_{k}": s for k, s in slopes.items()} | {f"se_{k}": e for k, e in errors.items()})
-    table["max_gap_se"] = gaps.max(axis=1)
-    table["violates"] = table["max_gap_se"] > mc.PO_LIMIT_SE
+    table["max_gap_se"] = gaps.max(axis=1, skipna=False)
+    table["estimable"] = np.isfinite(table).all(axis=1)
+    table["violates"] = (table["max_gap_se"] > mc.PO_LIMIT_SE).astype(object).where(table["estimable"], None)
     return table

@@ -122,7 +122,7 @@ Reads `difficulty_model_data.csv` and `difficulty_cleaning.json`, and uses devel
 | File | Contents |
 |---|---|
 | `candidates.json` | The three candidates and which one is recommended, frozen for the test; every time the test runs were looked at |
-| `models/` | The candidates and baselines, fitted on all development runs |
+| `models/` | The candidates and baselines, fitted on all development runs. The files of B1 and B2 (and of F1, if it is a candidate) hold the ratings of those runs, because they keep the whole statsmodels result, so they are not for shipping as they are |
 | `development.json` | Comparison of all models, checks, learning curves, calibration, whether each final fit converged, and the inputs and versions used |
 | `cv_results.csv` | Every setting tried, scored on each fold. `not_converged` is 1 where the fit stopped before its coefficients settled, and empty where it failed with an error |
 | `oof_predictions.csv` | A prediction for every development run by models that did not see it |
@@ -134,6 +134,12 @@ Reads `difficulty_model_data.csv` and `difficulty_cleaning.json`, and uses devel
 | `--quick` | Only shows that the script works: few settings, small models, results in `model/quick/`. They mean nothing. Takes 6 min 31 s and 1.4 GB of memory on the full data (13,156 development runs after its pretend test runs are set aside) |
 | `--jobs` | Number of parallel threads |
 | `--refreeze` | Trains again although the test runs were already looked at. This stays on record |
+
+Within a kind of model, the setting used is the simplest of the three best settings that is within one SE (standard error of the difference) of the best.
+
+**The figures in `development.json` are slightly optimistic.** The settings are tuned on other folds than those of the comparison of all models. But the last choice, among the three best settings of each kind, and the choice of the candidates are made on the folds of that comparison, and the predictors are chosen on all development runs. In the first run on the real data, F4 (XGBoost) had a ranked probability score (RPS, lower is better) of 0.0849; with the predictors and the setting chosen again inside each fold it was 0.0855. Only the results on the test runs (step 4) are quoted as the performance of the models.
+
+The settings tried are in `SEARCH_SPACES` of `model_config.py`. The range for the neural network's penalty (`alpha` of F6) was widened from 0.1 to 3 after the first development run, because the scores were still improving towards that limit. The test runs had not been looked at.
 
 A kind of model that fails now and then is left out of the comparison. The script stops without writing anything when a kind of model could not be fitted a single time, or when a baseline is missing a score.
 

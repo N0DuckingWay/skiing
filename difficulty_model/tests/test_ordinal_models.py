@@ -12,6 +12,7 @@ import joblib
 import numpy as np
 import pandas as pd
 import pytest
+import statsmodels.api as sm
 from scipy.special import expit
 from sklearn.base import BaseEstimator, clone
 from sklearn.dummy import DummyClassifier
@@ -145,8 +146,52 @@ def test_cumulative_classifier_never_gives_a_negative_probability():
             return super().predict_proba(X)[:, ::-1]
 
     y = np.repeat([0, 1, 2, 3], [40, 30, 20, 10])               # P(y > k) = 0.6, 0.3, 0.1, so backwards 0.4, 0.7, 0.9
-    m = om.CumulativeOrdinalClassifier(Backwards(strategy="prior")).fit(np.zeros((100, 1)), y)
-    assert m.predict_proba(np.zeros((2, 1))) == pytest.approx(np.array([[0.6, 0, 0, 0.4]] * 2))
+    X, repaired = np.zeros((100, 1)), np.array([[0.6, 0, 0, 0.4]] * 2)
+    m = om.CumulativeOrdinalClassifier(Backwards(strategy="prior"), prob_floor=0).fit(X, y)
+    assert m.predict_proba(X[:2]) == pytest.approx(repaired)
+    p = om.CumulativeOrdinalClassifier(Backwards(strategy="prior")).fit(X, y).predict_proba(X[:2])      # with the floor
+    assert p == pytest.approx((repaired + 0.001) / 1.004) and p.sum(axis=1) == pytest.approx([1, 1])
+
+
+class Given(BaseEstimator):
+    """A yes/no classifier that reads its answers from X: the k-th one fitted gives those of column k."""
+
+    fitted = 0
+
+    def fit(self, X, y):
+        self.column_ = Given.fitted
+        Given.fitted += 1
+        return self
+
+    def predict_proba(self, X):
+        return np.column_stack([1 - X[:, self.column_], X[:, self.column_]])
+
+
+def test_cumulative_classifier_gives_every_class_a_little():
+    """Where the thresholds cross, a class would get exactly 0, which makes the log loss infinite if it is the right one."""
+    answers = np.random.default_rng(0).random((2000, 3))                    # P(y > k) of each run: they cross in most
+    Given.fitted = 0
+    m = om.CumulativeOrdinalClassifier(Given()).fit(answers, np.resize([0, 1, 2, 3], 2000))
+    p, repaired = m.predict_proba(answers), np.minimum.accumulate(answers, axis=1)
+    lowest = mc.PROB_FLOOR / (1 + 4 * mc.PROB_FLOOR)                        # what a class with probability 0 gets
+    assert p.min() == pytest.approx(lowest) and (p > 0.99 * mc.PROB_FLOOR).all() and np.allclose(p.sum(axis=1), 1)
+    harder = 1 - p.cumsum(axis=1)[:, :3]
+    assert (np.diff(harder, axis=1) < 0).all()                              # P(y > k) falls with k ...
+    for k in range(3):                                                      # ... and ranks the runs as before
+        order = np.argsort(repaired[:, k])
+        assert (np.diff(harder[order, k]) >= -1e-12).all() and np.abs(harder[:, k] - repaired[:, k]).max() < 0.004
+
+
+def test_floor_is_part_of_the_fitted_model(ordinal_data, monkeypatch):
+    """A later change of the setting must not change what a frozen model predicts."""
+    X, y, g = ordinal_data
+    model = om.fit_model(om.build_model("F5", {}, SPEC, n_trees=5), X, y, g)
+    before, file = model.predict_proba(X), io.BytesIO()
+    joblib.dump(model, file)
+    monkeypatch.setattr(mc, "PROB_FLOOR", 0.1)
+    file.seek(0)
+    assert np.array_equal(joblib.load(file).predict_proba(X), before)
+    assert om.build_model("F5", {}, SPEC)[-1].estimator.prob_floor == 0.1   # a new model takes the setting of now
 
 
 def test_cumulative_classifier_fits_one_model_per_threshold():
@@ -499,3 +544,73 @@ def test_proportional_odds_check_counts_groups_not_rows():
     once = om.proportional_odds_check(X, y, np.arange(600))
     tenfold = om.proportional_odds_check(pd.concat([X] * 10), np.tile(y, 10), np.tile(np.arange(600), 10))
     assert tenfold.filter(like="se_").to_numpy() == pytest.approx(once.filter(like="se_").to_numpy(), rel=0.01)
+
+
+def by_glm(X, y, groups, k):
+    """Slopes and clustered standard errors of "harder than class k?" from another fit of the same model."""
+    fit = sm.GLM((y > k).astype(float), sm.add_constant(X), family=sm.families.Binomial()).fit(
+        cov_type="cluster", cov_kwds={"groups": groups})
+    return fit.params.drop("const").to_numpy(), fit.bse.drop("const").to_numpy()
+
+
+def test_proportional_odds_check_agrees_with_another_fit():
+    rng = np.random.default_rng(5)
+    X = pd.DataFrame({"x": rng.normal(size=3000), "v": rng.uniform(-1, 1, 3000), "flag": rng.random(3000) < 0.2}).astype(float)
+    resort = rng.normal(0, 0.7, 60)
+    groups = rng.integers(0, 60, 3000)
+    y = np.digitize(X["x"] - 0.5 * X["flag"] + resort[groups] + rng.logistic(size=3000), [-1.5, 0, 2])
+    table = om.proportional_odds_check(X, y, groups)
+    assert table["estimable"].tolist() == [True] * 3 and set(table["violates"]) <= {True, False}
+    for k in range(3):
+        slopes, errors = by_glm(X, y, groups, k)
+        assert table[f"slope_{k}"].to_numpy() == pytest.approx(slopes, rel=1e-6)
+        assert table[f"se_{k}"].to_numpy() == pytest.approx(errors, rel=1e-6)
+
+
+def test_proportional_odds_check_copes_with_runs_it_is_certain_about():
+    """Runs so steep that "harder than easy?" has probability 1 to the last digit. The slopes are sound all the same.
+
+    Other fits then have no standard errors at that threshold, and the one violation is there.
+    """
+    rng = np.random.default_rng(3)
+    n, far = 6000, 60
+    X = pd.DataFrame({"x": rng.normal(size=n), "v": rng.uniform(-1, 1, n)})
+    X.loc[:far - 1, "x"] = 30
+    level = 1.2 * X["x"].to_numpy() + rng.logistic(size=n)
+    y = (level[:, None] + np.outer(X["v"], [1.5, 0, 0]) > [-4, 1, 3]).sum(axis=1)
+    groups = rng.integers(0, 200, n)
+    with pytest.warns(RuntimeWarning):                      # it divides by zero
+        slopes, errors = by_glm(X, y, groups, 0)
+    assert np.isnan(errors).all()
+
+    table = om.proportional_odds_check(X, y, groups)
+    assert table["estimable"].tolist() == [True, True] and table["slope_0"].to_numpy() == pytest.approx(slopes, rel=1e-6)
+    assert table["violates"].to_dict() == {"x": False, "v": True}
+    _, errors = by_glm(X[far:], y[far:], groups[far:], 0)               # runs without any doubt say nothing about the slopes
+    assert table["se_0"].to_numpy() == pytest.approx(errors, rel=1e-3)
+
+
+@pytest.mark.parametrize("scaled", [False, True])           # as F1 sees a category, and a number that is above 0 or not
+def test_proportional_odds_check_never_passes_what_it_cannot_estimate(scaled):
+    """No run with the flag is easy, so its slope at threshold 0 has no end. The other thresholds are sound."""
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        X = pd.DataFrame({"x": rng.normal(size=1500), "flag": (rng.random(1500) < 0.1).astype(float)})
+        y = np.digitize(X["x"] + rng.logistic(size=1500), [-1.5, 0, 2])
+        y = np.where((X["flag"] == 1) & (y == 0), 1, y)
+        if scaled:
+            X["flag"] = (X["flag"] - X["flag"].mean()) / X["flag"].std()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")                 # the library says that the search did not end well
+            table = om.proportional_odds_check(X, y, rng.integers(0, 50, 1500))
+        assert table["estimable"].tolist() == [False, False] and table["violates"].tolist() == [None, None], seed
+        assert table[["slope_0", "se_0", "max_gap_se"]].isna().all(axis=None), seed
+        assert table[["slope_1", "se_1", "slope_2", "se_2"]].notna().all(axis=None), seed
+
+
+def test_proportional_odds_check_does_not_use_a_search_cut_short(ordinal_data, monkeypatch):
+    X, y, g = ordinal_data
+    monkeypatch.setattr(mc, "LOGIT_MAX_ITER", 1)
+    with pytest.warns(ConvergenceWarning):
+        table = om.proportional_odds_check(X[NUMBERS], y, g)
+    assert not table["estimable"].any() and table["violates"].tolist() == [None] * 3
