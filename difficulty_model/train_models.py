@@ -53,12 +53,13 @@ Typical usage example:
 
     python difficulty_model/train_models.py --data-dir "/path/to/osm_data/data"
 
-It does nothing when the data, the settings and the code are the same as last time; --force trains
-again all the same. --report prints the summary and writes nothing: the stored one if the results
-are up to date, else that of a new training. --quick shows in a few minutes that everything works:
-it writes to <data-dir>/model/quick/, tries few settings, grows few trees, and leaves out some
-development runs (quick_standins) on which evaluate_models.py --quick can then pretend to test. Its
-results mean nothing.
+It stops when the dataset was cleaned with other settings or code than those of now: run
+clean_dataset.py first then. It does nothing when the data, the settings and the code are the same
+as last time; --force trains again all the same. --report prints the summary and writes nothing:
+the stored one if the results are up to date, else that of a new training. --quick shows in a few
+minutes that everything works: it writes to <data-dir>/model/quick/, tries few settings, grows few
+trees, and leaves out some development runs (quick_standins) on which evaluate_models.py --quick
+can then pretend to test. Its results mean nothing.
 """
 
 from __future__ import annotations
@@ -85,6 +86,7 @@ from pandas.api.types import is_numeric_dtype
 from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
 from sklearn.inspection import permutation_importance
+from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import GroupKFold, ParameterSampler
 from sklearn.pipeline import Pipeline
 
@@ -110,7 +112,7 @@ from elevation import file_signature  # noqa: E402
 
 FOLD_METRICS = ("rps", "log_loss", "ar", "accuracy", "rmse_score")      # what each fold's held-out runs are scored by
 CV_COLUMNS = ["family", "setting_id", "params", "stage", "repeat", "fold", *FOLD_METRICS, "fit_seconds",
-              "best_iteration", "train_ar", "n_train", "n_test"]        # columns of cv_results.csv
+              "best_iteration", "not_converged", "train_ar", "n_train", "n_test"]       # columns of cv_results.csv
 DATA_NAME = "difficulty_model_data.csv"     # the cleaned dataset that clean_dataset.py writes
 CLEANING_NAME = "difficulty_cleaning.json"  # its manifest, which describes the splits
 BASELINES = ("B0", "B1", "B2")              # the models every candidate is compared with
@@ -186,6 +188,26 @@ def needed_columns(model) -> list[str]:
     return [c for _, _, columns in first.transformers for c in columns] if isinstance(first, ColumnTransformer) else []
 
 
+def has_converged(model) -> bool:
+    """Tell whether a fitted model settled, or its search for coefficients was cut short.
+
+    This is read from the model. scikit-learn and statsmodels also give a ConvergenceWarning, but
+    warnings can't be caught safely while models are fitted on several threads.
+
+    Args:
+        model: A fitted model.
+
+    Returns:
+        For the ordered logits (F1, B1, B2) their converged_. For F2 False when it took all the steps
+        it may take (max_iter), which is when scikit-learn warns. True for all others: they have
+        nothing to settle, and how long F6 learns is one of its settings (SilentMLPClassifier).
+    """
+    last = model[-1] if isinstance(model, Pipeline) else model
+    if isinstance(last, LogisticRegression):
+        return bool((last.n_iter_ < last.max_iter).all())
+    return getattr(last, "converged_", True)
+
+
 def cv_predict(model, X: pd.DataFrame, y, groups, folds: np.ndarray, label: str = "",
                fit_on: np.ndarray | None = None) -> tuple[np.ndarray, list[dict]]:
     """Predict every run with a model that was fitted without the run's fold.
@@ -193,12 +215,13 @@ def cv_predict(model, X: pd.DataFrame, y, groups, folds: np.ndarray, label: str 
     A fit fails when it raises a ValueError (as scikit-learn, XGBoost and numpy do when the data
     don't allow one) or says itself that it did not converge (converged_, the ordered logits).
     The fold's predictions and figures are missing then and the reason is logged. The mean RPS of
-    such a model is missing too, which is how the rules below leave it out.
+    such a model is missing too, which is how the rules below leave it out. F2 is different: when it
+    does not converge, it is scored all the same, and only not_converged tells.
 
     A mistake in the code is no failed fit and is raised: a predictor that is not in X, or a
     TypeError. scikit-learn's error for a setting that makes no sense is both a TypeError and a
     ValueError, so it is raised. That of XGBoost is only a ValueError: a wrong setting of F4 or F5
-    still looks like a failed fit, and only the log tells.
+    looks like a failed fit. stop_on_failed_fits notices when that happens to every setting.
 
     Args:
         model: A model from build_model, or any classifier. It is not changed: a copy is fitted
@@ -216,7 +239,9 @@ def cv_predict(model, X: pd.DataFrame, y, groups, folds: np.ndarray, label: str 
         rmse_score of the held-out runs; train_ar (the accuracy ratio on the runs it was fitted
         on, which shows overfitting); fit_seconds; best_iteration (best_iteration_ of a model that
         stops early: from 0, so one less than its number of trees; a list for F5; None for other
-        models); n_train and n_test (number of runs).
+        models); not_converged (1 if the model did not converge, see has_converged, else 0; NaN if the
+        fit raised an error); n_train and n_test (number of runs); failure (why the fit failed; empty
+        if it did not).
 
     Raises:
         ValueError: A run has no fold. Test runs have none.
@@ -233,18 +258,19 @@ def cv_predict(model, X: pd.DataFrame, y, groups, folds: np.ndarray, label: str 
     usable = np.ones(len(X), dtype=bool) if fit_on is None else np.asarray(fit_on)
     for fold in np.unique(folds):
         train, test = np.flatnonzero((folds != fold) & usable), np.flatnonzero(folds == fold)
-        started, failure = time.perf_counter(), None
+        started, failure = time.perf_counter(), ""
         try:
             fitted = om.fit_model(clone(model), X.iloc[train], y[train], groups[train])
             last = fitted[-1] if isinstance(fitted, Pipeline) else fitted
+            not_converged = int(not has_converged(fitted))
             if not getattr(last, "converged_", True):
                 failure = "it did not converge"
         except ValueError as error:
             if isinstance(error, TypeError):        # scikit-learn's InvalidParameterError is both
                 raise
-            failure = str(error)
+            failure, not_converged = str(error) or type(error).__name__, math.nan
         seconds = time.perf_counter() - started
-        if failure is None:
+        if not failure:
             proba[test] = class_probabilities(fitted, X.iloc[test])
             train_ar = mm.accuracy_ratio(y[train], mm.expected_score(class_probabilities(fitted, X.iloc[train])))
             best_iteration = getattr(last, "best_iteration_", None)
@@ -255,7 +281,7 @@ def cv_predict(model, X: pd.DataFrame, y, groups, folds: np.ndarray, label: str 
         metrics = mm.all_metrics(y[test], proba[test])
         rows.append({"fold": int(fold)} | {name: metrics[name] for name in FOLD_METRICS}
                     | {"train_ar": train_ar, "fit_seconds": seconds, "best_iteration": best_iteration,
-                       "n_train": len(train), "n_test": len(test)})
+                       "not_converged": not_converged, "n_train": len(train), "n_test": len(test), "failure": failure})
     return proba, rows
 
 
@@ -279,8 +305,8 @@ def score_and_predict(family: str, params: dict, spec: dict, data: pd.DataFrame,
 
     Returns:
         A (rows, proba) tuple. rows has one row per repeat and fold with the columns of
-        cv_results.csv (CV_COLUMNS). setting_id is that of setting_name and params is JSON text.
-        cv_predict explains the figures. A fit that failed is logged with the family, setting_id,
+        cv_results.csv (CV_COLUMNS) and failure. setting_id is that of setting_name and params is JSON
+        text. cv_predict explains the figures. A fit that failed is logged with the family, setting_id,
         repeat and fold. proba has the class probabilities of the held-out runs for each repeat, as
         an (n, 4) array in the order of data.
     """
@@ -290,13 +316,30 @@ def score_and_predict(family: str, params: dict, spec: dict, data: pd.DataFrame,
         delayed(cv_predict)(model, data, data["y"], data["group_id"], data[f"cv_fold_r{repeat}"],
                             label=f"family {family}, setting {setting['setting_id']}, repeat {repeat}") for repeat in repeats)
     rows = pd.DataFrame([setting | {"repeat": repeat} | row for repeat, (_, rows) in zip(repeats, results) for row in rows],
-                        columns=CV_COLUMNS)
+                        columns=[*CV_COLUMNS, "failure"]).astype({"not_converged": "Int64"})
     return rows, [proba for proba, _ in results]
 
 
 def score_config(family: str, params: dict, spec: dict, data: pd.DataFrame, repeats: Collection[int], jobs: int,
                  stage: str = "tune") -> pd.DataFrame:
-    """Cross-validate one setting of a family: the rows of score_and_predict, which explains the arguments."""
+    """Cross-validate one setting of a family, without keeping the predictions (see score_and_predict).
+
+    Args:
+        family: Id of the family or baseline.
+        params: Its settings, as for build_model.
+        spec: The predictor lists, as in feature_spec.json.
+        data: The development runs, with y, group_id and the folds (cv_fold_r1, ..).
+        repeats: The repeats of the folds to use, from 1.
+        jobs: Number of repeats that run at the same time, on threads.
+        stage: What the scores are for: "tune" (search for settings) or "final" (leaderboard).
+
+    Returns:
+        One row per repeat and fold: family, setting_id (setting_name), params (as JSON text), stage,
+        repeat, fold; rps, log_loss, ar, accuracy and rmse_score of the held-out runs; fit_seconds;
+        best_iteration (the best tree of a model that stops early, from 0); not_converged (1 or 0);
+        train_ar (the accuracy ratio on the runs fitted on); n_train and n_test (number of runs); and
+        failure (why the fit failed, else empty). The figures of a failed fit are missing.
+    """
     return score_and_predict(family, params, spec, data, repeats, jobs, stage)[0]
 
 
@@ -364,11 +407,13 @@ def one_se_pick(settings: pd.DataFrame, fold_rows: pd.DataFrame, complexity: dic
 
     Raises:
         ValueError: Every setting failed in some fold, or the settings were not all scored on the same
-            repeats and folds, so that their mean RPS can't be compared.
+            repeats and folds (or not at all), so that their mean RPS can't be compared.
     """
     rows = {setting: fold_rows[fold_rows["setting_id"] == setting] for setting in settings["setting_id"]}
     scored_on = {setting: set(zip(own["repeat"], own["fold"])) for setting, own in rows.items()}
     first = next(iter(scored_on), None)
+    if first is not None and not scored_on[first]:
+        raise ValueError(f"setting {first} was not scored on any fold")
     odd = [setting for setting, folds in scored_on.items() if folds != scored_on[first]]
     if odd:
         raise ValueError(f"the settings were not all scored on the same folds: {', '.join(odd)} differ from {first}")
@@ -534,8 +579,10 @@ def check_lock(path: Path, refreeze: bool, rules_changed_only: bool) -> None:
     Args:
         path: candidates.json.
         refreeze: Whether the user asked to train again all the same (--refreeze).
-        rules_changed_only: Whether only the code or settings changed since the last training, not
-            the data. That is no reason to train again, so it ends the script without an error.
+        rules_changed_only: Whether nothing but train_models.py itself was edited since the last
+            training. That is no reason to train again, so the script ends with a warning. It is False
+            when the data, the settings (model_config.py) or another module changed: then the script
+            ends with an error.
 
     Raises:
         SystemExit: The test sets were opened and refreeze is false. The exit code is 0 with
@@ -547,7 +594,7 @@ def check_lock(path: Path, refreeze: bool, rules_changed_only: bool) -> None:
     message = (f"{path.name}: the test set has been opened (last on {openings[-1]['opened_at']}). Training again could let "
                "its results guide the choice of models. --refreeze does it all the same and keeps that on record.")
     if rules_changed_only:
-        log.warning("%s Only the code or settings changed, so the frozen candidates stay as they are.", message)
+        log.warning("%s Only train_models.py was edited, so the frozen candidates stay as they are.", message)
         sys.exit(0)
     sys.exit(message)
 
@@ -1095,7 +1142,8 @@ def describe_variables(spec: dict, data: pd.DataFrame, selection: pd.DataFrame) 
     dropped = selection[selection["decision"] == "dropped"].set_index("variable")
     for name, entry in spec.items():
         own = dropped[dropped["list"].isin(["both", name.removesuffix("_full")])]
-        if name == "linear_full":       # the log has one name for both linear lists, but backward elimination shortens only that of F1
+        # The log has one name for both linear lists, but backward elimination shortens only that of F1.
+        if name == "linear_full":
             own = own[own["stage"] != BACKWARD]
         table[f"decision_{name}"] = np.where(table["variable"].isin(entry["columns"]), "kept", "dropped")
         table[f"reason_{name}"] = table["variable"].map(own["reason"])
@@ -1282,7 +1330,7 @@ def score_finalists(finalists: dict[str, list[dict]], spec: dict, data: pd.DataF
         jobs: Number of settings and repeats that are scored at the same time, on threads.
 
     Returns:
-        A (rows, proba) tuple: the rows of cv_results.csv (stage "final"), and by setting_id the
+        A (rows, proba) tuple: the rows of score_config (stage "final"), and by setting_id the
         out-of-fold probabilities of the first repeat, an (n, 4) array in the order of data.
     """
     tries = [(family, params, repeat) for family, settings in finalists.items() for params in settings
@@ -1292,6 +1340,35 @@ def score_finalists(finalists: dict[str, list[dict]], spec: dict, data: pd.DataF
     proba = {setting_name(family, params): held_out
              for (family, params, repeat), (_, [held_out]) in zip(tries, results) if repeat == repeats[0]}
     return pd.concat([rows for rows, _ in results], ignore_index=True), proba
+
+
+def stop_on_failed_fits(rows: pd.DataFrame) -> None:
+    """Stop when a family was never fitted, or a baseline not in every fold.
+
+    A family that fails now and then doesn't suit the data and is left out (compare_families). One that
+    fails every time points to a mistake, such as a setting that XGBoost refuses (see cv_predict). Every
+    candidate is compared with the baselines, so nothing can be judged without them.
+
+    Args:
+        rows: The rows of score_config for all settings and stages so far.
+
+    Raises:
+        SystemExit: The message names each such family and why its first fit failed, and for a baseline
+            also the folds.
+    """
+    problems = []
+    for family, own in rows.groupby("family", sort=False):
+        failed = own[own["rps"].isna()]
+        if family in BASELINES and len(failed):
+            folds = "; ".join(f"repeat {repeat}, fold {fold}" for repeat, fold in zip(failed["repeat"], failed["fold"]))
+            what = f"baseline {family} has no score for {folds}"
+        elif len(failed) == len(own):
+            what = f"{family} could not be fitted a single time"
+        else:
+            continue
+        problems.append(f"{what} (the first fit that failed: {failed['failure'].iloc[0]})")
+    if problems:
+        sys.exit(f"Training stopped, nothing written: {', and '.join(problems)}.")
 
 
 def compare_families(rows: pd.DataFrame, spec: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -1307,7 +1384,8 @@ def compare_families(rows: pd.DataFrame, spec: dict) -> tuple[pd.DataFrame, pd.D
             of its settings within one SE of its best); valid (whether some setting was fitted and
             scored in every fold); n_predictors; rps, log_loss, ar, accuracy, rmse_score, train_ar and
             fit_seconds of that setting (means over the folds); rps_sd and ar_sd (spread between the
-            folds, for information only); note (why a family is not valid, else empty).
+            folds, for information only); not_converged (number of folds in which its fit did not
+            converge, for information only); note (why a family is not valid, else empty).
           pair_diff: a, b, diff (RPS of a minus that of b) and se, for every ordered pair of valid ones.
     """
     board, chosen = [], {}
@@ -1321,14 +1399,15 @@ def compare_families(rows: pd.DataFrame, spec: dict) -> tuple[pd.DataFrame, pd.D
             picked = one_se_pick(settings, own, mc.COMPLEXITY.get(family, {}))
             chosen[family] = own = own[own["setting_id"] == picked]
             facts |= {"setting_id": picked, "valid": True, **own[[*FOLD_METRICS, "train_ar", "fit_seconds"]].mean(),
-                      "rps_sd": own["rps"].std(), "ar_sd": own["ar"].std(), "note": ""}
+                      "rps_sd": own["rps"].std(), "ar_sd": own["ar"].std(),
+                      "not_converged": own["not_converged"].sum(), "note": ""}
         else:
             stage = "tuning" if own.empty else "final repeats"
             facts["note"] = f"every setting failed in at least one fold of the {stage}"
             log.warning("%s is left out: %s", family, facts["note"])
         board.append(facts)
     columns = ["family", "setting_id", "valid", "n_predictors", "rps", "rps_sd", "log_loss", "ar", "ar_sd", "accuracy",
-               "rmse_score", "train_ar", "fit_seconds", "note"]
+               "rmse_score", "train_ar", "fit_seconds", "not_converged", "note"]
     gaps = [(a, b, *paired_difference(chosen[a], chosen[b])) for a, b in itertools.permutations(chosen, 2)]
     return (pd.DataFrame(board, columns=columns).sort_values("rps", kind="stable", ignore_index=True),
             pd.DataFrame(gaps, columns=["a", "b", "diff", "se"]))
@@ -1515,10 +1594,13 @@ def check_gates(candidates: list[dict], leaderboard: pd.DataFrame, pair_diff: pd
 
     Args:
         candidates: The candidates: slot and family.
-        leaderboard: The table of compare_families.
-        pair_diff: The same.
+        leaderboard: One row per family and baseline (compare_families). Used here: family, accuracy, ar,
+            ar_sd and train_ar. B1 must be there with a valid score (stop_on_failed_fits sees to that).
+        pair_diff: The differences between them (compare_families): a, b, diff (RPS of a minus that of b)
+            and se, for every ordered pair.
 
     Returns:
+        A dict with two lists of dicts, one dict per row:
         checks: two rows per candidate, with slot, family, gate (what is asked), passed, value and limit, and
           message (what to say of a candidate that failed, else empty). For "better than the slope rule"
           value is the RPS less that of B1, which must be below limit, minus GATE_SE standard errors. For "no
@@ -1584,19 +1666,23 @@ def develop(data: pd.DataFrame, score_only: pd.DataFrame, jobs: int, quick: bool
         development.json, ready for JSON).
 
     Raises:
-        SystemExit: There are no three candidates to choose (choose_candidates).
+        SystemExit: A family could never be fitted or a baseline lacks a score (stop_on_failed_fits), or
+            there are no three candidates to choose (choose_candidates).
     """
     spec, tables = build_feature_spec(data, jobs, quick)
     y, repeats = data["y"].to_numpy(), mc.QUICK_REPEATS if quick else mc.FINAL_REPEATS
 
     log.info("stage 6: tuning")
     tuned = tune(spec, data, jobs, quick)
+    stop_on_failed_fits(tuned)
     finalists = {family: best_settings(rows) for family, rows in tuned.groupby("family")}
     finalists |= {name: [{}] for name in ("F1", *BASELINES)}
 
     log.info("stage 7: the best settings of each family")
     final, held_out = score_finalists(finalists, spec, data, repeats, jobs)
     leaderboard, pair_diff = compare_families(final, spec)
+    cv_results = pd.concat([tuned, final], ignore_index=True)
+    stop_on_failed_fits(cv_results)
     facts = leaderboard.set_index("family")
 
     log.info("stage 8: the assumption behind F1")
@@ -1636,8 +1722,9 @@ def develop(data: pd.DataFrame, score_only: pd.DataFrame, jobs: int, quick: bool
         "gates": plain(check_gates(candidates, leaderboard, pair_diff)), "proportional_odds": records(odds),
         **{name: records(tables[name]) for name in DEVELOPMENT_TABLES},
         "learning_curves": records(curves), "calibration": plain(calibration), "in_resort_cv": plain(in_resort),
-        "covariate_shift_auc": plain(shift), "train_metrics": plain(train_metrics), "recommended": recommended}
-    return {"spec": spec, "tables": tables, "cv_results": pd.concat([tuned, final], ignore_index=True),
+        "covariate_shift_auc": plain(shift), "train_metrics": plain(train_metrics),
+        "converged": {name: has_converged(saved["model"]) for name, saved in models.items()}, "recommended": recommended}
+    return {"spec": spec, "tables": tables, "cv_results": cv_results[CV_COLUMNS],
             "oof": prediction_table(entries, raw, data), "candidates": plain(candidates), "models": models,
             "development": development}
 
@@ -1782,16 +1869,19 @@ def main(argv: list[str] | None = None) -> None:
     data_path, cleaning_path = sources
     candidates_path = folder / "candidates.json"
     inputs, now, rules_md5 = {f.stem: file_signature(f) for f in sources}, rules(), rules_hash()
+    outdated = read_json(cleaning_path).get("rules_hash") != clean_dataset.rules_hash()     # cleaned with other rules
     previous = read_json(folder / "development.json") or {}
-    if not args.force and is_current(folder, inputs, rules_md5):
+    if not args.force and not outdated and is_current(folder, inputs, rules_md5):
         log.info("the results in %s are up to date (use --force to train again)", folder)
         if args.report:
             print_summary(previous, read_json(candidates_path)["candidates"])
         return
     before = previous.get("rules", {})
-    script_only = (previous.get("inputs") == inputs and before.get("script_md5") != now["script_md5"]
+    script_only = (not outdated and previous.get("inputs") == inputs and before.get("script_md5") != now["script_md5"]
                    and before | {"script_md5": now["script_md5"]} == now)
     check_lock(candidates_path, args.refreeze, rules_changed_only=script_only)
+    if outdated:        # after the lock: once the test sets were opened, cleaning the data again would not help
+        sys.exit(f"{data_path.name} was cleaned with other settings or code. Run difficulty_model/clean_dataset.py first.")
 
     started, signature = now_iso(), sign_data(data_path)
     data, score_only = load_training_rows(data_dir)
@@ -1809,6 +1899,7 @@ def main(argv: list[str] | None = None) -> None:
     if sign_data(data_path) != signature:
         sys.exit(f"{data_path.name} changed while the models were trained on it; nothing written. Run this script again.")
 
+    check_lock(candidates_path, args.refreeze, rules_changed_only=False)    # the test sets may have been opened meanwhile
     candidates, spec = results["candidates"], results["spec"]
     write_results(results, results["development"] | {
         "splits": read_json(cleaning_path)["splits"],

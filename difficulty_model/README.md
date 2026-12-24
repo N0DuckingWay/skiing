@@ -110,14 +110,14 @@ Two sets of runs are set aside before any model is fitted:
 The other runs (`dev`) are for development. They are divided into five folds of whole groups, three times over. Each division tries one random seed after the other until every fold holds 15-25% of the runs, the share of each class is within 5 points of the overall share, and (for the development folds) every fold has at least 50 runs of each class.
 
 ## Step 3: training (`train_models.py`)
-Reads `difficulty_model_data.csv` and `difficulty_cleaning.json`, and uses development runs only. It chooses the predictors, tries settings for each kind of model, and fixes three candidates of different kinds. Three simple baselines are fitted beside them: the class shares (B0), the slope alone (B1), and the slope compared with nearby runs (B2).
+Reads `difficulty_model_data.csv` and `difficulty_cleaning.json`, and uses development runs only and, for one check, the runs without a rating. It stops if the code or settings of step 2 changed since step 2 (any edit of `model_config.py` counts): run step 2 again first. It chooses the predictors, tries settings for each kind of model, and fixes three candidates of different kinds. Three simple baselines are fitted beside them: the class shares (B0), the slope alone (B1), and the slope compared with nearby runs (B2).
 
 | File | Contents |
 |---|---|
 | `candidates.json` | The three candidates and which one is recommended, frozen for the test; every time the test runs were looked at |
 | `models/` | The candidates and baselines, fitted on all development runs |
-| `development.json` | Comparison of all models, checks, learning curves, calibration, and the inputs and versions used |
-| `cv_results.csv` | Every setting tried, scored on each fold |
+| `development.json` | Comparison of all models, checks, learning curves, calibration, whether each final fit converged, and the inputs and versions used |
+| `cv_results.csv` | Every setting tried, scored on each fold. `not_converged` is 1 where the fit stopped before its coefficients settled, and empty where it failed with an error |
 | `oof_predictions.csv` | A prediction for every development run by models that did not see it |
 | `feature_spec.json` | The predictors of each model and how they are prepared |
 | `variable_analysis.csv`, `binning.json`, `binning_base.json`, `correlation.csv`, `selection_log.csv` | What is known about each predictor, and why it stayed or went |
@@ -127,6 +127,8 @@ Reads `difficulty_model_data.csv` and `difficulty_cleaning.json`, and uses devel
 | `--quick` | Only shows that the script works: few settings, small models, results in `model/quick/`. They mean nothing |
 | `--jobs` | Number of parallel threads |
 | `--refreeze` | Trains again although the test runs were already looked at. This stays on record |
+
+A kind of model that fails now and then is left out of the comparison. The script stops without writing anything when a kind of model could not be fitted a single time, or when a baseline is missing a score.
 
 Once the test runs have been looked at, the script refuses to train again without `--refreeze`, because what they showed must not guide the next choice.
 

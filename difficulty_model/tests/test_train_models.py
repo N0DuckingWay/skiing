@@ -17,11 +17,14 @@ import pandas as pd
 import pytest
 from sklearn.base import clone
 from sklearn.dummy import DummyClassifier
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.utils._param_validation import InvalidParameterError
+from statsmodels.tools.sm_exceptions import ConvergenceWarning as StatsmodelsConvergenceWarning
 
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE_DIR))
 
+import clean_dataset as cd  # noqa: E402
 import model_config as mc  # noqa: E402
 import model_metrics as mm  # noqa: E402
 import ordinal_models as om  # noqa: E402
@@ -34,14 +37,16 @@ pytestmark = pytest.mark.filterwarnings("error")
 
 FEW_TREES = {"n_estimators": 40, "early_stopping_rounds": 5}    # enough where the quality does not matter
 CV_RESULTS_COLUMNS = ["family", "setting_id", "params", "stage", "repeat", "fold", "rps", "log_loss", "ar", "accuracy",
-                      "rmse_score", "fit_seconds", "best_iteration", "train_ar", "n_train", "n_test"]  # what cv_results.csv must hold
+                      "rmse_score", "fit_seconds", "best_iteration", "not_converged", "train_ar", "n_train",
+                      "n_test"]     # what cv_results.csv must hold
 MODELS = ["candidate_1", "candidate_2", "candidate_3", "B0", "B1", "B2"]        # the models of every table with one part per model
 MODEL_FILES = ["candidate_1.joblib", "candidate_2.joblib", "candidate_3.joblib", "baseline_B0.joblib", "baseline_B1.joblib",
                "baseline_B2.joblib"]        # what the folder models/ must hold
 DEVELOPMENT_KEYS = {
     "leaderboard", "pair_diff", "gates", "block_ablation", "permutation_importance", "transforms", "proportional_odds",
     "coefficient_stability", "selection_stability", "learning_curves", "calibration", "in_resort_cv", "covariate_shift_auc",
-    "train_metrics", "recommended", "splits", "versions", "rules_hash", "script_md5", "inputs"}  # what development.json must hold
+    "train_metrics", "converged", "recommended", "splits", "versions", "rules_hash", "script_md5",
+    "inputs"}       # what development.json must hold
 
 
 @pytest.fixture(scope="module")
@@ -158,6 +163,8 @@ def test_cv_predict_marks_a_fold_whose_fit_failed(caplog):
     assert np.isnan(proba[:8]).all() and proba[8:] == pytest.approx(0.25)       # fold 0 raised, fold 1 did not converge
     assert [math.isnan(r["rps"]) for r in rows] == [math.isnan(r["train_ar"]) for r in rows] == [True, True, False]
     assert all((r["n_train"], r["n_test"]) == (8, 4) for r in rows)
+    assert [r["failure"] for r in rows] == ["no luck", "it did not converge", ""]
+    assert math.isnan(rows[0]["not_converged"]) and [r["not_converged"] for r in rows[1:]] == [1, 0]
     assert "no luck" in caplog.text and "converge" in caplog.text and "Fragile" in caplog.text
 
 
@@ -185,6 +192,15 @@ def test_cv_predict_does_not_hide_a_misspelled_predictor(dev, spec, family):
     assert "length_m" not in str(raised.value)          # only what is missing is named
 
 
+def test_cv_predict_notices_an_error_without_a_message(dev):
+    class Mute(DummyClassifier):
+        def fit(self, X, y):
+            raise ValueError
+
+    _, rows = tm.cv_predict(Mute(), dev, dev["y"], dev["group_id"], dev["cv_fold_r1"])
+    assert {r["failure"] for r in rows} == {"ValueError"} and all(math.isnan(r["rps"]) for r in rows)
+
+
 def test_score_config_logs_which_fit_failed(dev, spec, monkeypatch, caplog):
     fit_model = om.fit_model
 
@@ -196,16 +212,37 @@ def test_score_config_logs_which_fit_failed(dev, spec, monkeypatch, caplog):
     monkeypatch.setattr(om, "fit_model", fragile)
     with caplog.at_level(logging.WARNING):
         rows = tm.score_config("B1", {}, spec, dev, [1, 2], jobs=2)
-    assert rows.loc[rows["rps"].isna(), ["repeat", "fold"]].to_numpy().tolist() == [[2, 3]]
+    failed = rows["rps"].isna()
+    assert rows.loc[failed, ["repeat", "fold"]].to_numpy().tolist() == [[2, 3]]
+    assert rows.loc[failed, "failure"].tolist() == ["no luck"] and rows.loc[~failed, "failure"].eq("").all()
+    assert rows.loc[failed, "not_converged"].isna().all() and rows.loc[~failed, "not_converged"].eq(0).all()
     assert len(caplog.records) == 1
     message = caplog.records[0].getMessage()
     assert all(text in message for text in ("family B1", rows["setting_id"].iloc[0], "repeat 2", "fold 3", "no luck"))
 
 
+def test_a_fit_that_did_not_settle_is_scored_and_marked(dev, spec):
+    """F2 took all the steps it may take. For F6 the number of rounds is a setting, so that is no failure."""
+    slow = {"C": 100, "l1_ratio": 0}
+    with pytest.warns(ConvergenceWarning, match="max_iter was reached"):
+        cut_short = tm.score_config("F2", slow | {"max_iter": 3}, spec, dev, [1], jobs=1)
+    others = [tm.score_config(family, params, spec, dev, [1], jobs=1)
+              for family, params in (("F2", slow), ("F6", {"hidden_layer_sizes": [4], "max_iter": 2}), ("B0", {}))]
+    rows = pd.concat([cut_short, *others])
+    assert rows["not_converged"].tolist() == [1] * 5 + [0] * 15 and rows["rps"].notna().all() and rows["failure"].eq("").all()
+
+
+def test_an_ordered_logit_that_did_not_settle_is_marked_and_has_no_score(dev, spec, monkeypatch):
+    monkeypatch.setattr(mc, "LOGIT_MAX_ITER", 1)
+    with pytest.warns(StatsmodelsConvergenceWarning):
+        rows = tm.score_config("F1", {}, spec, dev, [1], jobs=1)
+    assert rows["not_converged"].eq(1).all() and rows["rps"].isna().all() and rows["failure"].eq("it did not converge").all()
+
+
 def test_score_config_gives_rows_in_the_layout_of_cv_results(dev, spec):
     params = {"max_depth": np.int64(2), **FEW_TREES}    # a random draw gives numpy numbers
     rows = tm.score_config("F4", params, spec, dev, [2, 3], jobs=2, stage="final")
-    assert list(rows.columns) == CV_RESULTS_COLUMNS
+    assert list(rows.columns) == [*CV_RESULTS_COLUMNS, "failure"]       # develop leaves failure out of the file
     assert rows[["repeat", "fold"]].to_numpy().tolist() == [[r, k] for r in (2, 3) for k in range(5)]
     assert set(rows["family"]) == {"F4"} and set(rows["stage"]) == {"final"} and rows["setting_id"].nunique() == 1
     assert json.loads(rows["params"].iloc[0]) == {"max_depth": 2, **FEW_TREES}
@@ -316,6 +353,9 @@ def test_one_se_pick_refuses_settings_scored_on_different_folds():
                 tm.one_se_pick(settings, rows, {"max_depth": 1})
     with pytest.raises(ValueError, match="every setting failed"):
         tm.one_se_pick(settings[:0], a, {"max_depth": 1})       # nothing to choose from
+    for rows in (b, b[:0]):
+        with pytest.raises(ValueError, match="setting a was not scored"):       # a, not b, is what is wrong
+            tm.one_se_pick(settings, rows, {"max_depth": 1})
     unused = b.assign(setting_id="c", repeat=1)         # not one of the settings to choose from
     assert tm.one_se_pick(settings, pd.concat([a, b[::-1], unused]), {"max_depth": 1}) == "a"
 
@@ -874,12 +914,13 @@ def test_lock_refuses_then_refreeze_keeps_the_history(frozen):
     assert len(f["openings"]) == 1 and len(f["refreezes"]) == 2 and f["candidates"] == CANDS[::-1]
 
 
-def test_lock_stops_quietly_when_only_the_code_changed(frozen, caplog):
+def test_lock_stops_quietly_when_only_the_script_changed(frozen, caplog):
     _, p = frozen
     open_once(p)
     with caplog.at_level(logging.WARNING), pytest.raises(SystemExit) as stopped:
         tm.check_lock(p, refreeze=False, rules_changed_only=True)
     assert stopped.value.code == 0 and "test set has been opened" in caplog.text
+    assert "Only train_models.py was edited" in caplog.text
     tm.check_lock(p, refreeze=True, rules_changed_only=True)
 
 
@@ -1053,7 +1094,8 @@ def test_tree_count_is_the_median_and_adds_one_once():
 
 def final_rows(shifts):
     """Rows of cv_results.csv for repeats 2 and 3: shifts holds (family, params, what is added to BASE_RPS) of each setting."""
-    figures = {"stage": "final", "log_loss": 1.0, "accuracy": 0.6, "rmse_score": 0.7, "train_ar": 0.9, "fit_seconds": 2.0}
+    figures = {"stage": "final", "log_loss": 1.0, "accuracy": 0.6, "rmse_score": 0.7, "train_ar": 0.9, "fit_seconds": 2.0,
+               "not_converged": 0, "failure": ""}
     return pd.concat([folds(BASE_RPS + shift, repeat).assign(
         family=family, setting_id=tm.setting_name(family, params), params=tm.as_json(params), ar=[0.5, 0.6, 0.7, 0.8, 0.9], **figures)
         for family, params, shift in shifts for repeat in (2, 3)], ignore_index=True)
@@ -1073,6 +1115,16 @@ def test_leaderboard_takes_the_simplest_setting_within_one_se():
     gaps = pair_diff.set_index(["a", "b"])
     assert len(gaps) == 6 and gaps.loc[("F1", "F3"), "diff"] == pytest.approx(0.0098) == -gaps.loc[("F3", "F1"), "diff"]
     assert gaps.loc[("F1", "F3"), "se"] == pytest.approx(mm.nadeau_bengio_se(np.tile(JITTER, 2), 800, 200))
+
+
+def test_leaderboard_counts_fits_that_did_not_settle_and_keeps_the_setting():
+    chosen, other = {"C": 0.1, "l1_ratio": 0}, {"C": 1, "l1_ratio": 0}
+    rows = final_rows([("F2", chosen, 0), ("F2", other, 0.05), ("F1", {}, 0.01)])
+    own = rows["setting_id"] == tm.setting_name("F2", chosen)
+    rows["not_converged"] = (own & (rows["fold"] < 2) | (rows["setting_id"] == tm.setting_name("F2", other))).astype(int)
+    board = tm.compare_families(rows, SPEC)[0].set_index("family")
+    assert board.loc["F2", ["setting_id", "valid"]].tolist() == [tm.setting_name("F2", chosen), True]
+    assert board.loc[["F2", "F1"], "not_converged"].tolist() == [4, 0] and math.isnan(board.loc["F3", "not_converged"])
 
 
 def test_leaderboard_leaves_out_families_that_failed(caplog):
@@ -1096,9 +1148,54 @@ def test_leaderboard_leaves_out_families_that_failed(caplog):
 def test_finalists_are_scored_on_the_final_repeats_and_keep_the_predictions(dev, spec):
     rows, proba = tm.score_finalists({"B1": [{}], "F4": [FEW_TREES, FEW_TREES | {"max_depth": 2}]}, spec, dev, [2, 3], jobs=2)
     assert rows.groupby(["family", "setting_id", "repeat"], sort=False).size().tolist() == [5] * 6 and set(rows["stage"]) == {"final"}
-    assert list(rows) == CV_RESULTS_COLUMNS and set(proba) == set(rows["setting_id"])
+    assert list(rows) == [*CV_RESULTS_COLUMNS, "failure"] and set(proba) == set(rows["setting_id"])
     by_hand, _ = tm.cv_predict(om.build_model("B1", {}, spec), dev, dev["y"], dev["group_id"], dev["cv_fold_r2"])
     assert proba[tm.setting_name("B1", {})] == pytest.approx(by_hand)           # of repeat 2, the first one given
+
+
+# ---------------------------------------------------------------- failures that stop the training (stages 6 and 7)
+
+@pytest.fixture
+def short_search(monkeypatch, spec):
+    """Leave out stages 1 to 5, and try two settings of F4 only."""
+    monkeypatch.setattr(tm, "build_feature_spec", lambda data, jobs, quick: (spec, {}))
+    monkeypatch.setattr(mc, "SEARCH_BUDGETS", {"F4": 2})
+    monkeypatch.setitem(mc.SEARCH_SPACES, "F4", {"max_depth": [2], "min_child_weight": [1, 5], "reg_lambda": [1], "gamma": [0],
+                                                 "n_estimators": [5]})
+
+
+def test_training_stops_when_no_fit_of_a_family_succeeds(dev, short_search, monkeypatch, caplog):
+    """XGBoost's error for a senseless setting looks like one for data that allow no fit."""
+    monkeypatch.setitem(mc.SEARCH_SPACES, "F4", {"max_depth": [3.0], "min_child_weight": [1, 5]})
+    with caplog.at_level(logging.INFO), pytest.raises(SystemExit, match="F4.*max_depth"):
+        tm.develop(dev, dev[:0], jobs=2, quick=False)
+    assert "stage 6" in caplog.text and "stage 7" not in caplog.text
+
+
+def test_training_goes_on_when_some_fits_of_a_family_succeed():
+    """compare_families leaves such a family out."""
+    one_left = np.where(np.arange(5) == 2, 0, np.nan)
+    rows = final_rows([("F4", {"max_depth": 2}, np.nan), ("F4", {"max_depth": 3}, one_left), ("F1", {}, one_left), ("B1", {}, 0)])
+    assert tm.stop_on_failed_fits(rows) is None
+    never = rows.assign(rps=rows["rps"].mask(rows["family"] == "F1"), failure=np.where(rows["family"] == "F1", "no luck", ""))
+    with pytest.raises(SystemExit, match="F1.*no luck") as stopped:         # F1 has no tuning: its final folds are all there is
+        tm.stop_on_failed_fits(never)
+    assert "F4" not in stopped.value.code
+
+
+def test_training_stops_after_stage_7_when_a_baseline_failed(dev, short_search, monkeypatch, caplog):
+    fit_model = om.fit_model
+
+    def fragile(model, X, y, groups):
+        if tm.needed_columns(model) == [mc.BASELINE_COLUMNS["B1"]] and 3 not in set(X["cv_fold_r3"]):
+            raise ValueError("no luck")
+        return fit_model(model, X, y, groups)
+
+    monkeypatch.setattr(om, "fit_model", fragile)
+    with caplog.at_level(logging.INFO), pytest.raises(SystemExit) as stopped:
+        tm.develop(dev, dev[:0], jobs=2, quick=False)
+    assert all(text in stopped.value.code for text in ("B1", "repeat 3, fold 3", "no luck")) and "B2" not in stopped.value.code
+    assert "stage 7" in caplog.text and "stage 8" not in caplog.text
 
 
 # ---------------------------------------------------------------- calibration (stage 9)
@@ -1251,6 +1348,7 @@ def test_quick_run_leaves_out_its_stand_in_test_fold(quick_model_dir, model_fram
 def test_final_tree_count_comes_from_the_folds(quick_model_dir):
     q = quick_model_dir / "model" / "quick"
     c = json.loads((q / "candidates.json").read_text())
+    assert any(x["n_trees"] for x in c["candidates"])           # or the rest of this test would check nothing
     assert all(x["n_trees"] for x in c["candidates"] if x["family"] in ("F4", "F5"))
     assert all(x["n_trees"] is None for x in c["candidates"] if x["family"] not in ("F4", "F5"))
     rows = pd.read_csv(q / "cv_results.csv").query("stage == 'final'")
@@ -1280,6 +1378,10 @@ def test_quick_run_tries_a_quarter_of_the_settings(quick_model_dir):
     for family, own in tuned.groupby("family"):
         best = own.groupby("setting_id")["rps"].mean().nsmallest(3).index
         assert set(final.loc[final["family"] == family, "setting_id"]) == set(best), family
+    unsettled = rows.groupby("family")["not_converged"].sum()
+    assert unsettled["F2"] > 0 and unsettled.drop("F2").eq(0).all()             # the warning that quick_model_dir ignores
+    leaders = pd.DataFrame(read_results(quick_model_dir / "model" / "quick")[0]["leaderboard"]).set_index("setting_id")
+    assert final.groupby("setting_id")["not_converged"].sum()[leaders.index].tolist() == leaders["not_converged"].tolist()
 
 
 def test_out_of_fold_predictions_hold_every_run_once_per_model(quick_model_dir, model_frame):
@@ -1316,6 +1418,7 @@ def test_saved_models_are_the_frozen_candidates(quick_model_dir, model_frame):
         assert sorted(saved["columns"]) == sorted(columns)
         proba = tm.with_temperature(saved["model"].predict_proba(train[saved["columns"]]), saved["temperature"])
         assert mm.all_metrics(train["y"].to_numpy(), proba)["rps"] == pytest.approx(development["train_metrics"][name]["rps"], rel=1e-6)
+        assert development["converged"][name] is tm.has_converged(saved["model"])
         assert set(development["train_metrics"][name]) == set(mm.METRIC_KEYS) and development["train_metrics"][name]["n"] == len(train)
 
 
@@ -1334,7 +1437,7 @@ def test_development_figures_are_complete(quick_model_dir):
         assert x["temperature"] == (used["temperature"] if used["used"] else None)
         assert set(x) == {"slot", "family", "params", "n_trees", "temperature", "reason"}
         assert tm.setting_name(x["family"], x["params"]) == leaders.loc[x["family"], "setting_id"]
-    assert set(development["in_resort_cv"]) == set(development["train_metrics"]) == set(MODELS)
+    assert set(development["in_resort_cv"]) == set(development["train_metrics"]) == set(development["converged"]) == set(MODELS)
     assert len(development["gates"]["checks"]) == 6 and len(development["gates"]["info"]) == 3
     po = pd.DataFrame(development["proportional_odds"])
     linear = json.loads((quick_model_dir / "model" / "quick" / "feature_spec.json").read_text())["linear"]
@@ -1422,6 +1525,21 @@ def test_main_trains_when_something_changed(finished, no_training, change):
         tm.main(["--data-dir", str(finished), *(["--force"] if change == "force" else [])])
 
 
+@pytest.mark.parametrize("flags", [[], ["--force"], ["--quick"], ["--report"], ["--refreeze"]])
+@pytest.mark.parametrize("results_fit", [True, False])
+def test_main_refuses_a_dataset_cleaned_with_other_rules(finished, no_training, flags, results_fit):
+    """Also when the results at hand were made from that very dataset, so that they look up to date."""
+    model = finished / "model"
+    edit_json(model / "difficulty_cleaning.json", rules_hash="other")
+    if results_fit:
+        inputs = json.loads((model / "development.json").read_text())["inputs"]
+        edit_json(model / "development.json", inputs=inputs | {"difficulty_cleaning": file_signature(model / "difficulty_cleaning.json")})
+    before = contents(finished)
+    with pytest.raises(SystemExit, match="Run difficulty_model/clean_dataset.py first"):
+        tm.main(["--data-dir", str(finished), *flags])
+    assert contents(finished) == before
+
+
 def test_training_gets_development_runs_only(finished, no_training, model_frame):
     dev = model_frame[model_frame["split"] == "dev"]
     for flags, keys in (["--force"], set(dev["osm_key"])), (["--quick"], set(dev.loc[tm.quick_standins(dev) == "", "osm_key"])):
@@ -1453,6 +1571,10 @@ def test_main_respects_the_lock(finished, no_training, monkeypatch, caplog):
         with pytest.raises(SystemExit, match="test set has been opened"):
             tm.main(["--data-dir", str(finished)])
     edit_json(development, rules=stored | {"script_md5": "other"})
+    with monkeypatch.context() as edited, pytest.raises(SystemExit, match="test set has been opened"):
+        # A module that only the cleaning uses was edited too: no quiet end, and no advice to clean the data again.
+        edited.setattr(cd, "rules_hash", lambda: "other")
+        tm.main(["--data-dir", str(finished)])
     edit_json(finished / "model" / "difficulty_cleaning.json", rows=1)
     with pytest.raises(SystemExit, match="test set has been opened"):
         tm.main(["--data-dir", str(finished)])
@@ -1505,6 +1627,21 @@ def test_main_stops_when_the_data_change_while_it_trains(finished, monkeypatch, 
         tm.main(["--data-dir", str(finished), "--force"])
     after = contents(finished)
     assert {name for name in before if before[name] != after[name]} == {Path("model/difficulty_model_data.csv")} and set(after) == set(before)
+
+
+def test_main_writes_nothing_when_the_test_sets_were_opened_while_it_trained(finished, monkeypatch, results):
+    path, before = finished / "model" / "candidates.json", {}
+
+    def develop(*args):
+        open_once(path)
+        before.update(contents(finished))
+        return results | {"candidates": [c | {"reason": "another"} for c in results["candidates"]], "spec": SPEC}
+
+    monkeypatch.setattr(tm, "develop", develop)
+    monkeypatch.setattr(tm, "self_checks", lambda *args: [])
+    with pytest.raises(SystemExit, match="test set has been opened"):
+        tm.main(["--data-dir", str(finished), "--force"])
+    assert contents(finished) == before and len(json.loads(path.read_text())["openings"]) == 1
 
 
 @pytest.mark.parametrize("name", ["difficulty_model_data.csv", "difficulty_cleaning.json"])

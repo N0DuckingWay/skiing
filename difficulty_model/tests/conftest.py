@@ -212,7 +212,8 @@ def make_manifests(frame: pd.DataFrame) -> dict[str, dict]:
 
     Returns:
         The content of difficulty_dataset.json and difficulty_cleaning.json, by file name. The counts are
-        those of the frame; the input files, seeds and hashes are made up.
+        those of the frame; the input files and seeds are made up. The rules hashes are those of the two
+        scripts as they are, because each script refuses data made with other rules.
     """
     model = frame[frame["status"] == "model"]
     dev = model[model["split"] == "dev"]
@@ -233,15 +234,16 @@ def make_manifests(frame: pd.DataFrame) -> dict[str, dict]:
         "largest_groups": {name: [{"group_id": group, "rows": int(n), "share": float(n / size[name])} for group, n in rows.items()]
                            for name, rows in largest.items()},
         "rows_by_split": size.to_dict()}
-    made_up = {"inputs": {"made_up": {"path": "made up", "size": 1, "mtime_ns": 1}}, "rules_hash": "made up"}
+    made_up = {"inputs": {"made_up": {"path": "made up", "size": 1, "mtime_ns": 1}}}
     return {
         "difficulty_dataset.json": made_up | {
-            "input_snapshot": "2026-11-08T21:21:35Z", "rows_by_raw_label": frame["difficulty_raw"].fillna(bd.NO_LABEL).value_counts().to_dict(),
+            "rules_hash": bd.rules_hash(), "input_snapshot": "2026-11-08T21:21:35Z",
+            "rows_by_raw_label": frame["difficulty_raw"].fillna(bd.NO_LABEL).value_counts().to_dict(),
             "groups": {"n_groups": int(frame["group_id"].nunique()), "largest_share": float(frame["group_id"].value_counts(normalize=True).max()),
                        "rebuilt": []},
             "untagged_counts": {name: int(len(frame) - frame[name].sum()) for name in ("gladed", "lit", "oneway")},
             "feature_ids_attached": True},
-        "difficulty_cleaning.json": made_up | cd.summarize(frame, []) | {"splits": splits}}
+        "difficulty_cleaning.json": made_up | {"rules_hash": cd.rules_hash()} | cd.summarize(frame, []) | {"splits": splits}}
 
 
 @pytest.fixture(scope="session")
