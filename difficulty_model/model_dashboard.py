@@ -20,6 +20,10 @@ at a time.
 Figures are drawn in the colours of the light theme. DARK_COLORS holds the dark twin of every colour, and
 the page swaps them when the theme changes, so a figure may use no colour that is not in it.
 
+This module is also the home of what all pages of the model share (PAGES): the colours, the stylesheet
+(PAGE_CSS), the light and the dark theme (THEME_JS), the bar at the top (top_bar), and the words that say how
+far the final test is (freeze_line). The other pages import them from here.
+
 Typical usage example:
 
     python difficulty_model/model_dashboard.py --data-dir "/path/to/osm_data/data"
@@ -292,12 +296,21 @@ COUNT = "#8f8f8f"                                           # bars that count ru
 SURFACE, GRID, AXIS = "#ffffff", "#e7e7e7", "#c2c2c2"       # card behind a figure, grid lines, axis lines
 ACCENT = "#ec4647"                                          # the marks to look at among muted ones
 CLASS_COLORS = ("#008a17", "#257de0", "#191919", "#e24d8b")     # easy, intermediate, advanced, expert, as on trail signs
+GROUND_CLASS_COLORS = ("#008a17", "#2370cd", "#191919", "#c2338a")      # the same on the ground of the 3D page, which is light
+                                                            # in both themes: blue and pink are darker there, black stays black
+CLASS_SIGNS = ("&#9679;", "&#9632;", "&#9670;", "&#9670;&#9670;")       # circle, square, diamond, two diamonds: the trail signs
 MODEL_COLORS = {"candidate_1": "#6a4ce2", "candidate_2": "#f47230", "candidate_3": "#00b894",
                 "B0": "#b5b5b5", "B1": "#666666", "B2": "#8f8f8f"}      # the baselines are grey
 MODEL_DASHES = {"B0": "dot", "B1": "dash", "B2": "dashdot"}     # line style of the baselines; candidates have solid lines
 SHADES = ("#cce3fd", "#6aabf1", "#257de0", "#1757ac", "#0e3d7e")    # low to high; from the middle on, text on them is light
 DIVERGING = ("#1757ac", "#6aabf1", "#efefef", "#ed847d", "#a12528")     # below 0, 0 and above it; both arms equally light
 SIDES = ("#257de0", ACCENT)                                 # bars to the left of 0 and to the right of it
+DIFFERENCE_COLORS = {  # the model's class beside the official one: easier or harder by one class (1), or by two or more (2)
+    "easier2": "#4a2fb0", "easier1": "#7a5fe0", "same": "#7d7a74", "harder1": "#c44a08", "harder2": "#7a2c02",
+    "none": "#5c5953"}                                      # none: there are no two classes to compare
+BAND_COLORS = {  # theme -> colours of the steepness bands: under 10, 10-20, 20-30, 30-40, and 40 degrees or more
+    "light": ["#7cc4b4", "#48a693", "#1f8a78", "#0b6456", "#053d34"],
+    "dark": ["#14705f", "#1f9682", "#43b8a3", "#86d7c6", "#cdf3ea"]}
 SOURCES = {  # set of runs in metrics.json, stability -> (its name, colour and symbol in the chart of the gaps)
     "train": ("Runs fitted on", COUNT, "circle-open"), "oof": ("Held out in development", INK_2, "circle"),
     "out": (SPLIT_NAMES["test"], ACCENT, "diamond"), "in": (SPLIT_NAMES["test_in"], "#257de0", "square")}
@@ -306,7 +319,8 @@ DARK_COLORS = {  # colour in the light theme -> in the dark one
     INK: "#efefef", INK_2: "#9c9c9c", MUTED: "#5c5c5c", SURFACE: "#191919", GRID: "#303030", AXIS: "#474747",
     ACCENT: "#eb6263", "#008a17": "#0aac23", "#257de0": "#338ced", "#e24d8b": "#e24d8b", "#6a4ce2": "#9887ef",
     "#f47230": "#e76624", "#00b894": "#00a888", "#b5b5b5": "#565656", "#8f8f8f": "#767676",
-    "#efefef": "#383838", "#ed847d": "#a12528", "#a12528": "#ed847d"}       # the middle and the red arm of DIVERGING
+    "#efefef": "#383838", "#ed847d": "#a12528", "#a12528": "#ed847d",       # the middle and the red arm of DIVERGING
+    **{DIFFERENCE_COLORS[key]: DIFFERENCE_COLORS[key] for key in ("easier1", "same", "harder1")}}   # clear on both cards
 
 AXIS_STYLE = {"gridcolor": GRID, "linecolor": AXIS, "zeroline": False, "automargin": True,
               "title": {"standoff": 8}}         # both axes of every chart
@@ -319,6 +333,156 @@ TEMPLATE = go.layout.Template(layout={  # how every figure looks
     "uirevision": "keep"})      # zoom and hidden series survive a change of theme
 PLOT_CONFIG = {"responsive": True, "displaylogo": False,
                "modeBarButtonsToRemove": ["select2d", "lasso2d", "autoScale2d"]}    # plotly's own controls
+
+
+# ---------------------------------------------------------------- the look that all pages share
+
+PAGES = {  # page -> (its file, its name in the bar at the top); the three files lie in one folder
+    "dashboard": (OUTPUT_NAME, "Results"), "resorts": ("difficulty_model_resorts.html", "3D resorts"),
+    "process": ("difficulty_model_process.html", "How it was made")}
+
+
+def color_variables(dark: bool) -> str:
+    """The colours of the page and of the models as CSS variables, for one theme."""
+    names = {"ink": INK, "ink-2": INK_2, "surface": SURFACE, "grid": GRID, "axis": AXIS, **MODEL_COLORS}
+    return " ".join(f"--{name}: {DARK_COLORS[color] if dark else color};" for name, color in names.items())
+
+
+DARK_THEME = f"color-scheme: dark; {color_variables(dark=True)} --page: #0b0b0b; --border: rgba(255,255,255,.10);"  # as CSS
+PAGE_CSS = f"""\
+:root {{ color-scheme: light; {color_variables(dark=False)} --page: #f9f9f9; --border: rgba(11,11,11,.10);
+  --good: #0aac23; --critical: #dc3c3d; --warning: #fbb315; }}
+@media (prefers-color-scheme: dark) {{ :root:where(:not([data-theme="light"])) {{ {DARK_THEME} }} }}
+:root[data-theme="dark"] {{ {DARK_THEME} }}
+""" + """\
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { scroll-behavior: smooth; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+a { color: inherit; }
+h1 { font-size: 26px; line-height: 1.2; margin: 0 0 4px; }
+h2 { font-size: 21px; margin: 0; }
+h3 { font-size: 16px; margin: 32px 0 6px; }
+h4 { font-size: 14px; margin: 0; }
+p { margin: 0 0 10px; max-width: 80ch; overflow-wrap: anywhere; }
+button { font: inherit; color: inherit; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { padding: 6px 10px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--grid); }
+th { position: sticky; top: 0; background: var(--surface); color: var(--ink-2); font-weight: 500; vertical-align: bottom; }
+.numeric { text-align: right; font-variant-numeric: tabular-nums; }
+.small { color: var(--ink-2); font-size: 13px; }
+.box, .banner { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+.box { padding: 16px; margin: 0 0 16px; }
+.banner { padding: 12px 16px; margin: 0 0 10px; border-left: 4px solid var(--warning); }
+.banner p { margin: 0; }
+.badge { display: inline-block; margin-left: 6px; padding: 0 7px; border: 1px solid var(--axis); border-radius: 9px;
+  font-size: 12px; font-weight: 500; color: var(--ink); white-space: nowrap; }
+.chip { display: inline-block; width: 10px; height: 10px; margin-right: 7px; border-radius: 3px; }
+""" + "".join(f".chip.{model} {{ background: var(--{model}); }}\n" for model in MODEL_COLORS) + """\
+.theme { white-space: nowrap; padding: 6px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface);
+  cursor: pointer; }
+nav.pages { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; padding: 8px 24px; font-size: 14px;
+  background: var(--surface); border-bottom: 1px solid var(--border); }
+nav.pages a { padding: 5px 10px; border-radius: 6px; color: var(--ink-2); text-decoration: none; }
+nav.pages a:hover, nav.pages a:focus-visible { background: var(--page); color: var(--ink); }
+nav.pages a[aria-current] { color: var(--ink); font-weight: 600; border-radius: 6px 6px 0 0;
+  box-shadow: inset 0 -3px 0 var(--ink); }
+nav.pages .theme { margin-left: auto; }
+@media (max-width: 1000px) { nav.pages { padding: 8px 16px; } }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+@media print { nav.pages { display: none; } }"""       # finished text for the <style> of any page, not a template
+
+THEME_JS = """\
+// The theme is that of the system until the reader chooses one with the button in the bar at the top. A page that draws in the
+// colours of the theme asks isDark(), and draws again when the document gets the event "themechange".
+const isDark = (() => {
+  const root = document.documentElement, system = matchMedia("(prefers-color-scheme: dark)");
+  const dark = () => (root.dataset.theme || (system.matches ? "dark" : "light")) === "dark";
+  const changed = () => document.dispatchEvent(new Event("themechange"));
+  try {                                                       // the storage may be blocked for a file opened from disk
+    const stored = localStorage.getItem("theme");
+    if (stored === "light" || stored === "dark") root.dataset.theme = stored;
+  } catch (error) {}
+  system.addEventListener("change", () => { if (!root.dataset.theme) changed(); });
+  document.addEventListener("DOMContentLoaded", () => {
+    document.getElementById("theme").onclick = () => {
+      root.dataset.theme = dark() ? "light" : "dark";
+      try { localStorage.setItem("theme", root.dataset.theme); } catch (error) {}
+      changed(); }; });
+  return dark; })();"""        # for a <script> in the <head>, so that a dark page is dark from the start; its one name is isDark
+
+
+def top_bar(current: str) -> str:
+    """The bar at the top of every page.
+
+    Args:
+        current: The page it stands on (PAGES).
+
+    Returns:
+        HTML with a link to each page, by its file name alone, and the button for the theme (THEME_JS).
+    """
+    links = [f'<a href="{file}"' + (' aria-current="page"' if page == current else "") + f">{name}</a>"
+             for page, (file, name) in PAGES.items()]
+    return (f'<nav class="pages" aria-label="Pages">{"".join(links)}'
+            '<button type="button" class="theme" id="theme">Light or dark</button></nav>')
+
+
+def results_problem(frozen: dict | None, metrics: dict | None) -> str:
+    """Say so when the test results are not those of the frozen candidates.
+
+    Args:
+        frozen: The content of candidates.json, or None.
+        metrics: The content of metrics.json, or None.
+
+    Returns:
+        A sentence, or "" when the two belong together or one of them is missing.
+    """
+    if frozen is None or metrics is None or metrics["candidates_md5"] == frozen["candidates_md5"]:
+        return ""
+    return ("The test numbers come from an earlier freeze: metrics.json was made for other candidates than those now in "
+            "candidates.json.")
+
+
+def opening_words(frozen: dict, metrics: dict | None, quick: bool) -> str:
+    """Say how far the final test is. Every page says it with these words and with no others.
+
+    Args:
+        frozen: The content of candidates.json. Uses candidates_md5 and openings.
+        metrics: The content of metrics.json, or None.
+        quick: Whether these are the results of a quick run, which never opens the test sets.
+
+    Returns:
+        A sentence without its full stop.
+    """
+    if quick:
+        return "Smoke test with pretend test runs; the real test sets stay closed"
+    openings = frozen["openings"]
+    if not openings:
+        return "The test sets have not been opened yet"
+    if openings[-1]["candidates_md5"] != frozen["candidates_md5"]:
+        return "The test sets were opened for earlier candidates; those shown here are not tested yet"
+    last = openings[-1]["opened_at"][:10]
+    if not ev.was_scored(frozen) or metrics is None or results_problem(frozen, metrics):
+        return f"The test sets were opened on {last}, but the results are not finished"
+    return "The test sets were opened " + (f"{len(openings)} times, last on {last}" if len(openings) > 1 else f"on {last}")
+
+
+def freeze_line(frozen: dict | None, metrics: dict | None, quick: bool) -> str:
+    """The line under the title of every page: which models it is about, and how far their test is.
+
+    Args:
+        frozen: The content of candidates.json, or None.
+        metrics: The content of metrics.json, or None.
+        quick: Whether these are the results of a quick run.
+
+    Returns:
+        For example "Models frozen 2026-12-23, 1a2b3c4d. The test sets have not been opened yet." The code is the start
+        of candidates_md5.
+    """
+    if frozen is None:
+        return "No trained models yet."
+    return (f"Models frozen {frozen['frozen_at'][:10]}, {frozen['candidates_md5'][:8]}. "
+            f"{opening_words(frozen, metrics, quick)}.")
 
 
 # ---------------------------------------------------------------- reading the results
@@ -809,16 +973,16 @@ def banners(art: dict) -> list[dict]:
     Returns:
         One dict per warning, the most important first: title (a few words) and text.
     """
-    frozen, development, metrics = (art[name] or {} for name in ("candidates", "development", "metrics"))
+    frozen, development = (art[name] or {} for name in ("candidates", "development"))
     found = []
     if art["quick"]:
         found.append({"title": "A smoke test, not results", "text":
                       "This page shows a --quick run: a smoke test, not results. It only proves that the scripts work. The "
                       "models are small, and the \"test\" runs are development runs that were left out of the training."})
-    if metrics and frozen and metrics["candidates_md5"] != frozen["candidates_md5"]:
+    problem = results_problem(art["candidates"], art["metrics"])
+    if problem:
         found.append({"title": "Test numbers of other candidates", "text":
-                      "The test numbers come from an earlier freeze: metrics.json was made for other candidates than those now "
-                      f"in candidates.json. Run {command(art, 'evaluate_models.py')} to test these."})
+                      f"{problem} Run {command(art, 'evaluate_models.py')} to test these."})
     openings = len(frozen.get("openings", []))              # evaluate_models.py calls this number test_evaluations
     if openings > 1:
         found.append({"title": "The test was repeated", "text":
@@ -4152,9 +4316,7 @@ def provenance_part(art: dict) -> dict:
                                 "Only the first was blind.",
                                 [("Opened", "opened_at", "text"), ("Predictions saved", "completed_at", "text"),
                                  ("Of the present candidates", "mine", "yes_no")], openings))
-    looks = ("" if art["quick"] or art["candidates"] is None else
-             f" The test sets were opened {len(openings)} {'time' if len(openings) == 1 else 'times'}." if openings else
-             " The test sets have not been opened.")
+    looks = "" if art["quick"] or art["candidates"] is None else f" {opening_words(frozen, art['metrics'], quick=False)}."
     return part("Where the numbers come from", *missing, *items, text=(
         "All results were made by the scripts in difficulty_model/ and can be made again from the same files, settings and seeds."
         + looks))
@@ -4188,35 +4350,19 @@ PAGE = """<!doctype html>
 <meta name="rules-hash" content="{{ meta.rules_hash }}">
 <title>{{ meta.title }}</title>
 <style>
-:root { color-scheme: light; {{ light }} --page: #f9f9f9; --border: rgba(11,11,11,.10); --good: #0aac23; --critical: #dc3c3d;
-  --warning: #fbb315; }
-@media (prefers-color-scheme: dark) { :root:where(:not([data-theme="light"])) { color-scheme: dark; {{ dark }} --page: #0b0b0b;
-  --border: rgba(255,255,255,.10); } }
-:root[data-theme="dark"] { color-scheme: dark; {{ dark }} --page: #0b0b0b; --border: rgba(255,255,255,.10); }
-* { box-sizing: border-box; }
-[hidden] { display: none !important; }
-html { scroll-behavior: smooth; }
-body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-a { color: inherit; }
+{{ page_css }}
 .layout { display: grid; grid-template-columns: 230px minmax(0, 1fr); max-width: 1440px; margin: 0 auto; }
-nav { position: sticky; top: 0; align-self: start; max-height: 100vh; overflow-y: auto; padding: 28px 12px 28px 24px;
+nav.sections { position: sticky; top: 0; align-self: start; max-height: 100vh; overflow-y: auto; padding: 28px 12px 28px 24px;
   font-size: 14px; }
-nav a { display: block; padding: 5px 10px; border-radius: 6px; color: var(--ink-2); text-decoration: none; }
-nav a:hover, nav a:focus-visible { background: var(--surface); color: var(--ink); }
-nav a[aria-current] { background: var(--surface); color: var(--ink); font-weight: 600; box-shadow: inset 3px 0 0 var(--ink); }
+nav.sections a { display: block; padding: 5px 10px; border-radius: 6px; color: var(--ink-2); text-decoration: none; }
+nav.sections a:hover, nav.sections a:focus-visible { background: var(--surface); color: var(--ink); }
+nav.sections a[aria-current] { background: var(--surface); color: var(--ink); font-weight: 600;
+  box-shadow: inset 3px 0 0 var(--ink); }
 main { padding: 28px 24px 80px; min-width: 0; }
-h1 { font-size: 26px; line-height: 1.2; margin: 0 0 4px; }
-h2 { font-size: 21px; margin: 0; }
-h3 { font-size: 16px; margin: 32px 0 6px; }
-h4 { font-size: 14px; margin: 0; }
-p { margin: 0 0 10px; max-width: 80ch; overflow-wrap: anywhere; }
-.top { display: flex; gap: 16px; align-items: flex-start; justify-content: space-between; margin-bottom: 20px; }
-.small, .how, .note, .detail { color: var(--ink-2); font-size: 13px; }
+.top { margin-bottom: 20px; }
+.how, .note, .detail { color: var(--ink-2); font-size: 13px; }
 .how, .note { margin: 2px 0 10px; }
 .note { margin-top: 10px; }
-button { font: inherit; color: inherit; }
-.theme { white-space: nowrap; padding: 6px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface);
-  cursor: pointer; }
 .fold { padding: 2px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--ink-2);
   font-size: 13px; white-space: nowrap; cursor: pointer; }
 .fold::before { content: "\\2212\\00a0"; }
@@ -4224,20 +4370,11 @@ button { font: inherit; color: inherit; }
 section { padding-bottom: 56px; border-top: 1px solid var(--axis); }
 section:has(.fold[aria-expanded="false"]) { padding-bottom: 8px; }
 .head { display: flex; gap: 16px; align-items: baseline; justify-content: space-between; padding: 12px 0 6px; }
-.box, .candidate-card, .baseline-card, .banner { background: var(--surface); border: 1px solid var(--border);
-  border-radius: 8px; }
-.box { padding: 16px; margin: 0 0 16px; }
 .gap { color: var(--ink-2); font-style: italic; }
-.banner { padding: 12px 16px; margin: 0 0 10px; border-left: 4px solid var(--warning); }
-.banner p { margin: 0; }
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px; margin: 12px 0 20px; }
-.candidate-card, .baseline-card { padding: 14px 16px; }
+.candidate-card, .baseline-card { padding: 14px 16px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 8px; }
 .candidate-card h3, .baseline-card h3 { margin: 0; font-size: 15px; }
-.badge { display: inline-block; margin-left: 6px; padding: 0 7px; border: 1px solid var(--axis); border-radius: 9px;
-  font-size: 12px; font-weight: 500; color: var(--ink); white-space: nowrap; }
-.chip { display: inline-block; width: 10px; height: 10px; margin-right: 7px; border-radius: 3px; }
-{% for name in colors %}.chip.{{ name }} { background: var(--{{ name }}); }
-{% endfor %}
 .cards table { margin-top: 6px; }
 .cards th, .cards td { position: static; padding: 5px 0 5px 10px; }
 .cards th:first-child, .cards td:first-child { padding-left: 0; }
@@ -4249,16 +4386,12 @@ section:has(.fold[aria-expanded="false"]) { padding-bottom: 8px; }
 .frame.more::after { content: ""; position: absolute; inset: 0 0 10px auto; width: 20px; pointer-events: none;
   background: linear-gradient(to right, transparent, var(--axis)); opacity: .6; }
 .wider { margin: 0 0 6px; }
-table { border-collapse: collapse; width: 100%; font-size: 13px; }
-th, td { padding: 6px 10px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--grid); }
-th { position: sticky; top: 0; background: var(--surface); color: var(--ink-2); font-weight: 500; vertical-align: bottom; }
 th button { padding: 0; border: 0; background: none; text-align: inherit; cursor: pointer; }
 th button::after { content: "\\00a0\\2195"; opacity: .45; }
 th[aria-sort="ascending"] button::after { content: "\\00a0\\2191"; opacity: 1; }
 th[aria-sort="descending"] button::after { content: "\\00a0\\2193"; opacity: 1; }
 .short { white-space: nowrap; }
 .long { min-width: 230px; }
-.numeric { text-align: right; font-variant-numeric: tabular-nums; }
 .detail { display: block; font-size: 12px; white-space: nowrap; }
 tr.marked td { background: var(--page); font-weight: 600; }
 .good::before { content: "\\2713  "; color: var(--good); font-weight: 700; }
@@ -4278,18 +4411,19 @@ td a + a { margin-left: 8px; }
 .plot { overflow-x: auto; }
 .plot > div { min-width: 640px; }
 @media (max-width: 1000px) { .layout { display: block; }
-  nav { position: static; max-height: none; padding: 16px 16px 0; columns: 2; }
+  nav.sections { position: static; max-height: none; padding: 16px 16px 0; columns: 2; }
   main { padding: 20px 16px 60px; } }
-@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
-@media print { nav, .theme, .fold, .pills, .wider, .frame::after { display: none; } .layout { display: block; }
+@media print { nav.sections, .fold, .pills, .wider, .frame::after { display: none; } .layout { display: block; }
   .scroll { max-height: none; } }
 </style>
+<script>
+{{ theme_js }}
+</script>
 <script>{{ plotly }}</script>
 <script>
 // Figures come in the colours of the light theme. They are drawn when they come near the screen, in the colours of the theme.
 const DARK = {{ dark_colors }};
-const drawn = new Set(), waiting = new Map(), systemDark = matchMedia("(prefers-color-scheme: dark)");
-const isDark = () => (document.documentElement.dataset.theme || (systemDark.matches ? "dark" : "light")) === "dark";
+const drawn = new Set(), waiting = new Map();
 const themed = part => isDark()
   ? JSON.parse(JSON.stringify(part).replace(/#[0-9a-f]{6}\\b/gi, color => DARK[color.toLowerCase()] || color)) : part;
 const plot = Plotly.react;
@@ -4301,7 +4435,6 @@ const near = new IntersectionObserver(entries => entries.forEach(entry => {
   if (entry.isIntersecting && !drawn.has(entry.target.id)) draw(entry.target.id); }), { rootMargin: "800px" });
 Plotly.newPlot = (id, data, layout, config) => {
   waiting.set(id, { data, layout, config }); near.observe(document.getElementById(id)); };
-try { const saved = localStorage.getItem("theme"); if (saved) document.documentElement.dataset.theme = saved; } catch (error) {}
 </script>
 </head>
 <body>
@@ -4350,12 +4483,15 @@ try { const saved = localStorage.getItem("theme"); if (saved) document.documentE
 {% endif %}
 {% endfor %}
 {% endmacro %}
+{{ bar }}
 <div class="layout">
-<nav aria-label="Sections">{% for section in sections %}<a href="#{{ section.id }}">{{ section.number }}. {{ section.title }}</a>
+<nav class="sections" aria-label="Sections">
+{% for section in sections %}<a href="#{{ section.id }}">{{ section.number }}. {{ section.title }}</a>
 {% endfor %}</nav>
 <main>
-<div class="top"><div><h1>{{ meta.title }}</h1><div class="small">{{ meta.subtitle }}</div></div>
-<button type="button" class="theme" id="theme">Light or dark</button></div>
+<div class="top"><h1>{{ meta.title }}</h1>
+<div class="small">{{ meta.freeze }}</div>
+<div class="small">{{ meta.subtitle }}</div></div>
 {% for section in sections %}
 <section id="{{ section.id }}">
 <div class="head"><h2 id="{{ section.id }}-title">{{ section.number }}. {{ section.title }}</h2>
@@ -4395,12 +4531,7 @@ try { const saved = localStorage.getItem("theme"); if (saved) document.documentE
 {% endfor %}
 </main></div>
 <script>
-const redraw = () => drawn.forEach(draw);
-document.getElementById("theme").onclick = () => {
-  const theme = document.documentElement.dataset.theme = isDark() ? "light" : "dark";
-  try { localStorage.setItem("theme", theme); } catch (error) {}
-  redraw(); };
-systemDark.addEventListener("change", redraw);
+document.addEventListener("themechange", () => drawn.forEach(draw));
 const onPage = figure => figure.offsetParent !== null;       // false inside a block that is hidden
 addEventListener("beforeprint", () => waiting.forEach((figure, id) => {
   if (!drawn.has(id) && onPage(document.getElementById(id))) draw(id); }));
@@ -4453,22 +4584,15 @@ def page_meta(art: dict) -> dict:
         art: The artifacts.
 
     Returns:
-        A dict with rules_hash, title and subtitle (when the page and the models were made, and from which
+        A dict with rules_hash, title, freeze (freeze_line) and subtitle (when the page was built, and from which
         OSM snapshot).
     """
     facts = [f"built {now_iso()[:16].replace('T', ' ')} UTC"]
-    if art["candidates"]:
-        facts.append(f"candidates frozen {art['candidates']['frozen_at'][:10]}")
     if art["dataset"]:
         facts.append(f"OpenStreetMap as of {art['dataset']['input_snapshot'][:10]}")
     title = "Run difficulty model" + (" (smoke test)" if art["quick"] else "")
-    return {"rules_hash": rules_hash(art), "title": title, "subtitle": ", ".join(facts)}
-
-
-def color_variables(dark: bool) -> str:
-    """The colours of the page and of the models as CSS variables, for one theme."""
-    names = {"ink": INK, "ink-2": INK_2, "surface": SURFACE, "grid": GRID, "axis": AXIS, **MODEL_COLORS}
-    return " ".join(f"--{name}: {DARK_COLORS[color] if dark else color};" for name, color in names.items())
+    return {"rules_hash": rules_hash(art), "title": title, "subtitle": ", ".join(facts),
+            "freeze": freeze_line(art["candidates"], art["metrics"], art["quick"])}
 
 
 def render(sections: list[dict], meta: dict) -> str:
@@ -4506,9 +4630,8 @@ def render(sections: list[dict], meta: dict) -> str:
 
     template = Environment(autoescape=True, trim_blocks=True, lstrip_blocks=True).from_string(PAGE)
     return template.render(
-        sections=[prepared(section) for section in sections], meta=meta, test_sets=TEST_SETS, colors=list(MODEL_COLORS),
-        max_tabs=MAX_TABS,
-        light=Markup(color_variables(dark=False)), dark=Markup(color_variables(dark=True)),
+        sections=[prepared(section) for section in sections], meta=meta, test_sets=TEST_SETS, max_tabs=MAX_TABS,
+        page_css=Markup(PAGE_CSS), theme_js=Markup(THEME_JS), bar=Markup(top_bar("dashboard")),
         plotly=Markup(get_plotlyjs()), dark_colors=Markup(json.dumps(DARK_COLORS)))
 
 

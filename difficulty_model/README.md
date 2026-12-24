@@ -213,7 +213,7 @@ Puts the saved results on one page, `difficulty_model_dashboard.html`. It fits a
 python difficulty_model/model_dashboard.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 ```
 
-The page is a single file that opens in any browser without a network, in a light or a dark theme. Click a column heading to sort a table. A table that is wider than its box says so and scrolls sideways. Each section can be collapsed with the button beside its heading; the list at the side marks the section in view, and picking one there opens it again. Where results exist for both sets of test runs, a switch at the top of the section shows one or the other. Where there is a set of figures per candidate, metric or predictor, buttons or a list let you pick one.
+The page is a single file that opens in any browser without a network, in a light or a dark theme (the button is in the bar at the top). The bar also links two more pages, "3D resorts" and "How it was made"; both are still to be written, so these links lead nowhere yet. The line under the title says which models the page is about and how far the final test is. Click a column heading to sort a table. A table that is wider than its box says so and scrolls sideways. Each section can be collapsed with the button beside its heading; the list at the side marks the section in view, and picking one there opens it again. Where results exist for both sets of test runs, a switch at the top of the section shows one or the other. Where there is a set of figures per candidate, metric or predictor, buttons or a list let you pick one.
 
 | Section | What it shows |
 |---|---|

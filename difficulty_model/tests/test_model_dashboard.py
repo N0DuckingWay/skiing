@@ -7,6 +7,7 @@ import copy
 import json
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -220,6 +221,133 @@ def test_no_figure_is_explained_by_how_dark_a_colour_is(art):
     """A strong colour is dark in the light theme and light in the dark one."""
     explained = [fig.layout.meta["how"] for name in SECTIONS for fig in section(art, name)["figures"]]
     assert explained and not [how for how in explained if re.search(r"\b(dark|light)(er|est)?\b", how, re.IGNORECASE)]
+
+
+# ---------------------------------------------------------------- the look that all pages share
+
+JSC = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"     # the JavaScript engine of macOS
+BROWSER = """
+const heard = {}, saved = [], button = {}, root = { dataset: {} }, system = { matches: SYSTEM_DARK };
+let fired = 0;
+const storage = act => { if (BLOCKED) throw new Error("no storage"); return act(); };
+system.addEventListener = (name, act) => { heard.system = act; };
+globalThis.matchMedia = () => system;
+globalThis.Event = class { constructor(type) { this.type = type; } };
+globalThis.localStorage = { getItem: () => storage(() => STORED), setItem: (name, value) => storage(() => saved.push(value)) };
+globalThis.document = { documentElement: root, getElementById: id => id === "theme" ? button : null,
+  addEventListener: (name, act) => { heard[name] = act; },
+  dispatchEvent: event => { if (event.type === "themechange") fired += 1; } };
+"""         # what THEME_JS uses of a browser, for JSC; the test sets SYSTEM_DARK, BLOCKED and STORED before it
+THEME_STORY = """
+const before = [root.dataset.theme || "none", isDark(), "onclick" in button];
+heard.system(); const first = fired;
+heard.DOMContentLoaded(); button.onclick(); const pressed = [root.dataset.theme, isDark(), fired];
+heard.system();
+print(JSON.stringify({ before, first, pressed, last: fired, saved }));
+"""         # the theme before the body is there, after a change of the system, after a press, and after another change
+
+
+def test_all_pages_share_one_look(quick_model_dir):
+    html, folder = page(quick_model_dir), quick_model_dir / "model" / "quick"
+    for name in ("page", "surface", "ink", "ink-2", "grid", "axis", "border", "good", "critical", "warning"):
+        assert f"--{name}:" in md.PAGE_CSS
+    assert md.PAGE_CSS in html and md.THEME_JS in html[:html.index("</head>")] and md.top_bar("dashboard") in html
+    frozen, metrics = (json.loads((folder / name).read_text()) for name in ("candidates.json", "metrics.json"))
+    assert md.freeze_line(frozen, metrics, quick=True) in visible(html)
+    assert len(md.GROUND_CLASS_COLORS) == len(md.CLASS_SIGNS) == len(mc.CLASS_NAMES)
+    assert {md.DIFFERENCE_COLORS[key] for key in ("easier1", "same", "harder1")} <= set(md.DARK_COLORS)
+
+
+def test_the_shared_style_is_ready_for_any_page(quick_model_dir):
+    """The other pages use it without render, and with a list of their own beside the top bar."""
+    assert not re.search(r"{{|{%|}}|%}", md.PAGE_CSS + md.THEME_JS)
+    assert set(re.findall(r"\bnav\b[.\w]*", md.PAGE_CSS)) == {"nav.pages"}
+    [style] = re.findall(r"<style>(.*?)</style>", page(quick_model_dir), re.S)
+    assert set(re.findall(r"\bnav\b[.\w]*", style)) == {"nav.pages", "nav.sections"}      # none of these rules is for every nav
+    for name in (*MODELS, "ink", "axis"):                       # once per theme: light, dark by the system, dark by choice
+        assert len(re.findall(rf"--{name}: #", md.PAGE_CSS)) == 3
+    assert all(f".chip.{name} {{" in md.PAGE_CSS for name in MODELS)
+
+
+@pytest.mark.parametrize("current", ["dashboard", "resorts", "process"])
+def test_top_bar_links_the_three_pages(current):
+    bar = md.top_bar(current)
+    assert re.findall(r'href="([^"]+)"', bar) == [file for file, _ in md.PAGES.values()]
+    assert bar.count('aria-current="page"') == 1 and bar.count('id="theme"') == 1
+    assert re.search(rf'<a href="{md.PAGES[current][0]}"[^>]*aria-current="page"', bar)
+
+
+@pytest.mark.skipif(not Path(JSC).exists(), reason="needs the JavaScript engine of macOS")
+@pytest.mark.parametrize("stored, system_dark, at_once, pressed", [
+    (None, False, "none", "dark"), (None, True, "none", "light"), ("dark", False, "dark", "light"),
+    ("light", True, "light", "dark"), ("purple", True, "none", "light"), ("blocked", True, "none", "light")])
+def test_the_theme_script_keeps_the_choice(tmp_path, stored, system_dark, at_once, pressed):
+    blocked = stored == "blocked"
+    settings = {"SYSTEM_DARK": system_dark, "BLOCKED": blocked, "STORED": stored}
+    file = tmp_path / "theme.js"
+    file.write_text("\n".join([*(f"const {name} = {json.dumps(value)};" for name, value in settings.items()),
+                               BROWSER, md.THEME_JS, THEME_STORY]))
+    done = subprocess.run([JSC, str(file)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout
+    told = json.loads(done.stdout)
+    chosen = at_once != "none"
+    assert told["before"] == [at_once, at_once == "dark" if chosen else system_dark, False]
+    assert told["first"] == (0 if chosen else 1)                # the system counts only while nothing is chosen
+    assert told["pressed"] == [pressed, pressed == "dark", told["first"] + 1]
+    assert told["last"] == told["first"] + 1 and told["saved"] == ([] if blocked else [pressed])
+
+
+TESTED = {"candidates_md5": "1a2b3c4d5e6f", "opened_at": "2026-12-24T10:00:00+00:00",
+          "completed_at": "2026-12-24T10:05:00+00:00"}          # a completed opening for the candidates of the next test
+RESULTS = {"candidates_md5": "1a2b3c4d5e6f"}                    # what counts of the metrics.json that belongs to it
+
+
+@pytest.mark.parametrize("openings, metrics, quick, words", [
+    ([], None, False, "The test sets have not been opened yet"),
+    ([TESTED], RESULTS, False, "The test sets were opened on 2026-12-24"),
+    ([TESTED, TESTED | {"opened_at": "2026-12-26T08:00:00+00:00"}], RESULTS, False,
+     "The test sets were opened 2 times, last on 2026-12-26"),
+    ([TESTED | {"candidates_md5": "older"}], {"candidates_md5": "older"}, False,
+     "The test sets were opened for earlier candidates; those shown here are not tested yet"),
+    ([TESTED | {"completed_at": None}], None, False,
+     "The test sets were opened on 2026-12-24, but the results are not finished"),
+    ([TESTED], None, False,                                     # a crash before metrics.json
+     "The test sets were opened on 2026-12-24, but the results are not finished"),
+    ([TESTED], {"candidates_md5": "older"}, False, "The test sets were opened on 2026-12-24, but the results are not finished"),
+    ([], RESULTS, True, "Smoke test with pretend test runs; the real test sets stay closed")])
+def test_every_state_of_the_final_test_has_its_words(openings, metrics, quick, words):
+    frozen = {"frozen_at": "2026-12-23T18:04:11+00:00", "candidates_md5": "1a2b3c4d5e6f", "openings": openings}
+    assert md.opening_words(frozen, metrics, quick) == words
+    assert md.freeze_line(frozen, metrics, quick) == f"Models frozen 2026-12-23, 1a2b3c4d. {words}."
+    assert md.freeze_line(None, None, quick) == "No trained models yet."
+
+
+def test_the_dashboard_says_how_far_the_final_test_is(art):
+    done = TESTED | {"candidates_md5": art["candidates"]["candidates_md5"]}
+    for openings, words in (([], "have not been opened yet"), ([done], "were opened on 2026-12-24."),
+                            ([TESTED], "were opened for earlier candidates"),
+                            ([done | {"completed_at": None}], "the results are not finished")):
+        real = changed(art, "candidates", openings=openings) | {"quick": False}
+        assert words in shown(real, "summary")
+        assert words in step(section(real, "provenance"), "Where the numbers come from")["text"]
+
+
+def test_the_date_of_the_freeze_stands_once_at_the_top(art):
+    frozen = changed(art, "candidates", frozen_at="2020-02-29T10:00:00+00:00")
+    assert shown(frozen, "summary").count("2020-02-29") == 1
+    assert "No trained models yet." in shown(art | {"candidates": None}, "summary")
+    made = step(section(art, "provenance"), "Where the numbers come from")["text"]
+    assert art["quick"] and "test sets" not in made             # a quick run opens none
+
+
+def test_results_of_other_candidates_are_named_in_one_sentence(art):
+    other = passing(changed(art, "candidates", candidates_md5="another"))
+    problem = md.results_problem(other["candidates"], other["metrics"])
+    assert problem == ("The test numbers come from an earlier freeze: metrics.json was made for other candidates than those now "
+                       "in candidates.json.")
+    assert md.banners(other)[0]["text"].startswith(problem + " Run ")
+    assert [md.results_problem(*pair) for pair in ((art["candidates"], art["metrics"]), (None, art["metrics"]),
+                                                   (art["candidates"], None))] == [""] * 3
 
 
 # ---------------------------------------------------------------- figures and cells
