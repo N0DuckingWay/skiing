@@ -415,7 +415,7 @@ def test_quick_evaluation_uses_the_stand_ins_only(quick_model_dir, model_frame):
     bootstrap, metrics, frozen = pd.read_csv(q / "bootstrap.csv"), read_metrics(q), json.loads((q / "candidates.json").read_text())
     assert bootstrap.groupby(["test_set", "model"])["draw"].nunique().eq(50).all() and metrics["quick"] is True
     assert metrics["candidates_md5"] == frozen["candidates_md5"] and metrics["rules_hash"] == ev.rules_hash()
-    assert metrics["bootstrap"] == {"draws": 50, "seeds": mc.BOOTSTRAP_SEEDS}
+    assert metrics["bootstrap"] == {"draws": 50, "seeds": mc.BOOTSTRAP_SEEDS} and metrics["config_hash"] == mc.config_hash()
 
 
 @pytest.fixture
@@ -465,6 +465,14 @@ def test_quick_and_final_test_exclude_each_other(quick_copy, capsys):
     assert "--final-test" in capsys.readouterr().err and contents(quick_copy) == before
 
 
+def test_quick_evaluation_asks_for_a_quick_training_when_the_settings_changed(quick_copy, monkeypatch):
+    before = contents(quick_copy)
+    monkeypatch.setattr(mc, "GATE_SE", mc.GATE_SE + 1)
+    with pytest.raises(SystemExit, match="configuration changed.*; run train_models.py --quick again$"):
+        ev.main(["--data-dir", str(quick_copy), "--quick"])
+    assert contents(quick_copy) == before
+
+
 # ---------------------------------------------------------------- the whole script, on the real test sets
 
 @pytest.fixture
@@ -479,7 +487,7 @@ def trained(quick_model_dir, tmp_path, few_draws):
     for name in ("difficulty_model_data.csv", "difficulty_cleaning.json", "difficulty_dataset.json"):
         shutil.copy(quick_model_dir / "model" / name, model / name)
     dev, _ = tm.load_training_rows(tmp_path)
-    models = ev.load_models(model, json.loads((model / "candidates.json").read_text()))
+    models = ev.load_models(model)
     raw = {name: tm.class_probabilities(saved["model"], dev) for name, saved in models.items()}
     tm.prediction_table(models, raw, dev).to_csv(model / "oof_predictions.csv", index=False)
     return tmp_path
@@ -574,26 +582,82 @@ def test_other_candidates_need_a_look_of_their_own(trained):
     assert len(openings(model / "candidates.json")) == 3 and path.read_bytes() == scored
 
 
+def assert_refused(data_dir, message, capsys):
+    """Check that --final-test stops with this message, that a call without it announces just that, and that no file changes."""
+    argv, before = ["--data-dir", str(data_dir), "--jobs", "1"], contents(data_dir)
+    capsys.readouterr()
+    for flags in ([], ["--report"]):
+        ev.main([*argv, *flags])
+        text = capsys.readouterr().out
+        assert message in text and "would stop" in text and "without another look" not in text
+    with pytest.raises(SystemExit) as stop:
+        ev.main([*argv, "--final-test"])
+    assert message in str(stop.value) and contents(data_dir) == before
+    # Once the test sets were opened, train_models.py refuses to train again. So that is no way out then.
+    opened = bool(openings(data_dir / "model" / "candidates.json"))
+    assert ("; run train_models.py again" in str(stop.value)) is not opened
+    assert ("restore" in str(stop.value) and "--refreeze" in str(stop.value)) is opened
+
+
 @pytest.mark.parametrize("opened", [False, True])
-@pytest.mark.parametrize("change, message", [("config", "configuration changed"), ("data", "modeling data changed"),
-                                             ("spec", "train_models.py"), ("development", "train_models.py")])
-def test_final_test_refuses_what_was_not_frozen(trained, opened, change, message):
-    model, argv = trained / "model", ["--data-dir", str(trained), "--jobs", "1", "--final-test"]
+@pytest.mark.parametrize("change, message", [("data", "modeling data changed"), ("spec", "not all from the training"),
+                                             ("development", "not all from the training")])
+def test_final_test_refuses_what_was_not_frozen(trained, opened, change, message, capsys):
+    model = trained / "model"
     if opened:
-        ev.main(argv)
+        ev.main(["--data-dir", str(trained), "--jobs", "1", "--final-test"])
         edit_json(model / "metrics.json", rules_hash="other")
-    if change == "config":
-        edit_json(model / "candidates.json", config_hash="other")
-    elif change == "data":
+    if change == "data":
         mc.read_table(model / tm.DATA_NAME).assign(length_m=1.0).to_csv(model / tm.DATA_NAME, index=False)
     elif change == "spec":
         edit_json(model / "feature_spec.json", tree=SPEC["tree"])
     else:                                       # models of a training that stopped before the freeze
         edit_json(model / "development.json", candidates_md5="other")
-    before = contents(trained)
-    with pytest.raises(SystemExit, match=message):
+    assert_refused(trained, message, capsys)
+
+
+@pytest.mark.parametrize("state", ["never opened", "crashed while scoring", "predictions lost"])
+def test_other_settings_are_refused_while_there_are_no_saved_predictions(trained, state, monkeypatch, capsys):
+    model, argv = trained / "model", ["--data-dir", str(trained), "--jobs", "1", "--final-test"]
+    if state == "crashed while scoring":
+        with monkeypatch.context() as broken, pytest.raises(ZeroDivisionError):
+            broken.setattr(ev, "score_models", lambda *args: 1 / 0)
+            ev.main(argv)
+    elif state == "predictions lost":
         ev.main(argv)
-    assert contents(trained) == before
+        (model / "test_predictions.csv").unlink()
+    monkeypatch.setattr(mc, "GATE_SE", mc.GATE_SE + 1)
+    assert_refused(trained, "configuration changed", capsys)
+
+
+def test_settings_may_change_once_the_predictions_are_saved(trained, monkeypatch, caplog, capsys):
+    """An analysis can need another setting after the test. That must not cost a second look at the test runs."""
+    model, argv = trained / "model", ["--data-dir", str(trained), "--jobs", "1"]
+    ev.main([*argv, "--final-test"])
+    first, metrics, frozen = contents(model), read_metrics(model), json.loads((model / "candidates.json").read_text())
+    assert metrics["config_hash"] == frozen["config_hash"] and "settings" not in caplog.text
+
+    monkeypatch.setattr(mc, "INTERVAL_PERCENTILES", (25, 75))
+    capsys.readouterr()
+    ev.main(argv)
+    text = capsys.readouterr().out
+    assert "without another look" in text and "settings" in text and contents(model) == first
+    ev.main([*argv, "--final-test"])
+    again, after = read_metrics(model), contents(model)
+    assert "settings" in caplog.text and {name for name in after if after[name] != first[name]} == {"metrics.json"}
+    assert again["overall"] == metrics["overall"] and again["candidates_md5"] == metrics["candidates_md5"]
+    old, new = (m["intervals"]["out"]["candidate_1"]["rps"] for m in (metrics, again))
+    assert old["low"] < new["low"] <= new["high"] < old["high"]         # worked out with the new setting
+    assert again["config_hash"] == mc.config_hash() != frozen["config_hash"]
+    ev.main([*argv, "--final-test"])
+    assert contents(model) == after                                     # up to date again
+
+
+def test_a_new_predictor_on_the_list_counts_as_changed_data(trained, monkeypatch, capsys):
+    """The signature of the data covers the allowed predictors, so with a longer list it can't even be taken."""
+    ev.main(["--data-dir", str(trained), "--jobs", "1", "--final-test"])
+    monkeypatch.setattr(mc, "ALLOWLIST", [*mc.ALLOWLIST, "new_predictor"])
+    assert_refused(trained, "modeling data changed", capsys)
 
 
 def test_final_test_stops_before_writing_predictions_that_fail_the_checks(trained, monkeypatch, capsys):

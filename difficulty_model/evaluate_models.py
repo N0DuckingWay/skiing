@@ -21,20 +21,22 @@ to the same folder:
 What the test runs show must not guide the choice of models, or it is no test any more. So the
 candidates are frozen in candidates.json before, and open_test notes there each time the test sets
 are opened. train_models.py refuses to train again from then on. The predictions are written first.
-When a later step fails, or its code changes, the script works on from the file and does not open
-the test sets again, as long as the candidates are the same.
+When a later step fails, or its code or settings change, the script works on from the file and does not
+open the test sets again, as long as the candidates and the data are the same.
 
 Typical usage example:
 
     python difficulty_model/evaluate_models.py --data-dir "/path/to/osm_data/data" --final-test
 
 Without --final-test nothing is scored: the script says whether the results are up to date, and what
---final-test would do. It stops when the settings, the data or the models are not those that were
-frozen. With --force the results are worked out again although they are up to date, also without
-opening the test sets again. --report prints the stored results and writes nothing. --quick shows
-that everything works, with the results of train_models.py --quick in <data-dir>/model/quick/: it
-pretends to test on development runs that were left out there (quick_standins), and never uses the
-real test sets. Its results mean nothing.
+--final-test would do. It stops when the data or the models are not those that were frozen, and until
+the predictions are saved also when the settings (model_config.py) are not. Saved predictions no longer
+depend on the settings, so from then on the results are worked out with the present ones, whose
+config_hash is noted in metrics.json. With --force the results are worked out again although they are
+up to date, also without opening the test sets again. --report prints the stored results and writes
+nothing. --quick shows that everything works, with the results of train_models.py --quick in
+<data-dir>/model/quick/: it pretends to test on development runs that were left out there
+(quick_standins), and never uses the real test sets. Its results mean nothing.
 """
 
 from __future__ import annotations
@@ -90,20 +92,81 @@ NOTES = {  # what a reader of metrics.json must know about some figures
 
 # ---------------------------------------------------------------- the test lock
 
-def check_freeze(frozen: dict, data_path: Path) -> None:
-    """Stop when the settings or the data are not those the candidates were frozen with.
+def other_settings(frozen: dict) -> bool:
+    """Tell whether model_config.py changed since the candidates were frozen.
+
+    Args:
+        frozen: The content of candidates.json.
+
+    Returns:
+        True when a setting is not what it was at the freeze.
+    """
+    return frozen["config_hash"] != mc.config_hash()
+
+
+def freeze_problem(frozen: dict, data_path: Path, stored: bool) -> str:
+    """Find out whether the settings or the data changed since the freeze, so that no test is possible.
 
     Args:
         frozen: The content of candidates.json.
         data_path: difficulty_model_data.csv. Its test runs are read only to take the signature.
+        stored: Whether the predictions of the test runs are saved. Other settings are no problem then: they
+            change how the results are worked out, but not the candidates or their predictions.
 
-    Raises:
-        SystemExit: model_config.py or the modelled runs changed since the freeze.
+    Returns:
+        What changed, or "" if there is no problem.
     """
-    if frozen["config_hash"] != mc.config_hash():
-        sys.exit("the configuration changed since the candidates were frozen (model_config.py); run train_models.py again")
-    if frozen["data_signature"] != tm.sign_data(data_path):
-        sys.exit("the modeling data changed since the candidates were frozen; run train_models.py again")
+    changed = other_settings(frozen)
+    if changed and not stored:
+        return "the configuration changed since the candidates were frozen (model_config.py)"
+    try:
+        same_data = tm.sign_data(data_path) == frozen["data_signature"]
+    except KeyError:            # a predictor was added to model_config.py that the file does not have
+        same_data = False
+    if same_data:
+        return ""
+    return ("the modeling data changed since the candidates were frozen"
+            + (" (the file, or the list of predictors in model_config.py)" if changed else ""))
+
+
+def training_problem(folder: Path, frozen: dict) -> str:
+    """Find out whether the files of the model folder come from different trainings.
+
+    That happens when a training stopped while it wrote its files, or when a file was edited.
+
+    Args:
+        folder: The model folder.
+        frozen: The content of candidates.json.
+
+    Returns:
+        What is wrong, or "" if candidates.json, feature_spec.json and development.json belong together.
+    """
+    spec, development = (read_json(folder / name) for name in ("feature_spec.json", "development.json"))
+    md5 = tm.candidates_md5(frozen["candidates"], spec, frozen["config_hash"], frozen["data_signature"])
+    if md5 == frozen["candidates_md5"] == development.get("candidates_md5"):
+        return ""
+    return f"the files in {folder} are not all from the training that froze the candidates"
+
+
+def refusal(problem: str, frozen: dict, training: str = "train_models.py") -> str:
+    """Say why the candidates can't be tested, and what to do about it.
+
+    Args:
+        problem: What freeze_problem or training_problem returned.
+        frozen: The content of candidates.json. Once it has an opening, train_models.py refuses to train
+            again, so the way out is another one.
+        training: The command that trains the models again, with --quick for a quick run.
+
+    Returns:
+        The message, or "" if there is no problem.
+    """
+    if not problem:
+        return ""
+    if not frozen["openings"]:
+        return f"{problem}; run {training} again"
+    return (f"{problem}; restore what was there at the freeze. The test sets were opened, so train_models.py refuses to train "
+            "again. Its option --refreeze overrides that, but it stays on record, and new candidates need another look at the "
+            "test runs.")
 
 
 def open_test(candidates_path: Path, data_path: Path) -> dict:
@@ -122,10 +185,11 @@ def open_test(candidates_path: Path, data_path: Path) -> dict:
         time included.
 
     Raises:
-        SystemExit: The settings or the data changed since the freeze (check_freeze). Nothing is noted.
+        SystemExit: The settings or the data changed since the freeze (freeze_problem). Nothing is noted.
     """
     frozen = read_json(candidates_path)
-    check_freeze(frozen, data_path)
+    if problem := freeze_problem(frozen, data_path, stored=False):
+        sys.exit(refusal(problem, frozen))
     openings = frozen["openings"]
     last = openings[-1] if openings else {}
     if last.get("candidates_md5") != frozen["candidates_md5"] or last["completed_at"] is not None:
@@ -195,24 +259,15 @@ def load_runs(data_path: Path, quick: bool) -> pd.DataFrame:
     return runs.copy().assign(test_set=test_set_labels(runs, quick))
 
 
-def load_models(folder: Path, frozen: dict) -> dict[str, dict]:
-    """Load the candidates and baselines, if they are the ones that were frozen.
+def load_models(folder: Path) -> dict[str, dict]:
+    """Load the candidates and baselines.
 
     Args:
-        folder: The model folder.
-        frozen: The content of candidates.json.
+        folder: The model folder. Look for a training_problem first.
 
     Returns:
         For each of MODEL_NAMES what its file holds: model, temperature, family and columns.
-
-    Raises:
-        SystemExit: candidates.json, feature_spec.json and development.json are not from one training.
-            That happens when a training stopped while it wrote its files, or when a file was edited.
     """
-    spec, development = (read_json(folder / name) for name in ("feature_spec.json", "development.json"))
-    md5 = tm.candidates_md5(frozen["candidates"], spec, frozen["config_hash"], frozen["data_signature"])
-    if not md5 == frozen["candidates_md5"] == development.get("candidates_md5"):
-        sys.exit(f"The files in {folder} are not all from the training that froze the candidates. Run train_models.py again.")
     return {name: joblib.load(folder / tm.model_file(name)) for name in tm.MODEL_NAMES}
 
 
@@ -666,15 +721,20 @@ def write_table(table: pd.DataFrame, path: Path) -> None:
     finish(tmp_path(path), path)
 
 
-def explain(frozen: dict, folder: Path) -> None:
+def explain(frozen: dict, stored: bool, stop: str) -> None:
     """Say why nothing was done and what --final-test would do.
 
     Args:
         frozen: The content of candidates.json.
-        folder: The model folder.
+        stored: Whether the predictions of the frozen candidates for the test runs are saved.
+        stop: Why --final-test would stop (refusal), or "" if it would not.
     """
-    if was_scored(frozen) and (folder / PREDICTIONS_NAME).exists():
+    if stop:
+        what = f"stop: {stop}"
+    elif stored:
         what = "work out the results again from the stored predictions, without another look at the test runs."
+        if other_settings(frozen):
+            what += " It would use the settings as they are now; model_config.py changed since the candidates were frozen."
     else:
         what = ("score the three candidates and the baselines on both test sets, and put that on record in candidates.json. "
                 "After that train_models.py refuses to train again, because what the test runs show must not guide the choice "
@@ -719,16 +779,21 @@ def main(argv: list[str] | None = None) -> None:
         if args.report:
             print_summary(read_json(folder / "metrics.json"))
         return
-    if not args.quick and (args.report or not args.final_test):
-        explain(frozen, folder)
-        return
-
-    check_freeze(frozen, data_path)         # before the test sets are opened, so that a refusal is not counted as a look
-    models, runs = load_models(folder, frozen), load_runs(data_path, args.quick)
-    oof = mc.read_table(folder / "oof_predictions.csv")
     stored = not args.quick and was_scored(frozen) and predictions_path.exists()
+    stop = refusal(freeze_problem(frozen, data_path, stored) or training_problem(folder, frozen), frozen, training)
+    if not args.quick and (args.report or not args.final_test):
+        explain(frozen, stored, stop)
+        return
+    if stop:                    # before the test sets are opened, so that a refusal is not counted as a look
+        sys.exit(stop)
+
+    models, runs = load_models(folder), load_runs(data_path, args.quick)
+    oof = mc.read_table(folder / "oof_predictions.csv")
     if stored:
         log.info("working on from the stored predictions; the test sets are not opened again")
+        if other_settings(frozen):
+            log.warning("model_config.py changed since the candidates were frozen; "
+                        "the results are worked out with the settings as they are now")
         predictions = mc.read_table(predictions_path)
     else:
         if not args.quick:
@@ -754,7 +819,7 @@ def main(argv: list[str] | None = None) -> None:
     write_table(bootstrap, folder / "bootstrap.csv")
     write_json(folder / "metrics.json", metrics | {
         "bootstrap": {"draws": draws, "seeds": mc.BOOTSTRAP_SEEDS}, "candidates_md5": frozen["candidates_md5"],
-        "inputs": inputs, "rules_hash": rules_md5, "quick": args.quick, "finished": now_iso()})
+        "inputs": inputs, "config_hash": mc.config_hash(), "rules_hash": rules_md5, "quick": args.quick, "finished": now_iso()})
     log.info("done: results in %s", folder)
 
 

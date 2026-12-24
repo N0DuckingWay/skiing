@@ -156,7 +156,9 @@ Scores the three frozen candidates and the baselines on both sets of test runs, 
 | `--report` | Prints the stored summary; never opens the test runs |
 | `--quick` | Only shows that the script works, after `train_models.py --quick`: it uses development runs that were left out there. The results mean nothing |
 
-The test runs are meant to be looked at once. Each look is noted in `candidates.json`, and from then on `train_models.py` refuses to train again. The predictions are saved first, so when something later fails or the code of an analysis changes, the script works on from the file and that is not another look. It stops if the settings, the data or the models are not the ones that were frozen.
+The test runs are meant to be looked at once. Each look is noted in `candidates.json`, and from then on `train_models.py` refuses to train again. The predictions are saved first, so when something later fails, or the code or a setting of an analysis changes, the script works on from the file and that is not another look. `config_hash` in `metrics.json` tells which settings the results were made with.
+
+The script stops if the data or the models are not the ones that were frozen, and before the predictions are saved also if the settings are not. Without `--final-test` it tells you so beforehand. Once the test runs have been looked at, restore what was changed: training again needs `--refreeze`, and the new candidates another look.
 
 Two figures need care. `rps_skill` compares a model with always giving the class shares of the test runs themselves, so the baseline B0, which knows only those of the development runs, scores slightly under 0. McNemar's test counts runs as independent although runs of one resort are alike, so go by the paired differences.
 
