@@ -3212,8 +3212,8 @@ more=(
     ("Steepness bands", "The {len(elevation.BAND_COLUMNS)} columns with the share of a run in each steepness band are strong one by one, but they add no "
      "measurable accuracy once `p90_grade_pct`, the steepness of the steepest parts, is in the model: they say the same thing again. They are "
      "good for describing a run. The figures are in the ablation of block B."),
-    ("One figure at a time", "Only the cumulative boosted model (F5) guarantees that a steeper run is never rated easier, as long as one steepness figure "
-     "changes and the others stay. F2 and F4 do not. F2 is explained by average effects on the expected class, not by its coefficients per class."),
+    ("One figure at a time", "Only the cumulative boosted model (F5) guarantees that more steepness never lowers the expected difficulty, as long as one of the steepness figures the rule covers "
+     "grows and the others stay, and before a temperature. The most probable class can still change to an easier one. F2 and F4 give no such guarantee. F2 is explained by average effects on the expected class, not by its coefficients per class."),
     ("The run beside its resort", "The figures of block G compare a run with the other runs of its resort. So the whole resort must be mapped first, and a "
      "prediction can change when runs are added. Groups under {model_config.MIN_GROUP_RUNS} runs get no such figures (`ctx_missing`). Some of them "
      "are the same for all runs of a resort, so part of the better results at known resorts is the model recognising a resort it has seen."),
@@ -3262,7 +3262,7 @@ def test_provenance_holds_every_setting(quick_model_dir):
 
 
 @pytest.mark.parametrize("words", [
-    "add no measurable accuracy", "steeper run is never rated easier", "the whole resort must be mapped first", "cannot be read one by one",
+    "add no measurable accuracy", "never lowers the expected difficulty", "most probable class can still change to an easier one", "the whole resort must be mapped first", "cannot be read one by one",
     "before the tree list is pruned", "predictions for runs without a rating are extrapolation", "close to a coin toss",
     "hold the ratings of the development runs"])
 def test_every_known_limit_is_named(quick_model_dir, words):
