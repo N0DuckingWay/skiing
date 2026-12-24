@@ -22,6 +22,8 @@ import model_metrics as mm  # noqa: E402
 
 SECTIONS = ("summary", "data", "development", "test_results")   # the sections built so far, as in section_<name>
 MODELS = ["candidate_1", "candidate_2", "candidate_3", "B0", "B1", "B2"]    # the models of every test result
+DATASET_FILES = ["difficulty_cleaning.json", "difficulty_dataset.json", "difficulty_model_data.csv"]    # shared by all runs
+RESULT_FILES = ["candidates.json", "development.json", "cv_results.csv", "metrics.json", "test_predictions.csv"]    # of one run
 
 
 def page(quick_model_dir):
@@ -162,9 +164,42 @@ def test_dataset_files_come_from_the_parent_in_quick_mode_only(art, quick_model_
     assert art["quick"] and all(art[name] is not None for name in md.ARTIFACTS)
     assert art["found"] == sorted(md.ARTIFACTS.values())
     parent = md.load_artifacts(quick_model_dir / "model")
-    assert not parent["quick"] and parent["found"] == sorted(["difficulty_model_data.csv", "difficulty_cleaning.json",
-                                                              "difficulty_dataset.json"])
+    assert not parent["quick"] and parent["found"] == DATASET_FILES
     assert parent["metrics"] is None
+
+
+def full_run(quick_model_dir, tmp_path, *results):
+    """A data folder with these results where a full run has them, and nothing in quick/. Returns its model folder."""
+    folder = tmp_path / "model"
+    shutil.copytree(quick_model_dir / "model", folder, ignore=shutil.ignore_patterns("quick"))
+    for name in results:
+        shutil.copy(quick_model_dir / "model" / "quick" / name, folder / name)
+    return folder
+
+
+@pytest.mark.parametrize("folder_exists", [True, False])
+def test_a_quick_page_never_shows_the_results_of_a_full_run(quick_model_dir, tmp_path, folder_exists):
+    folder = full_run(quick_model_dir, tmp_path, *RESULT_FILES)
+    if folder_exists:
+        (folder / "quick").mkdir()
+    art = md.load_artifacts(folder / "quick")
+    assert art["found"] == DATASET_FILES and all(art[name] is None for name in ("candidates", "development", "cv_results",
+                                                                                "metrics", "test_predictions"))
+    with pytest.raises(SystemExit, match="train_models.py --quick"):
+        build(tmp_path)
+    assert not list(tmp_path.rglob(md.OUTPUT_NAME))
+
+
+def test_a_quick_page_without_an_evaluation_says_so(quick_model_dir, tmp_path):
+    """evaluate_models.py --quick has not run, but the full run was evaluated."""
+    folder = full_run(quick_model_dir, tmp_path, *RESULT_FILES)
+    (folder / "quick").mkdir()
+    for name in ("candidates.json", "development.json", "cv_results.csv"):
+        shutil.copy(quick_model_dir / "model" / "quick" / name, folder / "quick" / name)
+    build(tmp_path)
+    html = visible((folder / "quick" / md.OUTPUT_NAME).read_text(encoding="utf-8"))
+    assert "smoke test" in html and "The test results: not available. metrics.json is missing" in html
+    assert "Headline metrics" not in html and "Confusion" not in html
 
 
 @pytest.mark.parametrize("name", list(md.ARTIFACTS))
@@ -297,6 +332,31 @@ def test_development_figures_say_what_they_are(art, quick, words):
     html = shown(art | {"quick": quick}, "development")
     assert words in html and "slightly optimistic" in html
     assert "spread between folds, not used for choosing" in html and "not a benchmark" in html
+
+
+@pytest.mark.parametrize("quick, words", [(True, "mean of 4 folds, repeat 1"), (False, "mean of 10 folds, repeats 2 and 3")])
+@pytest.mark.parametrize("title", ["Paired differences", "How each candidate met", "Gates before", "Overfitting and spread"])
+def test_figures_taken_from_the_leaderboard_name_its_folds(art, title, quick, words):
+    assert words in table(section(art | {"quick": quick}, "development"), title)["how"]
+
+
+@pytest.mark.parametrize("quick, words", [(True, "mean of 4 folds, repeat 1"), (False, "mean of 5 folds, repeat 2")])
+def test_learning_curves_name_the_repeat_they_are_scored_on(art, quick, words):
+    development = section(art | {"quick": quick}, "development")
+    chart = figure(development, "Learning curves").layout.meta
+    assert words in chart["title"] + chart["how"] and words in table(development, "Learning curves")["how"]
+
+
+def test_the_leaderboard_explains_why_the_learning_curves_differ(art):
+    """A full run scores them on one repeat of the two. In a quick run both use the same folds, so nothing differs."""
+    texts = {quick: next(step["text"] for step in section(art | {"quick": quick}, "development")["parts"]
+                         if step["heading"].startswith("Leaderboard")) for quick in (True, False)}
+    assert "learning curves" in texts[False] and "mean of 5 folds, repeat 2" in texts[False]
+    assert "all held-out runs of repeat 2 together" in texts[False] and "all held-out runs of repeat 1 together" in texts[True]
+    assert "learning curves" not in texts[True]
+    curves, board = art["development"]["learning_curves"], {row["family"]: row for row in art["development"]["leaderboard"]}
+    whole = [row for row in curves if row["share"] == 1]
+    assert whole and all(row["rps"] == pytest.approx(board[row["family"]]["rps"]) for row in whole)
 
 
 def test_leaderboard_lists_every_family_and_baseline(art):
@@ -476,10 +536,7 @@ def test_without_a_trained_model_there_is_no_page(tmp_path):
 
 def test_page_of_a_full_run_before_the_test(art, quick_model_dir, tmp_path):
     """Until --final-test there are no test results, but the page can already show the development."""
-    folder = tmp_path / "model"
-    shutil.copytree(quick_model_dir / "model", folder, ignore=shutil.ignore_patterns("quick"))
-    for name in ("candidates.json", "development.json", "cv_results.csv", "feature_spec.json"):
-        shutil.copy(quick_model_dir / "model" / "quick" / name, folder / name)
+    folder = full_run(quick_model_dir, tmp_path, "candidates.json", "development.json", "cv_results.csv", "feature_spec.json")
     md.main(["--data-dir", str(tmp_path)])
     html = visible((folder / md.OUTPUT_NAME).read_text(encoding="utf-8"))
     assert "not available" in html and "--final-test" in html and "smoke test" not in html

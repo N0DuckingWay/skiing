@@ -220,7 +220,7 @@ The page is a single file that opens in any browser without a network, in a ligh
 
 The numbers of the sections are final; the ones in between are still to come.
 
-Before step 4 has run, the page shows the development and says "not available" where the test results will be. It is built again when a file it reads, the settings or the code changed. `--force` builds it anyway, `--report` prints the main results without writing, and `--quick` shows the smoke test of the other scripts (in `model/quick/`), whose results mean nothing. A page of more than 12 MB is not written.
+Before step 4 has run, the page shows the development and says "not available" where the test results will be. It is built again when a file it reads, the settings or the code changed. `--force` builds it anyway, `--report` prints the main results without writing, and `--quick` shows the smoke test of the other scripts (in `model/quick/`), whose results mean nothing. The quick page takes only the dataset files from `model/`; results that are missing in `model/quick/` are "not available", even when the full run has them. A page of more than 12 MB is not written.
 
 ## Settings
 `model_config.py` holds every setting that data, training and evaluation use: random seeds, the target classes, the lists of predictors a model may use, and the limits of the cleaning rules. What concerns only the dashboard (colours, names, the size limit) is at the top of `model_dashboard.py`, so that changing it never makes a new training necessary. The scripts record a hash of all of them, so they can tell when results were made with other settings.
