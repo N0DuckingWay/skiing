@@ -46,7 +46,7 @@ const NO_CLASS = { unrated: "no rating", freeride: "freeride", held_back: "ratin
 const FEW_FOR_SHARE = 8, FEW_FOR_RESORT = 20;   // with fewer runs there is no share in percent, and no judgement of a resort
 const ONE_WAY = 0.3;                            // an average difference beyond this many classes is worth a sentence
 const COARSE_M = 30;                            // spacing of heights that hides most of what makes a run steep
-const EXTRAPOLATED = ["unrated", "freeride"];   // kinds with a prediction, though no run like them has a rating
+const EXTRAPOLATED = ["unrated", "freeride"];   // kinds with a prediction but without a rating on the scale
 const RANKS = { slope_p90_grp_rank: "Steepest tenth", steepest_100m_grp_rank: "Steepest 100 m" };      // ranks beside other runs
 const MAX_RATIO = 5, LINE_POINTS = 500;         // of the height profile: how much larger heights are at most; points of its line
 const OSM = "https://www.openstreetmap.org";
@@ -292,7 +292,8 @@ function betweenModels(run, classes) {          // whether the three candidates 
 
 function trustText(trust, m, run) {             // how often development runs as sure as this one got their official rating
   if (!run.p) return "";
-  if (EXTRAPOLATED.includes(run.kind)) return "Extrapolation: there are no comparable runs with a rating.";
+  if (EXTRAPOLATED.includes(run.kind)) return "This prediction cannot be checked: the run has no rating on the scale, and such "
+    + "runs may differ from the rated ones the models learned from.";
   const sure = Math.max(...run.p[m]) / 1000, { n, same } = trust[m].filter(band => band.from <= sure).pop() || trust[m][0];
   if (!n) return "";
   const share = n < FEW_FOR_SHARE ? `${same}` : `${Math.round(100 * same / n)}%`;
@@ -306,6 +307,8 @@ function figureText(value, { column, unit, digits }) {
   if (value === null) return "not available";
   if (column === "gladed") return value ? "yes" : "no";
   if (digits === null) return value === "untagged" ? "no tag (unknown)" : value;        // not the same as "not groomed"
+  if (column === "p90_grade_pct")               // with its angle: 45% alone reads like a share of the run
+    return `${thousands(value)}% grade (${Math.round(Math.atan(value / 100) * 180 / Math.PI)}\u00B0)`;
   return (digits ? value.toFixed(digits) : thousands(value)) + (unit === "m" ? " m" : unit);
 }
 
@@ -314,20 +317,22 @@ function figureText(value, { column, unit, digits }) {
 function figureRows(run, figures, ranges) {
   const around = figureOf(run, "grp_n_runs", figures);
   return figures.filter(({ column }) => column !== "grp_n_runs").map(figure => {        // that number is in the ranks
-    const { column } = figure, value = figureOf(run, column, figures);
+    const { column } = figure, own = figureOf(run, column, figures);
+    const isRank = RANKS[column] && own !== null && around;     // a rank counts the run itself, which is not steeper than itself
+    const value = isRank ? Math.max(0, own - 1 / around) : own;
     const row = { column, value: figureText(value, figure), strip: null, usual: null };
     row.label = figure.label.replace(" (1 = yes)", "");
-    if (RANKS[column] && value !== null && around) {    // the rank counts the run itself, which is not steeper than itself
-      row.value = `${Math.max(0, Math.round(100 * (value - 1 / around)))}%`;
+    if (isRank) {
+      row.value = `${Math.round(100 * value)}%`;
       row.label = `${RANKS[column]}: steeper than ${row.value} of the ${howMany(around)} in and around this resort`;
     }
     const usual = column === "dem_res_m" ? null : ranges[column];       // the spacing says nothing about a run
     if (!usual || value === null) return row;
     const ends = usual.filter(Boolean).flat().concat(value, 0), low = Math.min(...ends), wide = Math.max(...ends) - low;
     if (!wide) return row;
-    const place = own => 100 * (own - low) / wide;
+    const place = at => 100 * (at - low) / wide;
     row.strip = { at: place(value), bars: usual.map(range => range && { from: place(range[0]), to: place(range[1]) }) };
-    const show = own => RANKS[column] ? percent(1000 * own) : figureText(own, figure);
+    const show = end => RANKS[column] ? percent(1000 * end) : figureText(end, figure);
     row.usual = usual.map(range => range ? range.map(show).join(" to ") : "not available");
     return row; });
 }
@@ -343,7 +348,7 @@ function notesOf(entry, runs, areas, figures) {
   if (tested) add(`${howMany(tested)} here ${tested === 1 ? "belongs" : "belong"} to the final test. `
     + "Look, but do not tune the model from what you see here.", true);
   if (2 * runs.filter(run => figureOf(run, "dem_res_m", figures) >= COARSE_M).length > runs.length)
-    add(`Most runs here rest on heights that are ${COARSE_M} m apart: short steep pitches are missing.`, true);
+    add(`Most runs here rest at least partly on heights that are ${COARSE_M} m apart: short steep pitches are missing.`, true);
   add("Where the ground is cut away, no heights were fetched; it is not flat.");
   count(held, "is kept for the final test: its rating and predictions are held back.",
     "are kept for the final test: their ratings and predictions are held back.");
@@ -377,8 +382,8 @@ function profileOf(run) {                       // from, to: metres along the ru
 }
 
 const bandOf = degrees => degrees < 0 ? -1 : Math.min(4, Math.floor(degrees / 10));
-const steepText = degrees => Math.round(degrees) === 0 ? "level"
-  : degrees > 0 ? `${Math.round(degrees)}\u00B0 down` : `climbs ${Math.round(-degrees)}\u00B0`;
+const steepText = degrees => degrees < 0 ? (degrees > -1 ? "climbs under 1 degree" : `climbs ${Math.round(-degrees)}\u00B0`)
+  : Math.round(degrees) === 0 ? "level" : `${Math.round(degrees)}\u00B0 down`;
 
 function bandLengths(profile) {                 // metres of each band, and last those that climb
   const metres = [0, 0, 0, 0, 0, 0];
@@ -522,7 +527,7 @@ function nearestLine(sets, resort, matrix, box, eye, px, py) {
   return null;
 }
 
-// ---------- the two boxes. An item is {key, label}.
+// ---------- the two boxes. An item is {key, label} or {key, label, words}: with words it is found by them, not by its label.
 
 const plain = text => text.normalize("NFD").replace(/[\p{M}'’]/gu, "").toLowerCase();
 const wordsOf = text => plain(text).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
@@ -530,9 +535,9 @@ const wordsOf = text => plain(text).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 function matches(text, items) {
   const wanted = wordsOf(text), start = wanted.join(" ");
   const rank = item => {                        // 0 starts with the text, 1 has its words, 2 has them inside others, 3 lacks one
-    const words = wordsOf(item.label), label = words.join(" ");
-    if (label.startsWith(start)) return 0;
-    return wanted.every(word => words.includes(word)) ? 1 : wanted.every(word => label.includes(word)) ? 2 : 3; };
+    const words = wordsOf(item.words ?? item.label), whole = words.join(" ");
+    if (whole.startsWith(start)) return 0;
+    return wanted.every(word => words.includes(word)) ? 1 : wanted.every(word => whole.includes(word)) ? 2 : 3; };
   const ranked = items.map(item => [rank(item), item]);
   return [0, 1, 2].flatMap(wantedRank => ranked.filter(([own]) => own === wantedRank).map(([, item]) => item));
 }
@@ -549,7 +554,7 @@ function runMeant(text, items, known) {         // the key of a run: an id of an
   return [typed, "w" + typed, "r" + typed].find(key => known.has(key)) || (item ? item.key : null);
 }
 
-function runLabels(runs, figures, classes) {
+function runLabels(runs, figures, classes) {     // a run is found by its name and its id, not by its length or its rating
   const times = new Map();
   for (const run of runs) if (run.n) times.set(plain(run.n), (times.get(plain(run.n)) || 0) + 1);
   return runs.map(run => {
@@ -558,7 +563,8 @@ function runLabels(runs, figures, classes) {
       if (length !== null) parts.push(`${thousands(length)} m`);
       if (top !== null) parts.push(`top ${thousands(top)} m`);
     }
-    return { key: run.k, label: `${[...parts, NO_CLASS[run.kind] || classes[run.y]].join(", ")} [${run.k}]` };
+    return { key: run.k, words: `${parts[0]} ${run.k}`,
+      label: `${[...parts, NO_CLASS[run.kind] || classes[run.y]].join(", ")} [${run.k}]` };
   });
 }
 
@@ -612,11 +618,13 @@ const KEYS = "The keys n and p step through the runs that the model rates differ
 const TILES = { same: "Same rating", harder: "Rated harder", easier: "Rated easier", within_one: "Within 1",
   within_two: "Within 2" };                     // of counts(), in the order of the tiles
 const COLUMNS = { name: ["Run", 1], official: ["Official", 1], model: ["Model", 1], by: ["Difference", -1],
-  given: ["Given to the official rating", 1], steepest: ["Steepest tenth", -1] };       // of the list: heading, first direction
+  given: ["Given to the official rating", 1],
+  steepest: ["Steepest tenth (grade)", -1] };   // of the list: heading, first direction
 const BANDS = ["Under 10\u00B0", "10\u00B0 to 20\u00B0", "20\u00B0 to 30\u00B0", "30\u00B0 to 40\u00B0", "40\u00B0 or more",
   "Climbs"];                                    // of the profile, in the order of bandLengths()
 const CLIMB = "#8f8c86";                        // grey in both themes, and striped: some eyes see one of the bands as this grey
 const PROFILE = { height: 170, width: 340, margin: { l: 58, r: 22, t: 6, b: 24 } };     // pixels; width: before there is a page
+const STILL_MS = 200;                           // the window has its new size when it did not change for this long
 const DARKEST = 0.3;                            // shade that gets the darkest colour; level ground has 0.7
 
 const holders = new Map();                      // key of a run -> the resort that holds it
@@ -779,7 +787,7 @@ function fill() {                               // sets every control to what is
   byId("official-class").value = state.cls === null ? "" : String(state.cls); byId("exaggeration").value = String(state.x);
   byId("exaggeration-note").textContent = exaggerationNote(state.x);
   byId("ground-note").textContent = `Ground drawn every ${Math.round(view.step * 10) / 10} m; `
-    + "shorter steep pitches are smoothed. Judge steepness by the profile.";
+    + "shorter steep pitches are smoothed. The height profile of a chosen run shows where it is steep.";
   fillLegend(); fillPanel(); fillNotes(); fillTiles(); fillList();
 }
 
@@ -805,7 +813,7 @@ function linkLine(run) {
 function kindLine(run) {
   const line = make("p", "", "kind");
   line.append(make("span", INDEX.kinds[run.kind].badge, "badge"));
-  if (run.kind !== "area") line.append(make("span", ` ${kindText(run, INDEX.kinds, INDEX.drops)}`));
+  line.append(make("span", ` ${kindText(run, INDEX.kinds, INDEX.drops)}`));
   return line;
 }
 
@@ -851,7 +859,9 @@ function stripOf({ at, bars }, usual) {
   return strip;
 }
 
-async function fillProfile() {                  // drawn again when the theme changes, as its colours are those of the theme
+// Drawn again when the theme changes, as its colours are those of the theme, and when the window has a new size. Plotly gets
+// both sides of the picture from here: when it fits a picture into its place by itself, it forgets the height.
+async function fillProfile() {
   const run = state.run === null ? null : view.ways.get(state.run), profile = run && run.kind !== "area" ? profileOf(run) : [];
   const size = profileSize(profile), box = byId("profile"), { height, margin } = PROFILE;
   byId("profile-part").hidden = !size.length;
@@ -859,16 +869,19 @@ async function fillProfile() {                  // drawn again when the theme ch
   const metres = bandLengths(profile), colors = COLORS.bands[isDark() ? "dark" : "light"];
   const room = Math.max(1, 0.06 * (size.high - size.low)), gap = 0.03 * size.length, floor = size.low - room;
   const { areas, line, end, ticks } = profileShapes(profile, gap, floor), high = size.high + room;
-  const width = (box.clientWidth || PROFILE.width) - margin.l - margin.r, plot = height - margin.t - margin.b;
+  const across = box.clientWidth || PROFILE.width, width = across - margin.l - margin.r, plot = height - margin.t - margin.b;
   const ratio = profileRatio({ length: end, low: floor, high }, width, plot);
   byId("profile-note").textContent = `Downhill to the right. ${scaleText(ratio)} `
-    + "The 3D view smooths short steep pitches; judge steepness here.";
-  byId("profile-bands").replaceChildren(tableRow(["Steepness along the run", "Length", "Share"], "th"),
+    + "The 3D view smooths short steep pitches; the profile shows where the run is steep. The table below is measured on the "
+    + "simplified line of this picture. The shares in the table above are measured on every height sample and are what the "
+    + "models use; the two can differ by several points.";
+  byId("profile-bands").replaceChildren(tableRow(["Steepness of the line as drawn", "Length", "Share"], "th"),
     ...metres.map((own, band) => {
       const name = make("span"), chip = make("span", "", "chip");
       chip.style.background = colors[band] || `repeating-linear-gradient(-45deg, ${CLIMB} 0 2px, transparent 2px 4px)`;
       name.append(chip, make("span", BANDS[band]));
-      return tableRow([name, `${thousands(own)} m`, percent(1000 * own / size.length)]); }));
+      const share = Math.round(1e6 * own / size.length) / 1000;         // a sum can miss the whole length by a rounding error
+      return tableRow([name, `${thousands(own)} m`, percent(share)]); }));
   const css = getComputedStyle(document.documentElement), color = name => css.getPropertyValue(name).trim();
   const axis = more => ({ fixedrange: true, constrain: "domain", zeroline: false, gridcolor: color("--grid"), ...more });
   const stripes = { shape: "/", fgcolor: CLIMB, bgcolor: "rgba(0,0,0,0)", size: 5, solidity: 0.45 };
@@ -880,12 +893,12 @@ async function fillProfile() {                  // drawn again when the theme ch
   try {
     await Plotly.react(box, traces, { margin, showlegend: false, hovermode: "x", paper_bgcolor: "rgba(0,0,0,0)",
       plot_bgcolor: "rgba(0,0,0,0)", font: { size: 12, color: color("--ink-2") },
-      height: margin.t + margin.b + Math.min(plot, Math.max(40, Math.round((high - floor) * ratio * width / end))),
+      width: across, height: margin.t + margin.b + Math.min(plot, Math.max(40, Math.round((high - floor) * ratio * width / end))),
       hoverlabel: { bgcolor: color("--surface"), bordercolor: color("--axis"), font: { color: color("--ink") } },
       xaxis: axis({ range: [0, end], tickvals: ticks.at, ticktext: ticks.text, showgrid: false, constraintoward: "left" }),
       yaxis: axis({ range: [floor, high], nticks: 4, ticksuffix: " m", tickformat: ",.0f", scaleanchor: "x", scaleratio: ratio,
         constraintoward: "bottom" })            // one scale for both: a narrower window shrinks the picture, not its slopes
-    }, { responsive: true, displayModeBar: false });
+    }, { displayModeBar: false });
   } catch (error) { byId("profile-note").textContent = `The profile could not be drawn: ${error.message}`; }
 }
 
@@ -1100,8 +1113,9 @@ const keyOf = item => item ? item.key : null;
 const runItems = () => view ? view.items : [];
 const resortBox = combobox("resort", () => resorts, text => keyOf(pick(text, resorts)),
   key => show({ ...wanted, resort: key, run: null }));
-const runBox = combobox("run", runItems, text => runMeant(text, runItems(), holders),
-  key => show({ ...wanted, run: key }, "close"));
+const runBox = combobox("run", runItems, text => runMeant(text, runItems(), holders), key => {
+  plotBox.focus({ preventScroll: true });       // in the field, n and p would be letters
+  show({ ...wanted, run: key }, "close"); });
 
 // ---------- the pointer. Plotly's own events are not used: the ground takes many of them.
 
@@ -1125,18 +1139,23 @@ function showTip(event) {
 
 function watchPointer() {
   let down = null, waiting = null;              // where the button went down; the last move that is not dealt with yet
+  let zooms = false;                            // whether the wheel is the view's: from a click into it until the pointer leaves
   plotBox.addEventListener("mousedown", event => { down = event.button === 0 ? [event.clientX, event.clientY] : null; }, true);
   window.addEventListener("mouseup", event => {
     const still = down && Math.hypot(event.clientX - down[0], event.clientY - down[1]) < 4;      // otherwise the view was turned
     down = null;
-    if (!still || !view) return;
+    if (!still) return;
+    zooms = plotBox.contains(event.target);
+    if (!view) return;
     const key = wayAt(event.clientX, event.clientY);
     if (key !== wanted.run) show({ ...wanted, run: key }, "shift"); }, true);
   plotBox.addEventListener("mousemove", event => {      // at most once per picture of the screen
     const first = !waiting;
     waiting = event;
     if (first) requestAnimationFrame(() => { const last = waiting; waiting = null; if (last) showTip(last); }); }, true);
-  plotBox.addEventListener("mouseleave", () => { waiting = null; tip.hidden = true; });
+  plotBox.addEventListener("mouseleave", () => { waiting = null; tip.hidden = true; zooms = false; });
+  plotBox.addEventListener("wheel", event => { if (!zooms) event.stopPropagation(); }, { capture: true, passive: true });
+                                                // plotly listens further down; without it the browser scrolls the page as usual
 }
 
 // ---------- the start
@@ -1162,7 +1181,10 @@ function start() {
   listHead();
   watchPointer();
   window.addEventListener("keydown", pressed);
-  document.addEventListener("themechange", () => { if (state) fillProfile(); });
+  const drawProfile = () => { if (state) fillProfile(); };
+  document.addEventListener("themechange", drawProfile);
+  let resized = null;
+  window.addEventListener("resize", () => { clearTimeout(resized); resized = setTimeout(drawProfile, STILL_MS); });
   window.addEventListener("popstate", readAddress);
   window.addEventListener("hashchange", readAddress);
   show(readHash(location.hash), "", true);
@@ -1199,6 +1221,7 @@ main { max-width: 1640px; margin: 0 auto; padding: 20px 24px 60px; }
 .problem { color: var(--critical); font-weight: 600; }
 .view { position: relative; height: clamp(420px, 68vh, 900px); background: {{ scene.sky }}; border-radius: 8px 8px 0 0; }
 #plot { width: 100%; height: 100%; overflow: hidden; border-radius: inherit; }
+#plot:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
 #exaggeration-note, #tip { position: absolute; z-index: 5; padding: 4px 9px; border-radius: 6px; font-size: 13px;
   pointer-events: none; }
 #exaggeration-note { top: 10px; left: 10px; color: {{ scene.ink }}; background: {{ scene.lit }}; }
@@ -1231,6 +1254,7 @@ main { max-width: 1640px; margin: 0 auto; padding: 20px 24px 60px; }
 .numbers .chip { margin-right: 5px; }
 .outlined { font-size: 12px; }
 #panel th, #panel td { padding: 4px 6px 4px 0; }
+#panel th { position: static; }
 .figures td:nth-child(2) { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .strip { position: relative; width: 110px; height: 26px; background: {{ scene.lit }}; border-radius: 3px; overflow: hidden; }
 .strip span { position: absolute; height: 3px; min-width: 2px; }
@@ -1293,11 +1317,11 @@ footer { margin-top: 28px; padding-top: 12px; border-top: 1px solid var(--grid);
 <p id="message" class="small" role="status">Loading ...</p>
 <div class="columns">
 <section class="stage" aria-label="3D view">
-<div class="view"><div id="plot" role="img" aria-label="3D view of the resort: its ground, runs and lifts"></div>
+<div class="view"><div id="plot" tabindex="0" role="img" aria-label="3D view of the resort: its ground, runs and lifts"></div>
 <div id="exaggeration-note"></div><div id="tip" hidden></div></div>
 <div id="legend"></div>
-<p class="small under"><span id="ground-note"></span> Drag to turn the view, drag with the right button to move it, scroll to
- zoom.</p>
+<p class="small under"><span id="ground-note"></span> Drag to turn the view, drag with the right button to move it; click the
+ view first, then scroll to zoom.</p>
 </section>
 <section id="panel" class="box" aria-label="The chosen run">
 <div id="panel-run"></div>

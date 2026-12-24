@@ -100,7 +100,7 @@ Applied in this order. A run is dropped by the first drop rule that matches, whe
 | R12 | is drawn uphill | Flag `drawn_uphill` |
 | R13 | has a grade over 100% | Flag `steep_flag` |
 | R14 | has heights from 10 m or 30 m data | Flag `dem_coarse` |
-| R15 | has heights from more than one source | Flag `mixed_sources` |
+| R15 | has heights from more than one source | Flag `mixed_sources`; the 3D page warns that the height profile can step where two sources meet |
 | R16 | was merged from pieces with different ratings | Flag `label_conflict`; the hardest rating is kept |
 | R17 | is 50-100 m long, or longer than 5,000 m | Flag `short` or `very_long` |
 | R18 | is also a road or path | Flag `is_road` |

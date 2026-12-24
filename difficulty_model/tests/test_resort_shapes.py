@@ -27,7 +27,8 @@ RUNS = pd.DataFrame([                               # seven runs, three groups
 POINTS = RUNS[["osm_key", "lon", "lat"]]
 # The resort of each run: w3 lies 111 m from w4; w7 over 5 km from every run with a resort name.
 ENTRIES = ["g0|Alpha", "g0|Alpha", "g0|Beta", "g0|Beta", "g1|", "g2|Alpha", "g0|"]
-FLAGS = ["ctx_missing", "label_conflict", "dem_coarse", "drawn_uphill", "very_short", "flat"]     # columns behind the warnings
+FLAGS = ["ctx_missing", "label_conflict", "dem_coarse", "mixed_sources", "drawn_uphill", "very_short",
+         "flat"]                                    # columns behind the warnings
 
 
 def points(*rows):
@@ -214,9 +215,18 @@ def test_a_run_that_is_held_back_gets_no_warning_about_its_rating():
 
 def test_a_missing_flag_is_no_warning():
     """Runs that were dropped have no local context; ratings of runs held back are blanked before."""
-    df = pd.DataFrame([[np.nan, np.nan, 1, 0, 0, 0], [0, 0, 0, 0, 0, 1]], index=["a", "b"], columns=FLAGS)
+    df = pd.DataFrame([[np.nan, np.nan, 1, np.nan, 0, 0, 0], [0, 0, 0, 0, 0, 0, 1]], index=["a", "b"], columns=FLAGS)
     got = rs.run_warnings(df, nearby=pd.Series(False, index=df.index), kind=pd.Series("dropped", index=df.index))
     assert got.to_dict() == {"a": ["coarse"], "b": ["flat"]}
+
+
+def test_a_run_whose_heights_come_from_several_sources_is_said_to_have_steps():
+    """Also one that is held back: it is about the heights and not about the rating."""
+    df = pd.DataFrame([[0, 0, 1, 1, 0, 0, 0], [0, 0, 0, 1, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0]], columns=FLAGS)
+    got = rs.run_warnings(df, nearby=pd.Series([False] * 3), kind=pd.Series(["dev_unseen", "held_back", "dev_unseen"]))
+    assert got.tolist() == [["coarse", "mixed_sources"], ["mixed_sources"], []]
+    assert rs.WARNINGS["mixed_sources"] == ("Heights from more than one source: where they meet, the profile can step by several "
+                                            "metres. Such a step is not real.")
 
 
 # ---------------------------------------------------------------- lines

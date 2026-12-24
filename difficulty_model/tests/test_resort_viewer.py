@@ -81,7 +81,7 @@ def make_dataset(lines, ratings):
     return some_rows().assign(
         **rated, feature_id=RUNS["osm_key"], name=[f"Run {key}" for key in RUNS["osm_key"]],
         y=label.map(mc.TARGET_MAP), y6=label.map(dict(zip(mc.TARGET6_ORDER, range(6)))), lat=middle[:, 1], lon=middle[:, 0],
-        country="US", dem_source="usgs-1m", label_conflict=mixed.astype(int),
+        country="US", dem_source="usgs-1m", label_conflict=mixed.astype(int), mixed_sources=is_w2.astype(int),
         label_conflict_values=np.where(mixed, "advanced;expert", None), merged_ids=np.where(is_w2, "w2;w202", None))
 
 
@@ -416,6 +416,7 @@ def test_the_files_hold_what_the_schema_says(tmp_path):
     assert area["l"][0][:3] == area["l"][0][-3:]
     assert set(lift) == {"k", "n", "t", "l"} and (lift["n"], lift["t"]) == ("Big Chair", "chair_lift")
     assert runs["w2"]["m"] == ["w2", "w202"] and runs["w1"]["m"] is None
+    assert [key for key, run in runs.items() if "mixed_sources" in run["w"]] == ["w2"] and "mixed_sources" in index["warnings"]
     row = mc.read_table(data_dir / "model" / "difficulty_model_data.csv").set_index("osm_key").loc["w1"]
     columns = [figure["column"] for figure in index["figures"]]
     for column, value in zip(columns, runs["w1"]["f"], strict=True):

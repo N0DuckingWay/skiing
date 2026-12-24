@@ -84,14 +84,16 @@ WARNINGS = {    # code -> what to be careful about, in the order in which a run'
     "tiny_group": "No comparison with neighbouring runs: too few runs here.",
     "mixed_rating": "Joined from pieces with different ratings; the hardest is used.",      # the page adds the ratings
     "coarse": "Some heights here are 10 m or 30 m apart: short steep pitches are missing.",
+    "mixed_sources": "Heights from more than one source: where they meet, the profile can step by several metres. Such a step is "
+                     "not real.",
     "uphill": "Drawn uphill in OpenStreetMap; shown downhill here.",
     "short": f"Short piece, under {mc.VERY_SHORT_M} m: often part of a longer, harder trail.",
     "flat": f"Nearly flat, under {mc.FLAT_VERTICAL_M} m of vertical: often part of a longer, harder trail.",
     "nearby": "No resort name in OpenStreetMap; shown here because it is the nearest.",
 }
 WARNING_FLAGS = {   # code of WARNINGS -> the 0/1 column of the dataset behind it; "nearby" comes from assign_entries
-    "tiny_group": "ctx_missing", "mixed_rating": "label_conflict", "coarse": "dem_coarse", "uphill": "drawn_uphill",
-    "short": "very_short", "flat": "flat"}
+    "tiny_group": "ctx_missing", "mixed_rating": "label_conflict", "coarse": "dem_coarse", "mixed_sources": "mixed_sources",
+    "uphill": "drawn_uphill", "short": "very_short", "flat": "flat"}
 FIGURES = {     # column of the dataset -> (label, unit, decimals shown; None = text), in the order of the panel
     "p90_grade_pct": ("Steepest tenth, along the run", "%", 0),
     "slope_p90_deg": ("Steepest tenth, ground slope", "°", 1),
