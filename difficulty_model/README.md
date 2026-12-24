@@ -29,6 +29,8 @@ python difficulty_model/train_models.py --data-dir "/Users/zdhoffman/Coding Proj
 
 The command of step 4 is not in this block, because it opens the test runs. It is in the section on step 4, with what to know before you run it.
 
+The 3D page of the resorts is made by `resort_viewer.py`, with the same `--data-dir`. Run it between steps 4 and 5: the pages of steps 5 and 6 check whether the 3D page shows the same models as they do.
+
 All results go to `<data-dir>/model/`, which git ignores. A script does nothing when its inputs, the settings and its code are the same as last time. `--force` runs it anyway, and `--report` prints the summary without writing anything.
 
 Run times on the full data:
@@ -214,11 +216,11 @@ Puts the saved results on one page, `difficulty_model_dashboard.html`. It fits a
 python difficulty_model/model_dashboard.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 ```
 
-The page is a single file that opens in any browser without a network, in a light or a dark theme (the button is in the bar at the top). The bar also links two more pages: "3D resorts", written by `resort_viewer.py`, and "How it was made", written by `process_pages.py` (step 6). The line under the title says which models the page is about and how far the final test is. Click a column heading to sort a table. A table that is wider than its box says so and scrolls sideways. Each section can be collapsed with the button beside its heading; the list at the side marks the section in view, and picking one there opens it again. Where results exist for both sets of test runs, a switch at the top of the section shows one or the other. Where there is a set of figures per candidate, metric or predictor, buttons or a list let you pick one.
+The page is a single file that opens in any browser without a network, in a light or a dark theme (the button is in the bar at the top). The bar also links two more pages: "3D resorts", written by `resort_viewer.py`, and "How it was made", written by `process_pages.py` (step 6). The line under the title says which models the page is about and how far the final test is. "How this was made" beside the title of a section opens the page of step 6 on that subject. All these links work as long as the pages stay in one folder. Click a column heading to sort a table. A table that is wider than its box says so and scrolls sideways. Each section can be collapsed with the button beside its heading; the list at the side marks the section in view, and picking one there opens it again. Where results exist for both sets of test runs, a switch at the top of the section shows one or the other. Where there is a set of figures per candidate, metric or predictor, buttons or a list let you pick one.
 
 | Section | What it shows |
 |---|---|
-| 1. Summary | A card per candidate and baseline with the main metrics on both sets of test runs, the recommended model and why, what to keep in mind, and how often each model gives the official rating. Warnings come first: a smoke test, a repeated test, replaced candidates, failed checks, or test results of other candidates than the present ones |
+| 1. Summary | A card per candidate and baseline with the main metrics on both sets of test runs, the recommended model and why, what to keep in mind, and how often each model gives the official rating. Warnings come first: a smoke test, a repeated test, replaced candidates, failed checks, test results of other candidates than the present ones, or a 3D page that shows other models (run `resort_viewer.py` again) |
 | 2. Data and target | What the cleaning did, which rating becomes which class, the splits, and the groups of runs |
 | 3. Steepness bands (Part A) | How much of a run lies in each band of steepness, by rating, for the slope of the ground and along the run, and what the bands add to the older slope figures |
 | 4. Variable analysis | Every candidate predictor with what it says about the rating and why it was kept or dropped, a chart for each of them, which ones say the same, what each block of predictors is worth, and whether other runs would give the same choice |
@@ -229,7 +231,7 @@ The page is a single file that opens in any browser without a network, in a ligh
 | 9. Calibration | Whether a probability of 70% comes true in 70% of the cases, predicted and rated class shares, and the temperature |
 | 10. Model comparison | The differences between the candidates with intervals and p values, how often they agree, and how far the results fall from the runs fitted on to the test runs |
 | 11. Stability and segments | Results by kind of run and by resort, known against new resorts, drift (PSI), the effect of the largest group, and the refits |
-| 12. Errors | The 50 largest misses with links to OpenStreetMap, how often runs of each official rating are rated easier or harder, which resorts rate harder than their terrain, and doubtful ratings |
+| 12. Errors | The 50 largest misses with links to OpenStreetMap and to the run in the 3D page ("3D"), how often runs of each official rating are rated easier or harder, which resorts rate harder than their terrain, and doubtful ratings |
 | 13. Unlabelled and freeride runs | What the models call the runs without a rating, and whether those are like the rated ones |
 | 14. Limits, definitions and provenance | What the numbers do not show, the formula of every metric, and the data, settings, seeds and library versions behind the page |
 
@@ -248,10 +250,10 @@ There are twenty-five pages:
 
 - an overview and the steps of the OSM pipeline, from the download of the map to the database;
 - steps 1 to 3 above: the dataset with a definition of every predictor, its cleaning, the test runs, the choice of the predictors, their preparation, the models, the training, the candidates, and the correction of their probabilities;
-- the results: the test, the further analyses, the agreement with the official rating with an example to count along, and the 3D map;
+- the results: the test, the further analyses, the 3D map, and the agreement with the official rating with an example to count along;
 - about everything: what the numbers do not show, where all of it comes from (state of the map, every setting, seeds, hashes, versions, run times, and all commands in order), and what each measure means and how it is worked out.
 
-The pages on the test, the further analyses and the agreement say how far the final test is. Until it is finished for the present candidates they explain the method and show no result.
+The pages on the test, the further analyses and the agreement say how far the final test is. Until it is finished for the present candidates they explain the method and show no result. Like the dashboard, the pages warn when the 3D page shows other models than the present candidates.
 
 Every page of a step says what its step does and why, which files it reads and writes, its settings, the counts of the last run, what is checked, where the review files are and how to run it. Pick a step in the list at the side, or add its name to the address (`#merge`). Without JavaScript all pages stand one below the other.
 

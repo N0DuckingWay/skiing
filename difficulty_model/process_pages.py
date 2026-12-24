@@ -72,6 +72,7 @@ DATASET_STEMS = {"difficulty_dataset", "run_sample_features", "difficulty_model_
 CANDIDATES, TRAINING, LISTS = "model/candidates.json", "model/development.json", "model/feature_spec.json"
 SELECTION_LOG, ANALYSIS, FITS = "model/selection_log.csv", "model/variable_analysis.csv", "model/cv_results.csv"
 DATASET, CLEANING, RESULTS = "model/difficulty_dataset.json", "model/difficulty_cleaning.json", "model/metrics.json"
+VIEWER = f"model/{md.VIEWER_RECORD}"
 MORE_RECORDS = (CANDIDATES, TRAINING, RESULTS)                  # read besides those of the steps
 TABLE_FILES = (SELECTION_LOG, ANALYSIS, FITS)                   # read as tables
 TIMES_FROM = {LISTS: TRAINING, CANDIDATES: TRAINING}            # record without a time -> that of the training behind it
@@ -488,8 +489,7 @@ COMPARISONS: dict[str, tuple[str, Callable[[dict], str]]] = {  # record -> (wher
     CLEANING: ("rules_hash", lambda record: md5_of(module_of("clean_dataset").rules())),
     TRAINING: ("rules_hash", lambda record: module_of("train_models").rules_hash()),
     RESULTS: ("rules_hash", lambda record: module_of("evaluate_models").rules_hash()),
-    "model/resorts/manifest.json": ("data_rules_hash",
-                                    lambda record: module_of("resort_viewer").data_rules_hash(record.get("quick", False))),
+    VIEWER: ("data_rules_hash", lambda record: module_of("resort_viewer").data_rules_hash(record.get("quick", False))),
 }
 
 
@@ -1601,6 +1601,9 @@ def render(records: dict) -> str:
     banners = [(pt.WORDS["quick_title"], pt.WORDS["quick_text"])] if quick else []
     if records.get("results_problem"):
         banners.append((pt.WORDS["other_title"], records["results_problem"]))
+    viewer_problem = md.viewer_problem(frozen, records.get(VIEWER))
+    if viewer_problem:
+        banners.append((pt.WORDS["viewer_title"], viewer_problem))
     return PAGE.render(
         words=pt.WORDS, steps=pt.STEPS, rules_hash=rules_hash(records), css=Markup(f"{md.PAGE_CSS}\n{STEPS_CSS}"),
         theme_js=Markup(md.THEME_JS), steps_js=Markup(STEPS_JS), top_bar=Markup(md.top_bar("process")),

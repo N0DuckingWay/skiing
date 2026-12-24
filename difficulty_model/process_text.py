@@ -91,6 +91,7 @@ class Step:
     compared: str | None = None
 
 
+# In the order in which the scripts are run, which the page on provenance lists: no step reads what only a later one writes.
 STEPS: tuple[Step, ...] = (
     Step(
         key="overview", title="Overview", scripts=("common.py",),
@@ -1018,39 +1019,6 @@ STEPS: tuple[Step, ...] = (
              "corrected because a model disagrees."),
         )),
     Step(
-        key="match", title="Agreement with the official rating", scripts=("model_metrics.py", "model_dashboard.py"),
-        what="Counts how often a model gives a run its official rating, a harder or an easier one, and how often it is at most "
-             "one or two classes off. The dashboard shows these shares together with all other results.",
-        why="These shares need no statistics to be understood. They also show to which side a model errs, which matters more "
-            "to a skier than an error as such: a run that is harder than announced can be dangerous.",
-        reads=(("model/metrics.json", "the results of the test, with a count of the runs by official and predicted class"),
-               ("model/oof_predictions.csv", "the predictions for the development runs, for their shares on the dashboard"),
-               ("model/difficulty_dataset.json", "the record of the dataset, for the dashboard"),
-               ("model/difficulty_cleaning.json", "the record of the cleaning, for the dashboard"),
-               ("model/*.json", "the records and lists of the training, for the dashboard"),
-               ("model/*.csv", "the other tables of the training and the test, for the dashboard")),
-        writes=(("model/difficulty_model_dashboard.html", "the dashboard: all results on one page"),),
-        manifest="model/metrics.json", compared="model/metrics.json",
-        checks=("The dashboard is not written when it would have more than {model_dashboard.MAX_PAGE_MB} MB, when a line of a "
-                "chart has more than {model_dashboard.MAX_POINTS} points or a value that is no number, or when a chart or "
-                "table does not say how to read it.",),
-        more=(
-            ("What is compared", "The official rating is the one in OSM, in the classes of the model. A model gives every "
-             "class a probability, and only the most probable class counts here. How sure the model was does not show, so a "
-             "miss by a hair counts like a gross one. The other measures look at the probabilities."),
-            ("How to read the shares", "The same, a harder and an easier rating add up to all runs. The shares within one and "
-             "within two classes include the runs that got their official rating. The last of them says next to nothing, "
-             "because it leaves out only the easy runs that are called expert, and the reverse."),
-            ("Compare models, not classes", "The scale limits to which side a model can err. An easy run cannot be called "
-             "easier, and an expert run cannot be called harder. So these shares depend on how many runs of each class there "
-             "are. They compare models on the same runs, but not one class or one resort with another."),
-            ("Development runs and test runs", "The dashboard shows these shares for development runs too, from predictions by "
-             "models that did not see them. They are slightly too good, and they are never added to those of the test."),
-            ("One place for every measure", "All measures are worked out in `model_metrics.py`, from the training to the "
-             "pages, so that a name means the same everywhere. The dashboard reads saved files only. It fits and scores "
-             "nothing."),
-        )),
-    Step(
         key="viewer", title="The 3D map of the resorts", scripts=("resort_viewer.py", "resort_shapes.py", "resort_page.py"),
         what="Draws every resort in 3D with its ground, runs, run areas and lifts, and sets the official rating of each run "
              "beside what the candidates predict.",
@@ -1124,6 +1092,40 @@ STEPS: tuple[Step, ...] = (
             ("What the page keeps back", "Until the final test of the candidates is finished, the page shows neither the "
              "rating of a test run nor a prediction for it. They are not in the files either, because whoever has a file can "
              "read it."),
+        )),
+    Step(
+        key="match", title="Agreement with the official rating", scripts=("model_metrics.py", "model_dashboard.py"),
+        what="Counts how often a model gives a run its official rating, a harder or an easier one, and how often it is at most "
+             "one or two classes off. The dashboard shows these shares together with all other results.",
+        why="These shares need no statistics to be understood. They also show to which side a model errs, which matters more "
+            "to a skier than an error as such: a run that is harder than announced can be dangerous.",
+        reads=(("model/metrics.json", "the results of the test, with a count of the runs by official and predicted class"),
+               ("model/oof_predictions.csv", "the predictions for the development runs, for their shares on the dashboard"),
+               ("model/difficulty_dataset.json", "the record of the dataset, for the dashboard"),
+               ("model/difficulty_cleaning.json", "the record of the cleaning, for the dashboard"),
+               ("model/*.json", "the records and lists of the training, for the dashboard"),
+               ("model/*.csv", "the other tables of the training and the test, for the dashboard"),
+               ("model/resorts/manifest.json", "the record of the 3D map, to see whether it shows the same models")),
+        writes=(("model/difficulty_model_dashboard.html", "the dashboard: all results on one page"),),
+        manifest="model/metrics.json", compared="model/metrics.json",
+        checks=("The dashboard is not written when it would have more than {model_dashboard.MAX_PAGE_MB} MB, when a line of a "
+                "chart has more than {model_dashboard.MAX_POINTS} points or a value that is no number, or when a chart or "
+                "table does not say how to read it.",),
+        more=(
+            ("What is compared", "The official rating is the one in OSM, in the classes of the model. A model gives every "
+             "class a probability, and only the most probable class counts here. How sure the model was does not show, so a "
+             "miss by a hair counts like a gross one. The other measures look at the probabilities."),
+            ("How to read the shares", "The same, a harder and an easier rating add up to all runs. The shares within one and "
+             "within two classes include the runs that got their official rating. The last of them says next to nothing, "
+             "because it leaves out only the easy runs that are called expert, and the reverse."),
+            ("Compare models, not classes", "The scale limits to which side a model can err. An easy run cannot be called "
+             "easier, and an expert run cannot be called harder. So these shares depend on how many runs of each class there "
+             "are. They compare models on the same runs, but not one class or one resort with another."),
+            ("Development runs and test runs", "The dashboard shows these shares for development runs too, from predictions by "
+             "models that did not see them. They are slightly too good, and they are never added to those of the test."),
+            ("One place for every measure", "All measures are worked out in `model_metrics.py`, from the training to the "
+             "pages, so that a name means the same everywhere. The dashboard reads saved files only. It fits and scores "
+             "nothing."),
         )),
     Step(
         key="limits", title="What the numbers do not show", scripts=(),
@@ -1436,6 +1438,7 @@ WORDS: dict[str, str] = {
     "quick_text": "Everything from the training on comes from a --quick run: a smoke test, not results. It only proves that the "
                   "scripts work. The map data and the dataset are those of the full run.",
     "other_title": "Test numbers of other candidates",
+    "viewer_title": "A 3D page of other models",
     # the parts of every page
     "head_what": "What it does",
     "head_why": "Why",
@@ -2042,10 +2045,10 @@ CHECKED: dict[str, str] = {
     "train_models.py": "e19bdd5125d82d546d554330f856a890",
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
     "evaluate_models.py": "90ea1b171b17a48e8f9d6494eba8f878",
-    "model_dashboard.py": "ee020d9315336daa1689ea7bf8aa0c6a",
+    "model_dashboard.py": "491f429618b881d0d290a943f25d5512",
     "resort_viewer.py": "a46457982826be26a583d887b87eec92",
     "resort_shapes.py": "97efd5ff8e7850a483c9eeca858d1ddc",
     "resort_page.py": "66a252ef7a6e0e46032376cff513a179",
     "model_config.py": "80c3ad43a484d4aca99edcc994aa649f",
-    "process_pages.py": "30f54be028d9de6f6b757381943799e3",
+    "process_pages.py": "6f1e47e3b77081894eb17aa06c54bbd7",
 }

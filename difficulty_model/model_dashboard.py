@@ -20,6 +20,10 @@ at a time.
 Figures are drawn in the colours of the light theme. DARK_COLORS holds the dark twin of every colour, and
 the page swaps them when the theme changes, so a figure may use no colour that is not in it.
 
+Beside the title of most sections stands a link to the process page that says how it was made (PROCESS_LINKS),
+and the largest misses link to their runs in the 3D page (viewer_link). These are links to files beside this
+one. When the 3D page there was built for other candidates, the page says so (viewer_problem).
+
 This module is also the home of what all pages of the model share (PAGES): the colours, the stylesheet
 (PAGE_CSS), the light and the dark theme (THEME_JS), the bar at the top (top_bar), and the words that say how
 far the final test is (freeze_line). The other pages import them from here.
@@ -97,11 +101,17 @@ MADE_BY = {  # the script that writes each of them
     **dict.fromkeys(TRAINING_FILES, "train_models.py"), **dict.fromkeys(EVALUATION_FILES, "evaluate_models.py"),
     "model_data": "clean_dataset.py", "cleaning": "clean_dataset.py", "dataset": "build_dataset.py"}
 REVIEW_NAME = "difficulty_cleaning_review.html"     # the list of cleaned runs, beside the dataset files
+VIEWER_RECORD = "resorts/manifest.json"             # the record of the 3D page (resort_viewer.py), in the folder of the results
 
 SECTION_TITLES = [          # every section in page order; its number on the page is its place here
     "Summary", "Data and target", "Steepness bands (Part A)", "Variable analysis", "Transformation and normalization",
     "Model development", "Candidate specifications", "Test results", "Calibration", "Model comparison",
     "Stability and segments", "Errors", "Unlabelled and freeride runs", "Limits, definitions and provenance"]
+PROCESS_LINKS = {  # section -> the step of the process pages that says how it was made (process_text.STEPS); the others have none
+    "Data and target": "cleaning", "Variable analysis": "selection", "Transformation and normalization": "transforms",
+    "Model development": "tuning", "Candidate specifications": "candidates", "Test results": "test",
+    "Calibration": "calibration", "Model comparison": "test", "Stability and segments": "analyses", "Errors": "analyses",
+    "Limits, definitions and provenance": "limits"}
 TEST_SETS = {"out": "Out-of-resort", "in": "In-resort"}     # test set in metrics.json -> its name on the page
 SPLIT_NAMES = {"dev": "Development", "test": "Out-of-resort test", "test_in": "In-resort test"}     # split -> its name
 
@@ -466,6 +476,26 @@ def results_problem(frozen: dict | None, metrics: dict | None) -> str:
             "candidates.json.")
 
 
+def viewer_link(osm_key: str) -> str:
+    """The address of a run in the 3D page, from any page beside it. The page finds the resort by itself."""
+    return f"{PAGES['resorts'][0]}#run={osm_key}"
+
+
+def viewer_problem(frozen: dict | None, manifest: dict | None) -> str:
+    """Say so when the 3D page is not about the frozen candidates.
+
+    Args:
+        frozen: The content of candidates.json, or None.
+        manifest: The record of the 3D page (VIEWER_RECORD), or None.
+
+    Returns:
+        What is wrong and how to mend it, or "" when the two belong together or one of them is missing.
+    """
+    if frozen is None or manifest is None or manifest["candidates_md5"] == frozen["candidates_md5"]:
+        return ""
+    return "The 3D page shows other models than this page. Run difficulty_model/resort_viewer.py again."
+
+
 def opening_words(frozen: dict, metrics: dict | None, quick: bool) -> str:
     """Say how far the final test is. Every page says it with these words and with no others.
 
@@ -614,6 +644,9 @@ def load_artifacts(model_dir: Path) -> dict:
           data_folder: The folder the dataset files belong in.
           found: Sorted names of the files that are there.
           signatures: Size and time of last change of each of them, by file name.
+          viewer: The record of the 3D page (VIEWER_RECORD) in model_dir, or None. It is no result, so it is not in
+            found and leaves no gap, and that of the full run never stands in for it.
+          viewer_signature: Its size and time of last change, or None.
     """
     quick = model_dir.name == "quick"
     data_folder = model_dir.parent if quick else model_dir
@@ -629,7 +662,9 @@ def load_artifacts(model_dir: Path) -> dict:
         missing = missing_key(name, art[name]) if name in EVALUATION_FILES else None
         if missing is not None:
             art["outdated"][name], art[name] = missing, None
-    return art | {"found": sorted(art["signatures"])}
+    record = model_dir / VIEWER_RECORD
+    signature = [record.stat().st_size, record.stat().st_mtime_ns] if record.exists() else None
+    return art | {"found": sorted(art["signatures"]), "viewer": read_json(record), "viewer_signature": signature}
 
 
 def rules(art: dict) -> dict:
@@ -637,7 +672,7 @@ def rules(art: dict) -> dict:
     modules = (mc, mm, tm, ev, clean_dataset, build_dataset)
     return {"config_hash": mc.config_hash(),
             "code_md5": build_dataset.code_md5(__file__, *(module.__file__ for module in modules)),
-            "quick": art["quick"], "found": art["found"], "signatures": art["signatures"]}
+            "quick": art["quick"], "found": art["found"], "signatures": art["signatures"], "viewer": art["viewer_signature"]}
 
 
 def rules_hash(art: dict) -> str:
@@ -1164,7 +1199,8 @@ def banners(art: dict) -> list[dict]:
         art: The artifacts. What a missing file would tell is left out.
 
     Returns:
-        One dict per warning, the most important first: title (a few words) and text.
+        One dict per warning, the most important first: title (a few words) and text. The last one is not about the
+        numbers of this page but about the 3D page beside it.
     """
     frozen, development = (art[name] or {} for name in ("candidates", "development"))
     found = []
@@ -1192,6 +1228,9 @@ def banners(art: dict) -> list[dict]:
         reasons = "; ".join(f"{model_name(art, 'candidate_{slot}'.format(**check))}: {check['message']}" for check in failed)
         found.append({"title": "A gate failed", "text":
                       f"Not every candidate passed the checks made before the test. {reasons}. See \"{SECTION_TITLES[5]}\"."})
+    problem = viewer_problem(art["candidates"], art["viewer"])
+    if problem:
+        found.append({"title": "A 3D page of other models", "text": problem})
     return found
 
 
@@ -4131,7 +4170,7 @@ def recommended_model(art: dict) -> str:
 
 
 def misses_part(art: dict) -> dict:
-    """List the runs whose rating is furthest from the prediction, with links to look them up.
+    """List the runs whose rating is furthest from the prediction, with links to look them up on the map and in 3D.
 
     Args:
         art: The artifacts (load_artifacts). Uses difficulty_model_errors, and candidates for the name of the model.
@@ -4159,7 +4198,8 @@ def misses_part(art: dict) -> dict:
         return row | {
             "run": {"text": name, "sort": name, "href": row["osm_link"]},
             "set": where.get(row["test_set"], "Development, out of fold"),
-            "map": {"text": "", "sort": row["osm_key"], "links": [{"text": "map", "href": row["map_link"]}]},
+            "map": {"text": "", "sort": row["osm_key"], "links": [{"text": "map", "href": row["map_link"]},
+                                                                  {"text": "3D", "href": viewer_link(row["osm_key"])}]},
             "members": {"text": "", "sort": len(members), "links": [
                 {"text": url.rsplit("/", 1)[-1], "href": url} for url in members]} if members else None}
 
@@ -4167,8 +4207,9 @@ def misses_part(art: dict) -> dict:
     harder = int((rows["error"] > 0).sum())
     return part(
         heading, make_table(
-            f"The {len(shown)} largest misses", "Follow a link to see the run on openstreetmap.org. Rating less score: above 0, "
-            "the official rating is harder than the model expects from the terrain.",
+            f"The {len(shown)} largest misses", "Follow a link to see the run on openstreetmap.org; \"3D\" opens it in the 3D "
+            "page, on its ground and among its neighbours. Rating less score: above 0, the official rating is harder than the "
+            "model expects from the terrain.",
             [("Run", "run", "text"), ("On the map", "map", "text"), ("Resort", "resort", "text"),
              ("Rating in OSM", "rating", "text"),
              ("Rated class", "rated", "text"), ("Predicted class", "predicted", "text"), ("Score", "score", "number"),
@@ -4656,7 +4697,9 @@ main { padding: 28px 24px 80px; min-width: 0; }
 .fold[aria-expanded="false"]::before { content: "+\\00a0"; }
 section { padding-bottom: 56px; border-top: 1px solid var(--axis); }
 section:has(.fold[aria-expanded="false"]) { padding-bottom: 8px; }
-.head { display: flex; gap: 16px; align-items: baseline; justify-content: space-between; padding: 12px 0 6px; }
+.head { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; padding: 12px 0 6px; }
+.head h2 { margin-right: auto; }
+.made { color: var(--ink-2); font-size: 13px; white-space: nowrap; }
 .gap { color: var(--ink-2); font-style: italic; }
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px; margin: 12px 0 20px; }
 .candidate-card, .baseline-card { padding: 14px 16px; background: var(--surface); border: 1px solid var(--border);
@@ -4700,7 +4743,7 @@ td a + a { margin-left: 8px; }
 @media (max-width: 1000px) { .layout { display: block; }
   nav.sections { position: static; max-height: none; padding: 16px 16px 0; columns: 2; }
   main { padding: 20px 16px 60px; } }
-@media print { nav.sections, .fold, .pills, .wider, .frame::after { display: none; } .layout { display: block; }
+@media print { nav.sections, .made, .fold, .pills, .wider, .frame::after { display: none; } .layout { display: block; }
   .scroll { max-height: none; } }
 </style>
 <script>
@@ -4782,6 +4825,9 @@ Plotly.newPlot = (id, data, layout, config) => {
 {% for section in sections %}
 <section id="{{ section.id }}">
 <div class="head"><h2 id="{{ section.id }}-title">{{ section.number }}. {{ section.title }}</h2>
+{% if section.made %}<a class="made" id="{{ section.id }}-made" href="{{ section.made }}"
+ aria-labelledby="{{ section.id }}-made {{ section.id }}-title">How this was made</a>
+{% endif %}
 <button type="button" class="fold" id="{{ section.id }}-fold" aria-expanded="true" aria-controls="{{ section.id }}-body"
  aria-labelledby="{{ section.id }}-fold {{ section.id }}-title">Collapse</button></div>
 <div id="{{ section.id }}-body">
@@ -4908,11 +4954,13 @@ def render(sections: list[dict], meta: dict) -> str:
         return bool(((item.layout.meta or {}) if isinstance(item, go.Figure) else item).get("test_set"))
 
     def prepared(section: dict) -> dict:
-        """A section with its number, its blocks, and whether it needs a switch."""
+        """A section with its number, its blocks, whether it needs a switch, and the address of its process page, if any."""
         parts = [step | {"blocks": [block(item) for item in step["items"]]}
                  for step in section.get("parts") or [part("", *section["figures"], *section["tables"])]]
         number = SECTION_TITLES.index(section["title"]) + 1 if section["title"] in SECTION_TITLES else len(SECTION_TITLES) + 1
+        made = PROCESS_LINKS.get(section["title"])
         return section | {"parts": parts, "number": number, "id": f"section-{number}",
+                          "made": made and f"{PAGES['process'][0]}#{made}",
                           "switch": any(has_test_set(item) for step in parts for item in all_items(step["items"]))}
 
     template = Environment(autoescape=True, trim_blocks=True, lstrip_blocks=True).from_string(PAGE)

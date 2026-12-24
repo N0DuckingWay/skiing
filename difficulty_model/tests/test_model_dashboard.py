@@ -21,6 +21,9 @@ sys.path.insert(0, str(PACKAGE_DIR))
 import model_config as mc  # noqa: E402
 import model_dashboard as md  # noqa: E402
 import model_metrics as mm  # noqa: E402
+import process_pages  # noqa: E402
+import process_text  # noqa: E402
+import resort_viewer  # noqa: E402
 
 SECTIONS = ("summary", "data", "bands", "variables", "transforms", "development", "candidates", "test_results", "calibration",
             "comparison", "stability", "errors", "unrated", "provenance")   # all sections in page order, as in section_<name>
@@ -381,6 +384,83 @@ def test_results_of_other_candidates_are_named_in_one_sentence(art):
     assert md.banners(other)[0]["text"].startswith(problem + " Run ")
     assert [md.results_problem(*pair) for pair in ((art["candidates"], art["metrics"]), (None, art["metrics"]),
                                                    (art["candidates"], None))] == [""] * 3
+
+
+# ---------------------------------------------------------------- links between the pages
+
+def test_errors_link_into_the_3d_page(quick_model_dir):
+    html = visible(page(quick_model_dir))
+    keys = pd.read_csv(quick_model_dir / "model" / "quick" / "difficulty_model_errors.csv", dtype=str)["osm_key"]
+    assert md.viewer_link("w12") == "difficulty_model_resorts.html#run=w12"
+    assert len(keys) and all(f'href="{md.viewer_link(key)}"' in html for key in keys[:10])
+
+
+def test_links_between_the_pages_lead_somewhere(quick_model_dir):
+    files = {file for file, _ in md.PAGES.values()}
+    steps = {step.key for step in process_text.STEPS}
+    assert set(md.PROCESS_LINKS) <= set(md.SECTION_TITLES) and set(md.PROCESS_LINKS.values()) <= steps
+    for name in ("difficulty_model_dashboard.html", "difficulty_model_process.html"):
+        html = visible((quick_model_dir / "model" / "quick" / name).read_text(encoding="utf-8"))
+        for file, target in re.findall(r'href="(difficulty_model_\w+\.html)(#[^"]*)?"', html):
+            assert file in files or file.startswith("difficulty_model_errors")
+            if file == md.PAGES["process"][0] and target:
+                assert target[1:] in steps
+    linked = re.findall(r'href="difficulty_model_process\.html#([^"]+)"', visible(page(quick_model_dir)))
+    assert set(linked) == set(md.PROCESS_LINKS.values()) and len(linked) >= len(md.PROCESS_LINKS)   # every one of them is there
+
+
+def test_the_title_of_a_section_leads_to_how_it_was_made(quick_model_dir):
+    html = visible(page(quick_model_dir))
+    heads = re.findall(r'<div class="head"><h2 id="([^"]+)-title">\d+\. ([^<]+)</h2>(.*?)</div>', html, re.S)
+    assert [title for _, title, _ in heads] == md.SECTION_TITLES
+    for section_id, title, rest in heads:
+        links = re.findall(r'<a [^>]*href="([^"]+)"[^>]*aria-labelledby="([^"]+)"[^>]*>([^<]+)</a>', rest)
+        step = md.PROCESS_LINKS.get(title)              # the link is named after its section, or eleven would sound alike
+        assert links == ([(f"difficulty_model_process.html#{step}", f"{section_id}-made {section_id}-title", "How this was made")]
+                         if step else [])
+        assert rest.count("<a ") == len(links)
+
+
+@pytest.mark.parametrize("place, md5, warned", [
+    ("quick/resorts", None, False), ("quick/resorts", "other", True), ("resorts", "other", False)])
+def test_pages_say_when_the_3d_page_shows_other_models(quick_model_dir, tmp_path, place, md5, warned):
+    shutil.copytree(quick_model_dir, tmp_path / "copy")
+    model = tmp_path / "copy" / "model"
+    frozen = json.loads((model / "quick" / "candidates.json").read_text())
+    (model / place).mkdir(exist_ok=True)                        # the third one is the 3D page of a full run: not this page's
+    (model / place / "manifest.json").write_text(json.dumps({"candidates_md5": md5 or frozen["candidates_md5"]}))
+    for module, name in ((md, "difficulty_model_dashboard.html"), (process_pages, "difficulty_model_process.html")):
+        module.main(["--data-dir", str(tmp_path / "copy"), "--quick"])
+        assert ("The 3D page shows other models" in visible((model / "quick" / name).read_text(encoding="utf-8"))) == warned, name
+
+
+def test_only_two_records_can_show_that_the_3d_page_is_of_other_models(art):
+    frozen, other = {"candidates_md5": "now"}, {"candidates_md5": "then"}
+    assert md.viewer_problem(frozen, other) == ("The 3D page shows other models than this page. Run "
+                                                "difficulty_model/resort_viewer.py again.")
+    assert [md.viewer_problem(*pair) for pair in ((frozen, frozen), (None, other), (frozen, None), (None, None))] == [""] * 4
+    good = passing(art)
+    assert good["viewer"] is None and md.banners(good) == []                                    # no 3D page yet: nothing to say
+    assert md.banners(good | {"viewer": other}) == [{"title": "A 3D page of other models",
+                                                     "text": md.viewer_problem(frozen, other)}]
+    assert md.banners(art | {"viewer": other})[-1]["title"] == "A 3D page of other models"      # what is about the numbers first
+
+
+def test_a_new_3d_page_builds_the_dashboard_again_but_is_no_result(built):
+    data_dir, path = built
+    before, hashes = md.load_artifacts(path.parent), [stored_hash(path)]
+    assert before["viewer"] is None and md.VIEWER_RECORD == f"{resort_viewer.FOLDER_NAME}/{resort_viewer.MANIFEST_NAME}"
+    record = path.parent / md.VIEWER_RECORD
+    record.parent.mkdir()
+    for build_time in ("2026-12-24T10:00:00+00:00", "2026-12-24T10:00:00.5+00:00"):
+        record.write_text(json.dumps({"candidates_md5": before["candidates"]["candidates_md5"], "finished": build_time}))
+        build(data_dir)
+        hashes.append(stored_hash(path))
+    assert len(set(hashes)) == 3
+    after = md.load_artifacts(path.parent)
+    assert after["viewer"]["finished"] == build_time
+    assert (after["found"], after["signatures"]) == (before["found"], before["signatures"])     # these are the results
+    assert "not available" not in visible(path.read_text(encoding="utf-8"))
 
 
 # ---------------------------------------------------------------- figures and cells
@@ -1775,6 +1855,9 @@ def test_largest_misses_link_to_the_map(art):
     links = column(misses, "On the map")
     assert [c["href"] for c in column(misses, "Run")] == stored["osm_link"].head(50).tolist()
     assert all(cell["links"][0]["href"] == url for cell, url in zip(links, stored["map_link"]))
+    assert [cell["links"][1:] for cell in links] == [[{"text": "3D", "href": md.viewer_link(key)}]
+                                                     for key in stored["osm_key"].head(50)]
+    assert '"3D" opens it in the 3D page' in misses["how"]
     several = stored["member_links"].head(50).str.split().str.len().fillna(0)
     assert [len(c.get("links", [])) for c in column(misses, "Merged from")] == several.astype(int).tolist()
     assert "difficulty_model_errors.csv" in shown(art, "errors")
