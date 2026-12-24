@@ -48,7 +48,8 @@ def runs(*rows):
     """A dataset with the columns the rules read, one good intermediate run per dict of changes."""
     good = {"name": None, "resort": "X", "group_id": "g0", "map_link": "https://www.openstreetmap.org/#map=15/40.6/-111.5",
             "difficulty_raw": "intermediate", "merged_ids": None, "label_conflict_values": None, "lifecycle": None,
-            "elevation_flags": None, "length_m": 500.0, "vertical_m": 120.0, "drop_m": 120.0, "n_slope_samples": 500,
+            "elevation_flags": None, "length_m": 500.0, "vertical_m": 120.0, "drop_m": 120.0, "ascent_m": 1.0,
+            "descent_drawn_m": 121.0, "n_parts": 1, "n_slope_samples": 500,
             "n_coverage_samples": 250, "slope_p50_deg": 14.0, "vertical_datum": "NAVD88", "sinuosity": 1.1,
             "aspect_main_deg": 90.0, "northness": 0.0, "eastness": 1.0, "aspect_spread": 0.3, "dem_coarse": 0, "is_road": 0}
     return pd.DataFrame([{"osm_key": f"w{i}"} | good | row for i, row in enumerate(rows)])
@@ -81,13 +82,18 @@ def base():
         "w_flat": {"difficulty_raw": "easy", "vertical_m": 3.0, "drop_m": 3.0} | level,
         "w_conflict": {"label_conflict_values": "easy;intermediate", "merged_ids": "w_conflict;r7;w8"},
         "w_loop": {"sinuosity": np.nan}, "w_two_datums": {"elevation_flags": "mixed_sources;mixed_datum"},
-        "w_cliff": {"difficulty_raw": "expert", "slope_p50_deg": 60.0}}
+        "w_cliff": {"difficulty_raw": "expert", "slope_p50_deg": 60.0},
+        "w_steep": {"difficulty_raw": "expert", "slope_p50_deg": 45.0},
+        "w_long": {"difficulty_raw": "expert"}, "w_twice": {"difficulty_raw": "easy", "length_m": 300.0}}
     return runs(*({"osm_key": key} | changes for key, changes in cases.items()))
 
 
 @pytest.fixture
 def base_geoms(base):
-    return lines_of(base)
+    """Lines that lie apart, but w_twice lies on w_long."""
+    lines = lines_of(base)
+    lines["w_twice"] = line(300, east=100 * base["osm_key"].tolist().index("w_long"))
+    return lines
 
 
 # ---------------------------------------------------------------- rules
@@ -107,17 +113,20 @@ def test_rules_route_and_drop(base, base_geoms):
     assert s.loc["w_flat", ["northness", "eastness", "aspect_spread", "aspect_missing"]].tolist() == [0, 0, 1, 1]
     assert s.loc["w_loop", ["status", "closed_loop"]].tolist() == ["model", 1]
     assert s.loc["w_two_datums", "drop_rule"] == "R09" and s.loc["w_cliff", "drop_rule"] == "R10"
-    assert {r["rule"] for r in review} == {"R01", "R02", "R03", "R05", "R07", "R09", "R10", "R16", "R20"}
+    assert s.loc["w_twice", "drop_rule"] == "R11" and s.loc[["w_steep", "w_long"], "status"].tolist() == ["model"] * 2
+    assert {r["rule"] for r in review} == {"R01", "R02", "R03", "R05", "R07", "R09", "R10", "R11", "R16", "R20"}
     assert all(r["osm_link"].startswith("https://www.openstreetmap.org/way/") for r in review)
 
 
 def test_no_rule_reads_label_and_features_together(base, base_geoms):
+    """With easy and expert swapped, everything but the rating itself comes out the same, also for the steep run that is kept."""
     swapped = {"easy": "expert", "expert": "easy"}
     flipped = base.assign(difficulty_raw=base["difficulty_raw"].map(swapped).fillna(base["difficulty_raw"]))
     a, _ = cd.apply_rules(base, base_geoms)
     b, _ = cd.apply_rules(flipped, base_geoms)
-    assert a["drop_rule"].fillna("").tolist() == b["drop_rule"].fillna("").tolist()
-    assert not a["y"].equals(b["y"]) and a["drop_rule"].notna().sum() == 4
+    rating = ["difficulty_raw", "y", "y6"]
+    pd.testing.assert_frame_equal(a.drop(columns=rating), b.drop(columns=rating))
+    assert not a["y"].equals(b["y"]) and a["drop_rule"].notna().sum() == 5
 
 
 def test_rules_leave_the_input_alone_and_keep_its_columns(base, base_geoms):
@@ -168,6 +177,17 @@ def test_pipeline_flags_become_columns():
     assert out[["drawn_uphill", "steep_flag", "dem_coarse", "mixed_sources"]].to_numpy().tolist() == [
         [1, 1, 1, 1], [0, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0]]
     assert (out["status"] == "model").all()
+
+
+def test_drawn_uphill_does_not_depend_on_the_order_of_the_parts():
+    """For a run of several parts the climbs and drops decide, not the ends of the first and the last part in the list."""
+    down, up = {"ascent_m": 2.0, "descent_drawn_m": 122.0}, {"ascent_m": 122.0, "descent_drawn_m": 2.0}
+    ends = {"drop_m": 120.0}, {"drop_m": -10.0, "elevation_flags": "uphill"}        # the parts in order, and swapped
+    for parts, expected in ((2, [0, 0, 1, 1]), (1, [0, 1, 0, 1]), (np.nan, [0, 1, 0, 1])):
+        out, _ = clean(*(climbs | end | {"n_parts": parts} for climbs in (down, up) for end in ends))
+        assert out["drawn_uphill"].tolist() == expected, parts
+    out, _ = clean({"n_parts": 2, "ascent_m": 5.0, "descent_drawn_m": 5.0, "drop_m": 0.0})
+    assert out["drawn_uphill"].tolist() == [0]
 
 
 @pytest.mark.parametrize("length_m, flags", [

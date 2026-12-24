@@ -187,7 +187,7 @@ LEAKAGE_AR = 0.9            # a variable that ranks the runs better than this on
 STEEPNESS_BLOCKS = ("A", "B", "C", "G")     # ... unless it is in one of these blocks: the slope, alone or beside others
 TREE_CLUSTER_RHO = 0.90     # tree models: of variables that correlate at least this strongly one is kept
 LINEAR_CLUSTER_RHO = 0.75   # the same for linear models
-VIF_LIMIT = 5.0             # linear models: every variance inflation factor must be under this
+VIF_LIMIT = 5.0             # linear models: every variance inflation factor, of the values as measured, must be under this
 LOG_SKEW = 1                # variables more skewed than this (and never negative) are logged for linear models
 
 # ---------------------------------------------------------------- model families

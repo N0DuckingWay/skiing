@@ -541,6 +541,15 @@ def test_how_long_a_step_took(record, words):
     assert words in pp.run_time(STEP["merge"], {"out/ski_nature_merged.json": record})
 
 
+def test_the_pages_of_the_test_say_how_long_it_took(quick_model_dir):
+    html = process(quick_model_dir)
+    metrics = json.loads((quick_model_dir / "model" / "quick" / "metrics.json").read_text())
+    took, ended = pp.times_of(metrics)
+    for key in ("test", "analyses", "match"):
+        page = words_of(text_of(html, key))
+        assert pt.WORDS["took"].format(time=took, finished=ended) in page and "run time not recorded" not in page, key
+
+
 def test_a_record_without_times_has_no_line_on_them():
     assert pp.run_time(STEP["merge"], {"out/ski_nature_merged.json": {"rules": {}}}) == "" == pp.run_time(STEP["merge"], {})
     step = dataclasses.replace(STEP["merge"], manifest="model/feature_spec.json")

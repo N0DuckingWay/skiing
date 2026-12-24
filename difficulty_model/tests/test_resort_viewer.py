@@ -118,7 +118,7 @@ def chances(keys, seed):
 
 
 def write_training(folder, data_path, candidates, refreeze=False):
-    """What train_models.py leaves behind. No model is trained: a few bytes stand for every model file."""
+    """What train_models.py leaves behind beside oof_predictions.csv. No model is trained: a few bytes stand for every file."""
     (folder / "feature_spec.json").write_text(json.dumps(SPEC))
     tm.freeze(candidates, SPEC, folder / "candidates.json", data_path, refreeze=refreeze)
     (folder / "models").mkdir(exist_ok=True)
@@ -126,7 +126,7 @@ def write_training(folder, data_path, candidates, refreeze=False):
         (folder / tm.model_file(name)).write_text(f"{name} {candidates[0]['reason']}")
     frozen = json.loads((folder / "candidates.json").read_text())
     (folder / "development.json").write_text(json.dumps({
-        "candidates_md5": frozen["candidates_md5"], "model_md5": tm.model_md5(folder),
+        "candidates_md5": frozen["candidates_md5"], "model_md5": tm.model_md5(folder), "oof_md5": tm.oof_md5(folder),
         "train_metrics": {name: {"accuracy": 0.12345} for name in tm.MODEL_NAMES}}))
 
 
@@ -170,11 +170,11 @@ def make_viewer_dir(tmp_path, state="closed", quick=False, ratings={}):
     make_maps(tmp_path, lines)
     df = make_dataset(lines, ratings)
     df.to_csv(data_path, index=False)
-    write_training(folder, data_path, CANDS)
     dev = df[df["split"] == "dev"]
     oof = pd.concat([dev[["osm_key", "group_id", "y"]].assign(model=name) for name in tm.MODEL_NAMES], ignore_index=True)
     oof[ev.PROBA] = oof[ev.RAW_PROBA] = chances(oof, 1)
     oof.to_csv(folder / "oof_predictions.csv", index=False)
+    write_training(folder, data_path, CANDS)
     if state != "closed":
         ev.open_test(folder / "candidates.json", data_path)
     if state in ("open", "refrozen"):
@@ -263,6 +263,7 @@ def test_the_checks_find_a_secret_that_got_into_a_file(tmp_path, monkeypatch, ca
     oof = pd.read_csv(data_dir / "model" / "oof_predictions.csv")
     tests = pd.concat([oof[oof["osm_key"] == "w1"].assign(osm_key=key) for key in ("w4", "w8", "w9")])
     pd.concat([oof, tests]).to_csv(data_dir / "model" / "oof_predictions.csv", index=False)      # else the missing ones stop it
+    change_json(data_dir / "model" / "development.json", oof_md5=tm.oof_md5(data_dir / "model"))
     monkeypatch.setattr(module, name, mistake)
     with pytest.raises(SystemExit, match="Self-checks failed; no files written"):
         rv.main(["--data-dir", str(data_dir)])
@@ -275,6 +276,12 @@ def change_json(path, **changes):
 
 def change_table(path, **changes):                                         # column -> function of the table
     pd.read_csv(path).assign(**changes).to_csv(path, index=False)
+
+
+def change_oof(folder, **changes):
+    """Other out-of-fold predictions that count as those of the training."""
+    change_table(folder / "oof_predictions.csv", **changes)
+    change_json(folder / "development.json", oof_md5=tm.oof_md5(folder))
 
 
 def miscount(folder):
@@ -298,11 +305,13 @@ def steeper(t):
     ("open", lambda f: change_json(f / "metrics.json", candidates_md5="other"), "evaluate_models.py"),
     ("open", lambda f: (f / "metrics.json").unlink(), "evaluate_models.py"),
     ("open", lambda f: (f / "predictions_all_runs.csv").unlink(), "evaluate_models.py"),
-    ("open", lambda f: change_table(f / "oof_predictions.csv", raw_p0=lambda t: t["raw_p0"] / 2), "evaluate_models.py"),
+    ("open", lambda f: change_oof(f, raw_p0=lambda t: t["raw_p0"] / 2), "evaluate_models.py"),
     ("open", lambda f: change_table(f / "difficulty_model_data.csv", slope_p90_deg=steeper), "restore"),
     ("closed", lambda f: change_table(f / "difficulty_model_data.csv", slope_p90_deg=steeper), "run train_models.py again"),
-    ("closed", lambda f: change_table(f / "oof_predictions.csv", p2=lambda t: t["p2"].mask(t["osm_key"] == "w3")),
+    ("closed", lambda f: change_oof(f, p2=lambda t: t["p2"].mask(t["osm_key"] == "w3")),
      "oof_predictions.csv has no prediction for w3"),
+    ("closed", lambda f: change_table(f / "oof_predictions.csv", raw_p0=lambda t: t["raw_p0"] / 2),
+     "oof_predictions.csv is not that of this training; run train_models.py again"),
     ("closed", lambda f: change_json(f / "development.json", candidates_md5="other"), "run train_models.py again"),
     ("closed", lambda f: (f / "models" / "candidate_1.joblib").unlink(), "Run difficulty_model/train_models.py first")])
 def test_predictions_that_cannot_be_trusted_stop_the_build(tmp_path, state, spoil, words):

@@ -214,9 +214,12 @@ def test_cumulative_classifier_fits_one_model_per_threshold():
 
 def test_grouped_early_stopping_modes(ordinal_data):
     X, y, g = ordinal_data
-    stopping = XGBClassifier(n_estimators=300, early_stopping_rounds=10, max_depth=2)
-    es = om.GroupedEarlyStopping(stopping).fit(X[NUMBERS], y, groups=g)
-    assert 0 < es.best_iteration_ < 300
+    es, patient = (om.GroupedEarlyStopping(XGBClassifier(n_estimators=300, early_stopping_rounds=patience, max_depth=2)).fit(
+        X[NUMBERS], y, groups=g) for patience in (10, 300))
+    # It grows 10 more trees after the best one and stops. When it waits for as many trees as it may grow, it never stops.
+    grown = es.estimator_.get_booster().num_boosted_rounds()
+    assert 0 < es.best_iteration_ and grown == es.best_iteration_ + 1 + 10 and grown < 100
+    assert patient.estimator_.get_booster().num_boosted_rounds() == 300
     fixed = om.GroupedEarlyStopping(XGBClassifier(n_estimators=300, max_depth=2), n_trees_fixed=25).fit(X[NUMBERS], y)
     assert fixed.predict_proba(X[NUMBERS]).shape == (1200, 4)
     assert fixed.estimator_.get_booster().num_boosted_rounds() == 25 and not hasattr(fixed, "best_iteration_")

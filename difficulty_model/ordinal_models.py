@@ -21,8 +21,9 @@ gives one column per class, easiest first (classes_).
 No model calls a class impossible. The ordered logits (B1, B2, F1), the random forest (F3) and F5
 could give a class exactly 0, which makes the log loss infinite when that class is the right one, so
 they add PROB_FLOOR to every class (with_floor). The others don't need it: B0 gives the shares of the
-classes, and F2, F4 and F6 end in a softmax, which only gives 0 when the scores of two classes are over
-100 apart, far more than capped inputs and a limited number of trees lead to.
+classes, and F2, F4 and F6 end in a softmax, which only gives 0 when the scores of two classes are far
+apart: over 100 for F4, which works with 32-bit numbers, and over 700 for F2 and F6 with 64-bit ones.
+That is far more than capped inputs and a limited number of trees lead to.
 
 Use fit_model rather than fit: XGBoost needs the group of every run to decide how many trees to
 grow, and fit_model hands the groups on to the models that want them.

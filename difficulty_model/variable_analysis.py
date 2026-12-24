@@ -571,7 +571,9 @@ def linear_redundancy(df: pd.DataFrame, y: np.ndarray, columns: list[str], table
     """
     facts = table.set_index("variable")
     numeric = [c for c in columns if c not in categorical]
-    seen = df[numeric].assign(**{c: is_positive(df[c]) for c in numeric if c in indicator})    # as the models see them
+    # The values as measured, but x > 0 for the indicators. The models get the others with caps and logarithms, which come later.
+    # So a VIF under the limit is that of these values; that of the columns a model is fitted on can be higher.
+    seen = df[numeric].assign(**{c: is_positive(df[c]) for c in numeric if c in indicator})
     dropped = {}
     for c in numeric:
         direction = np.sign(univariate_ar(seen[c], y)) if c in indicator else facts.loc[c, "direction"]

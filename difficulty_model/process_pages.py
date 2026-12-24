@@ -77,8 +77,8 @@ MORE_RECORDS = (CANDIDATES, TRAINING, RESULTS)                  # read besides t
 TABLE_FILES = (SELECTION_LOG, ANALYSIS, FITS)                   # read as tables
 TIMES_FROM = {LISTS: TRAINING, CANDIDATES: TRAINING}            # record without a time -> that of the training behind it
 UNTIMED = {"provenance"}                # steps that say nothing about a time, because that of their record is another step's
-TEST_NOTES = ("rps_skill", "mcnemar", "paired")     # the notes of evaluate_models.py on the page of the test; the others are
-                                                    # on that of the analyses
+TEST_NOTES = ("rps_skill", "mcnemar", "paired", "vs_baselines")     # the notes of evaluate_models.py on the page of the test;
+                                                                    # the others are on that of the analyses
 QUICK_SKIPS = {"spline/linear"}         # stages of the selection that a quick run leaves out, as "stage/list"
 GATE_FORMATS = {"better than the slope rule": "change", "no sign of leakage": "share"}      # gate -> how its figures are written
 RULES_MODULES = {"merge_features", "elevation", "run_features"}     # their rules() lists the settings as the record holds them

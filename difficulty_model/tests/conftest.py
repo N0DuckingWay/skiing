@@ -171,10 +171,13 @@ def make_model_frame(n: int = 600, groups: int = 30, seed: int = 0) -> pd.DataFr
 
     # Flags, and the pipeline's own flags behind some of them.
     uphill, mixed_sources, steep = some(0.02), some(0.03), (df["max_grade_pct"] > 100).astype(int)
+    climb = df["descent_m"] * df["ascent_share"] / (1 - df["ascent_share"])         # in skiing direction
     pipeline_flags = pd.DataFrame({"uphill": uphill, "steep": steep, "coarse": df["dem_coarse"], "mixed_sources": mixed_sources})
     df = df.assign(
         elevation_flags=[";".join(pipeline_flags.columns[row == 1]) or None for row in pipeline_flags.to_numpy()],
-        drop_m=np.where(uphill == 1, -vertical, vertical), drawn_uphill=uphill, steep_flag=steep, mixed_sources=mixed_sources,
+        drop_m=np.where(uphill == 1, -vertical, vertical), ascent_m=np.where(uphill == 1, df["descent_m"], climb),
+        descent_drawn_m=np.where(uphill == 1, climb, df["descent_m"]),
+        drawn_uphill=uphill, steep_flag=steep, mixed_sources=mixed_sources,
         very_short=(length < 50).astype(int), short=((length >= 50) & (length < 100)).astype(int),
         very_long=(length > 5000).astype(int), flat=(vertical < 5).astype(int), overlaps_longer_run=0,
         closed_loop=df["sinuosity"].isna().astype(int), lifecycle=pd.Series(np.nan, index=rows, dtype="str"),

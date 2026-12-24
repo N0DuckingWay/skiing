@@ -1823,7 +1823,7 @@ def test_largest_group_is_shown_with_and_without(art):
 
 
 def test_every_refit_is_listed_with_both_test_sets(art):
-    stability, stored = section(art, "stability"), art["sensitivity"]
+    stability, stored = section(art, "stability"), art["sensitivity"].query("fit == 'refit'")
     checks = stored[stored["check"] != "leave_band_out"]
     refits = table(stability, "Refits, RPS")
     assert len(refits["rows"]) == 3 + len(checks) // 2                      # the frozen candidates first, for comparison

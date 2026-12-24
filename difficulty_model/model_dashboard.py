@@ -543,11 +543,11 @@ def freeze_line(frozen: dict | None, metrics: dict | None, quick: bool) -> str:
 # ---------------------------------------------------------------- reading the results
 
 NEEDED_KEYS = {  # place in metrics.json ("*" stands for every entry there) -> the keys the page reads there; outer places first
-    "": ("overall", "intervals", "per_class", "confusion", "deciles", "curves", "paired", "mcnemar", "agreement", "calibration",
-         "in_vs_out", "notes", "stability", "psi", "interpretation", "group_bias", "merge_check", "largest_group_effect",
-         "score_only", "bootstrap", "candidates_md5", "inputs", "finished"),
-    **dict.fromkeys(("overall", "intervals", "per_class", "confusion", "deciles", "curves", "paired", "mcnemar", "agreement",
-                     "calibration"), tuple(TEST_SETS)),
+    "": ("overall", "intervals", "per_class", "confusion", "deciles", "curves", "paired", "vs_baselines", "mcnemar", "agreement",
+         "calibration", "in_vs_out", "notes", "stability", "psi", "interpretation", "group_bias", "merge_check",
+         "largest_group_effect", "score_only", "bootstrap", "candidates_md5", "inputs", "finished"),
+    **dict.fromkeys(("overall", "intervals", "per_class", "confusion", "deciles", "curves", "paired", "vs_baselines", "mcnemar",
+                     "agreement", "calibration"), tuple(TEST_SETS)),
     **dict.fromkeys(("overall.*", "intervals.*", "per_class.*", "confusion.*", "deciles.*", "curves.*", "calibration.*",
                      "in_vs_out", "stability"), tm.MODEL_NAMES),
     "overall.*.*": tuple(METRICS), "intervals.*.*": mm.HEADLINE_METRICS, "intervals.*.*.*": ("low", "high"),
@@ -556,6 +556,7 @@ NEEDED_KEYS = {  # place in metrics.json ("*" stands for every entry there) -> t
     "deciles.*.*.rows.*": ("decile", "n", "mean_score", "mean_true_class", *(f"share_{k}" for k in range(len(mc.CLASS_NAMES)))),
     "curves.*.*.*": ("threshold", "roc", "cap"), "curves.*.*.*.roc": ("x", "y"), "curves.*.*.*.cap": ("x", "y"),
     "paired.*.*": ("a", "b", "metric", "mean_diff", "low", "high", "p_value", "p_holm", "distinguishable"),
+    "vs_baselines.*.*": ("a", "b", "metric", "mean_diff", "low", "high"),
     "mcnemar.*.*": ("a", "b", "both_right", "only_a_right", "only_b_right", "both_wrong", "p_value"),
     "agreement.*": ev.CANDIDATES, "agreement.*.*": ev.CANDIDATES,
     "calibration.*.*": ("scaled", "raw"), "calibration.*.*.*": ("thresholds", "class_shares"),
@@ -593,8 +594,8 @@ COEFFICIENT_KEYS = {  # family of candidate 1 -> the keys that only its coeffici
 NEEDED_COLUMNS = {  # table that evaluate_models.py writes -> the columns the page reads
     "test_predictions": ("model", "test_set", "y", *(f"p{k}" for k in range(len(mc.CLASS_NAMES)))),
     "segments": ("test_set", "segment", "value", "model", "n", *SEGMENT_CHARTS),
-    "sensitivity": ("check", "test_set", "left_out", "model", "n_train", "n_test", *mm.HEADLINE_METRICS, "constant_predictors",
-                    "note"),
+    "sensitivity": ("check", "fit", "test_set", "left_out", "model", "n_train", "n_test", *mm.HEADLINE_METRICS,
+                    "constant_predictors", "note"),
     "difficulty_model_errors": (
         "osm_key", "name", "resort", "rating", "rated", "predicted", "score", "error", "test_set", "label_conflict", "length_m",
         "vertical_m", "slope_p90_deg", "steepest_100m_deg", "osm_link", "map_link", "member_links")}
@@ -2000,8 +2001,9 @@ def master_part(art: dict) -> dict:
         text="Information value: how much a predictor says about the answer to one yes/no question; under "
              f"{mc.MIN_IV:g} is next to nothing. Accuracy ratio: how well it ranks the runs on its own, from -1 to 1. Monotone: "
              "the mean rating rises or falls all the way along it. Predictors of one cluster say nearly the same, and one of "
-             f"them is kept. VIF: how well the others can stand in for it; linear models keep it under {mc.VIF_LIMIT:g}. Names "
-             "end in their unit: _pct percent, _deg degrees, _m metres. Blocks: "
+             f"them is kept. VIF: how well the others can stand in for it. The predictors of linear models have one under "
+             f"{mc.VIF_LIMIT:g}, worked out from the values as measured, before extreme ones are capped and logarithms are "
+             "taken. Names end in their unit: _pct percent, _deg degrees, _m metres. Blocks: "
              + ", ".join(block_text(block) for block in mc.BLOCKS if block not in mc.DIAGNOSTIC_BLOCKS) + ".")
 
 
@@ -4082,7 +4084,7 @@ def refit_table(art: dict, metric: str) -> dict:
     records = [{"check": {"text": "As frozen, all runs", "sort": ""}, "who": model_cell(art, model),
                 "out": overall["out"][model][metric], "in": overall["in"][model][metric], "n_out": overall["out"][model]["n"],
                 "n_in": overall["in"][model]["n"], "mark": "frozen"} for model in ev.CANDIDATES]
-    rows = art["sensitivity"][art["sensitivity"]["check"] != "leave_band_out"]
+    rows = art["sensitivity"].query("check != 'leave_band_out' and fit == 'refit'")
     for (check, model), own in rows.groupby(["check", "model"], sort=False):
         by_set = own.set_index("test_set")
         records.append({"check": {"text": CHECKS[check], "detail": check, "sort": check}, "who": model_cell(art, model),
@@ -4109,7 +4111,7 @@ def bands_table(art: dict) -> dict:
     Returns:
         A table (make_table) with one line per longitude band and candidate.
     """
-    rows = art["sensitivity"][art["sensitivity"]["check"] == "leave_band_out"]
+    rows = art["sensitivity"].query("check == 'leave_band_out' and fit == 'refit'")
     return make_table(
         "Leaving out one longitude band", "Each line fits a candidate on three bands of longitude, development and test runs "
         "together, and tests it on the fourth (leave_band_out). It shows how a model would do in a region it has never "

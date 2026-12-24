@@ -581,7 +581,9 @@ STEPS: tuple[Step, ...] = (
              "is dropped only when it has no name or the same one. With another name it is kept and flagged. Runs are compared "
              "from the longest to the shortest, and only with runs that were kept."),
             ("Runs that only get a prediction", "Runs without a rating and freeride runs get the status `score_only`. The rules "
-             "that drop a run hold for them too."),
+             "that drop a run hold for them too. A run that was joined from several pieces has the hardest rating of them, and "
+             "there freeride counts as harder than every other rating but extreme. So a run with a freeride piece counts as "
+             "freeride and only gets a prediction, unless another piece is extreme."),
             ("A run beside its group", "Resorts rate their runs against each other, so it matters how steep a run is for its "
              "resort. Every run is therefore compared with the others of its group: by steepness, length and drop, and by where "
              "its top lies between the lowest and the highest point. Groups of fewer than {model_config.MIN_GROUP_RUNS} runs are "
@@ -674,7 +676,9 @@ STEPS: tuple[Step, ...] = (
             ("Predictors that repeat each other", "Predictors that go together closely form a cluster, and the strongest of each "
              "cluster stays. Linear models need more care, because a predictor can also repeat several others at once. The "
              "variance inflation factor (VIF) of a predictor is high when it can be worked out from all the others, and then its "
-             "weight means little."),
+             "weight means little. It is worked out from the values as measured, or from above zero or not for a predictor that "
+             "is nearly always zero, before extreme values are capped and logarithms are taken. So {model_config.VIF_LIMIT} is a "
+             "limit for these values. The columns that a model is fitted on can have a higher one."),
             ("Which predictor goes for its VIF", "The strongest predictor that is left after the clusters is never dropped for "
              "its VIF, because otherwise it could be the first to go. As long as any VIF is over {model_config.VIF_LIMIT}, one "
              "predictor goes at a time, and the first of these rules that fits says which. If there are predictors whose removal "
@@ -876,7 +880,7 @@ STEPS: tuple[Step, ...] = (
         reads=(("model/candidates.json", "the frozen candidates"),
                ("model/models/*.joblib", "the candidates and baselines, as the training fitted them"),
                ("model/feature_spec.json", "the predictors each model uses"),
-               ("model/development.json", "the fingerprints of the model files"),
+               ("model/development.json", "the fingerprints of the model files, of the out-of-fold predictions and of the code"),
                ("model/oof_predictions.csv", "the predictions for the development runs, to compare with"),
                ("model/difficulty_model_data.csv", "the cleaned table, with the test runs")),
         writes=(("model/test_predictions.csv", "the probabilities that every candidate and baseline gives each test run, "
@@ -885,7 +889,8 @@ STEPS: tuple[Step, ...] = (
                  "those of the development runs by models that did not see them, all others by the final models"),
                 ("model/bootstrap.csv", "the main measures in every draw of the bootstrap"),
                 ("model/segments.csv", "the results by kind of run and by resort"),
-                ("model/sensitivity.csv", "the results of the candidates after they were fitted again on other runs"),
+                ("model/sensitivity.csv", "the results of the candidates after they were fitted again on other runs, and "
+                 "those of the frozen ones on the same runs"),
                 ("model/difficulty_model_errors.csv", "the runs whose rating is furthest from the prediction, with links to OSM"),
                 ("model/difficulty_model_errors.html", "the same runs as a page"),
                 ("model/metrics.json", "the record: all other results"),
@@ -896,8 +901,9 @@ STEPS: tuple[Step, ...] = (
                   Setting("QUICK_BOOTSTRAP_DRAWS", "model_config")),
         facts=(("Draws of the bootstrap", "bootstrap.draws"),),
         checks=("Before the test runs are opened: the modelled runs are those of the freeze, the settings have not changed "
-                "since, and the candidates, the lists of predictors and the model files come from one training. The "
-                "fingerprint of every model file is compared.",
+                "since, and the candidates, the lists of predictors, the model files and the out-of-fold predictions come from "
+                "one training. The scripts with the settings, the measures, the models, the choice of predictors and the "
+                "cleaning are those of that training as well. Fingerprints of all these files are compared.",
                 "Before the predictions are saved: every model has exactly one prediction for each test run, together with the "
                 "rating that the dataset has, and its probabilities add up to one.",
                 "Before any result is worked out: the saved predictions are those that the models give the test runs now.",
@@ -951,7 +957,8 @@ STEPS: tuple[Step, ...] = (
                ("model/feature_spec.json", "the predictors each candidate uses"),
                ("model/development.json", "the results of the training, to set beside those of the test")),
         writes=(("model/segments.csv", "the results by kind of run and by resort"),
-                ("model/sensitivity.csv", "the results of the candidates after they were fitted again on other runs"),
+                ("model/sensitivity.csv", "the results of the candidates after they were fitted again on other runs, and "
+                 "those of the frozen ones on the same runs"),
                 ("model/difficulty_model_errors.csv", "the runs whose rating is furthest from the prediction, with links to OSM"),
                 ("model/difficulty_model_errors.html", "the same runs as a page")),
         manifest="model/metrics.json", compared="model/metrics.json",
@@ -1000,13 +1007,16 @@ STEPS: tuple[Step, ...] = (
              "factor the odds of being harder than a class grow when the predictor rises by one standard deviation. When it is "
              "F2, there is a weight per class, and one alone says little. Read the mean effect instead: how much the expected "
              "class rises, on average over the test runs, for a small rise of the predictor. It has no standard error."),
-            ("Habits of the resorts", "Do some resorts rate harder than others? For each resort the mean of the rating less "
-             "the score is worked out. Above zero, the resort rates its runs harder than the model does. That is the reverse "
-             "of the bias above. The intraclass correlation says which share of the misses of a model is such a habit of the "
-             "resort. About zero means none, and one would mean that a model misses all runs of a resort by the same amount."),
+            ("Misses that a resort has in common", "Do some resorts rate harder than others? For each resort the mean of the "
+             "rating less the score is worked out. Above zero, the resort rates its runs harder than the model does. That is the "
+             "reverse of the bias above. The intraclass correlation says which share of the misses of a model the runs of a "
+             "resort have in common. That is the resort's way of rating, or something about the resort that the predictors "
+             "miss, such as coarse heights or a resort that is only half mapped; the figure cannot tell these apart. About zero "
+             "means none, and one would mean that a model misses all runs of a resort by the same amount."),
             ("Fitted again on other runs", "How much do the results depend on which runs were used? Each candidate keeps its "
              "frozen settings and is fitted again on a part of the development runs only, then tested on the test runs of the "
-             "same kind. No setting is chosen again. If the figures stay close to those of the test, doubtful runs did not "
+             "same kind. No setting is chosen again. Beside each of these results the file has that of the frozen candidate on "
+             "the same runs (`fit` is `frozen`), from its saved predictions. If the two are close, doubtful runs did not "
              "decide the result. In the check with all ratings of OSM as classes the scale is longer, so its figures cannot be "
              "compared with the others. The last check fits on test runs as well, which is why it comes after their "
              "predictions were saved. A predictor that is the same for all runs of a part is left out of the fit."),
@@ -1033,7 +1043,7 @@ STEPS: tuple[Step, ...] = (
         reads=(("model/difficulty_model_data.csv", "the runs with their figures and ratings"),
                ("model/candidates.json", "the frozen candidates, and how far their test is"),
                ("model/feature_spec.json", "the predictors each candidate uses"),
-               ("model/development.json", "the fingerprints of the model files"),
+               ("model/development.json", "the fingerprints of the model files and of the out-of-fold predictions"),
                ("model/oof_predictions.csv", "the predictions for the development runs"),
                ("model/predictions_all_runs.csv", "the predictions for all other runs"),
                ("model/metrics.json", "the results of the test"),
@@ -1295,8 +1305,9 @@ PREDICTORS: dict[str, str] = {  # every predictor of model_config.BLOCKS -> what
     "max_grade_pct": "Steepest grade over any {elevation.GRADE_WINDOW_M} m of the run. In percent, from the elevation step.",
     "p90_grade_pct": "90% of the grades over {elevation.GRADE_WINDOW_M} m are no steeper than this. In percent, from the "
                      "elevation step.",
-    "avg_grade_pct": "Difference in height between the two ends of the run, over its length. In percent, from the elevation "
-                     "step.",
+    "avg_grade_pct": "Difference in height between the two ends of the run, over its length. The parts of a run that has "
+                     "several are stored in any order, so there it is what all parts drop less what they climb, over their "
+                     "length. In percent, from the elevation step.",
     # B, and the part of C that depends on a setting
     **steepness_texts(),
     # C: figures from the measured points
@@ -1830,6 +1841,8 @@ WORDS: dict[str, str] = {
                       "rating of each part.",
     "result:curves": "The points of the ROC and CAP curves, which show how well a model ranks the runs.",
     "result:paired": "The difference between every two candidates in each main measure, with its interval and p-values.",
+    "result:vs_baselines": "The difference of each candidate to the simple rules B1 and B2 in each main measure, with its "
+                           "interval.",
     "result:mcnemar": "How many runs only one of two candidates gets right, and whether that is more than chance.",
     "result:agreement": "How often two candidates give a run the same class.",
     "result:calibration": "Whether what a model calls likely happens as often as it says, at every step of the scale.",
@@ -1841,7 +1854,7 @@ WORDS: dict[str, str] = {
     "result:interpretation": "What the candidates go by: the weights of the first one, the importance of the predictors, the "
                              "effect of the most important ones, and contributions.",
     "result:group_bias": "Per resort, how much harder or easier it rates than the model does, and which share of all misses "
-                         "that is.",
+                         "the runs of a resort have in common.",
     "result:merge_check": "Whether the score tells the ratings apart that share a class.",
     "result:largest_group_effect": "The main measures with and without the largest group.",
     "result:score_only": "What the candidates say about runs without a rating, and how unlike the others these runs are.",
@@ -1851,6 +1864,7 @@ WORDS: dict[str, str] = {
     "result:config_hash": "The hash of the settings with which the results were worked out.",
     "result:rules_hash": "The hash of the settings and of the code.",
     "result:quick": "Whether this was a smoke test.",
+    "result:started": "When the script started.",
     "result:finished": "When the script finished.",
     # more names in the tables of the analyses than the dashboard has
     "segment:resort": "Every resort with enough test runs",
@@ -1881,7 +1895,8 @@ WORDS: dict[str, str] = {
     "doubt:very_short": "Shorter than {model_config.VERY_SHORT_M} m.",
     "doubt:flat": "Less than {model_config.FLAT_VERTICAL_M} m between its highest and its lowest point.",
     "doubt:overlaps_longer_run": "Lies along a longer run that has another name.",
-    "doubt:drawn_uphill": "The line does not end lower than it starts: it was drawn uphill.",
+    "doubt:drawn_uphill": "The line does not end lower than it starts, or its parts, if it has several, climb more than they "
+                          "drop: it was drawn uphill.",
     "doubt:steep_flag": "Has a grade over {elevation.STEEP_PCT}%.",
     "doubt:dem_coarse": "Some heights come from a coarse elevation model.",
     "doubt:mixed_sources": "The heights come from more than one elevation model.",
@@ -2051,19 +2066,19 @@ CHECKED: dict[str, str] = {
     "run_features.py": "1a6dbf1ca62173224634ada63b5412c8",
     "load_database.py": "61d1a269373ff6307dff4d75c90304c0",
     "feature_ids.py": "ff537a0fd852e303eff7c19d1bdbd0cf",
-    "build_dataset.py": "36c2755e18fe219ef05cfdf173a38a9b",
+    "build_dataset.py": "64adecb0090efea5b99e232df54ab006",
     "sample_features.py": "4e7af66ca2d5ae955227541a051a2394",
     "run_groups.py": "447c64418202264e1aedf08c66d4234a",
-    "clean_dataset.py": "7b0ec4a7f82c5b5bf13da993060e51d9",
-    "variable_analysis.py": "1f994c1faa8a16df36ab18502e9101ed",
-    "ordinal_models.py": "384a73e15ebd49e2ac51017ee0ad0d7c",
-    "train_models.py": "e19bdd5125d82d546d554330f856a890",
+    "clean_dataset.py": "0718ac9c996685f42523287548e4ebd6",
+    "variable_analysis.py": "f4ba1a55040f7ed96ae402e4c7d3fb98",
+    "ordinal_models.py": "554738ca1b06ea94787816ecf6cbe43b",
+    "train_models.py": "c8ca96f59d6aacb60bcf66e56a1f1e3f",
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
-    "evaluate_models.py": "90ea1b171b17a48e8f9d6494eba8f878",
-    "model_dashboard.py": "60d249c814ade73301247b01dec8f854",
-    "resort_viewer.py": "a46457982826be26a583d887b87eec92",
+    "evaluate_models.py": "81c72bcb8aafb7126a91ed1bea149dee",
+    "model_dashboard.py": "b33f443bf880657af9194ad1875f0dc1",
+    "resort_viewer.py": "45310784c21b7ce85b78813288b4d33a",
     "resort_shapes.py": "97efd5ff8e7850a483c9eeca858d1ddc",
     "resort_page.py": "522e268e477e764eda9124384406e985",
-    "model_config.py": "916a3c496b642b0ad3994ece49b7ae28",
-    "process_pages.py": "6000f5ea7698ad1a3a3a3462bbb227c9",
+    "model_config.py": "a375e60d8d07abdc895876edb788edcd",
+    "process_pages.py": "e36485a15e9a83e67e5cd96f019e75a8",
 }

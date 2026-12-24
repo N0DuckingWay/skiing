@@ -1139,7 +1139,7 @@ def main(argv: list[str] | None = None) -> None:
 
     # The test lock comes before everything else.
     frozen = read_json(folder / "candidates.json")
-    if problem := ev.freeze_problem(frozen, data_path, stored=True) or ev.training_problem(folder, frozen):
+    if problem := ev.freeze_problem(frozen, data_path, stored=True) or ev.training_problem(folder, frozen, stored=True):
         sys.exit(ev.refusal(problem, frozen, f"train_models.py{' --quick' if quick else ''}"))
     opened = tests_open(folder, frozen, data_path, quick)
 

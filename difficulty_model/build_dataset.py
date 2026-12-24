@@ -15,10 +15,12 @@ changed. Writes, under <data-dir>/model/:
                                measuring 14 million samples is most of the work
     run_sample_features.json   the elevation file and code they were made with
 
-Three run_features columns get another name here, because a predictor takes theirs: n_samples ->
+Four run_features columns get another name here, because a predictor takes theirs: n_samples ->
 n_coverage_samples (its own count of samples; n_slope_samples counts the slope samples),
 descent_m -> descent_drawn_m (in the direction the run is drawn; descent_m is in skiing
-direction) and gladed -> gladed_tag (the tag's value; gladed is 0 or 1).
+direction), avg_grade_pct -> avg_grade_drawn_pct (between the first point of a run's first part and
+the last point of its last one, in the order they are stored; avg_grade_pct does not depend on that
+order) and gladed -> gladed_tag (the tag's value; gladed is 0 or 1).
 
 feature_id is the run's permanent id, asked from the PostGIS database. Without the database the
 column is empty and a warning is logged; run again with --force to fill it later.
@@ -93,7 +95,7 @@ TAG_SOURCES = {
     "oneway": ("piste_oneway", "oneway"),
     "is_road": ("highway",),
 }
-RENAMED = {"n_samples": "n_coverage_samples", "descent_m": "descent_drawn_m",
+RENAMED = {"n_samples": "n_coverage_samples", "descent_m": "descent_drawn_m", "avg_grade_pct": "avg_grade_drawn_pct",
            "gladed": "gladed_tag"}      # run_features column -> its name in the dataset (see the module docstring)
 FIRST_COLUMNS = ["osm_key", "feature_id", "name", "resort", "group_id", "lat", "lon", "country", "map_link",
                  "difficulty_raw", "merged_ids", "merged_count", "label_conflict_values", "tag_keys", "lifecycle",
@@ -168,12 +170,17 @@ def derived_features(row: Mapping) -> dict:
     """Work out the predictors that combine a run's run_features columns.
 
     Args:
-        row: The run's run_features row, with that file's own column names.
+        row: The run's run_features row, with that file's own column names, and n_parts (NaN for a
+            run without samples).
 
     Returns:
         vertical_m; descent_m and ascent_share (climb as a share of climb plus descent, 0 when
         there is neither), both in skiing direction: the larger of the stored ascent and
-        descent is the descent, since they are swapped for a run drawn uphill;
+        descent is the descent, since they are swapped for a run drawn uphill; avg_grade_pct,
+        the stored value for a run of one part or without samples. For a run of several parts
+        that value depends on the order in which they are stored, so there it is the descent less
+        the climb, both in skiing direction, as a percentage of length_m: the length that the
+        stored value divides by too, but rounded to 0.1 m;
         forest_total_pct; northness and eastness of the main aspect (1 = faces that way, -1 =
         faces away, NaN without an aspect); dem_coarse (1 when some heights are from 10 m or
         30 m data).
@@ -184,6 +191,7 @@ def derived_features(row: Mapping) -> dict:
         "vertical_m": row["ele_max"] - row["ele_min"],
         "descent_m": descent,
         "ascent_share": ascent / (ascent + descent) if ascent + descent else 0.0,
+        "avg_grade_pct": 100 * (descent - ascent) / row["length_m"] if row["n_parts"] > 1 else row["avg_grade_pct"],
         "forest_total_pct": row["forest_inside_pct"] + row["forest_near_pct"],
         "northness": math.cos(aspect),
         "eastness": math.sin(aspect),
@@ -430,7 +438,8 @@ def build_table(lines: pd.DataFrame, features: pd.DataFrame, samples: pd.DataFra
         without any of its tags.
     """
     rows, points, untagged = [], [], dict.fromkeys(TAG_SOURCES, 0)
-    for run in lines.merge(features, on="osm_key", how="left").to_dict("records"):
+    known = lines.merge(features, on="osm_key", how="left").merge(samples[["osm_key", "n_parts"]], on="osm_key", how="left")
+    for run in known.to_dict("records"):
         shape = shape_features(run["geometry"], run["length_m"])
         points.append(shape.pop("points"))
         for predictor in TAG_SOURCES:
@@ -472,7 +481,7 @@ def self_checks(df: pd.DataFrame, n_runs: int) -> list[str]:
     fail(df["osm_key"].duplicated(), "a repeated osm_key")
     fail(df["aerialway"].notna(), "an aerialway value (a lift can't be a run)")
     fail(df["group_id"].isna(), "no group_id")
-    for c in df.columns[df.columns.str.endswith("_pct") & ~df.columns.str.endswith("_grade_pct")]:
+    for c in df.columns[df.columns.str.endswith("_pct") & ~df.columns.str.contains("_grade_")]:      # grades can exceed 100%
         fail((df[c] < -mc.SHARE_SLACK_PCT) | (df[c] > 100 + mc.SHARE_SLACK_PCT), f"{c} outside 0..100")
     off = []
     for c in elevation.BAND_COLUMNS:

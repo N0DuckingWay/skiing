@@ -248,9 +248,11 @@ def apply_rules(df: pd.DataFrame, geoms: gpd.GeoSeries) -> tuple[pd.DataFrame, l
     note("R20", level, "no main direction", "northness 0, eastness 0, aspect_spread 1")
 
     length = df["length_m"]
+    # The parts of a run are stored in any order, so for several parts drop_m and the flag uphill can compare the wrong ends.
+    uphill = (flagged("uphill") | (df["drop_m"] <= 0)).where(~(df["n_parts"] > 1), df["ascent_m"] > df["descent_drawn_m"])
     flags = {
         "very_short": length < mc.VERY_SHORT_M, "flat": df["vertical_m"] < mc.FLAT_VERTICAL_M,
-        "overlaps_longer_run": overlaps, "drawn_uphill": flagged("uphill") | (df["drop_m"] <= 0), "steep_flag": flagged("steep"),
+        "overlaps_longer_run": overlaps, "drawn_uphill": uphill, "steep_flag": flagged("steep"),
         "dem_coarse": flagged("coarse"), "mixed_sources": flagged("mixed_sources"), "label_conflict": conflict,
         "short": (length >= mc.VERY_SHORT_M) & (length < mc.SHORT_M), "very_long": length > mc.VERY_LONG_M,
         "closed_loop": df["sinuosity"].isna(), "aspect_missing": level}     # is_road is in the dataset already

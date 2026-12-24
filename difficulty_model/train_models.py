@@ -575,10 +575,11 @@ def candidates_md5(candidates: list[dict], spec: dict, config_hash: str, data_si
 
 
 def check_lock(path: Path, refreeze: bool, rules_changed_only: bool) -> None:
-    """Stop when the test sets were opened with the candidates that training would replace.
+    """Stop when the test sets were ever opened, with the present candidates or with earlier ones.
 
-    Call it before anything is written. It returns when there is nothing to protect: no file, no
-    opening in it, or refreeze.
+    What a look showed can guide every later choice, so a refreeze doesn't lift the lock. Call it before
+    anything is written. It returns when there is nothing to protect: no file, no opening in it, or
+    refreeze.
 
     Args:
         path: candidates.json.
@@ -1633,11 +1634,17 @@ def covariate_shift(spec: dict, data: pd.DataFrame, score_only: pd.DataFrame, pa
     Returns:
         The AUC of XGBoost models that tell the two apart, each asked about groups it was not fitted on: 0.5
         when they look the same, 1 when they are never mistaken. Above MAX_SHIFT_AUC the warning applies.
+        NaN, with a warning in the log, when a fold has no run without a rating to fit on: there are none, or
+        all of them are in the groups that this fold holds out.
     """
     runs = pd.concat([part[[*spec["tree"]["columns"], "group_id"]] for part in (data, score_only)], ignore_index=True)
-    unrated = np.repeat([0, 1], [len(data), len(score_only)])
-    proba, _ = cv_predict(om.build_model("F4", params, spec), runs, unrated, runs["group_id"],
-                          fold_numbers(runs["group_id"], mc.SEED), label="the model that tells unrated runs from rated ones")
+    unrated, folds = np.repeat([0, 1], [len(data), len(score_only)]), fold_numbers(runs["group_id"], mc.SEED)
+    if not all(unrated[folds != fold].any() for fold in np.unique(folds)):
+        log.warning("the runs without a rating (%d) are none or all in one fold, so nothing can tell whether they look different",
+                    len(score_only))
+        return math.nan
+    proba, _ = cv_predict(om.build_model("F4", params, spec), runs, unrated, runs["group_id"], folds,
+                          label="the model that tells unrated runs from rated ones")
     return (mm.gini(unrated, proba[:, 1]) + 1) / 2
 
 
@@ -1814,6 +1821,19 @@ def model_md5(folder: Path) -> dict[str, str]:
     return build_dataset.code_md5(*(folder / model_file(name) for name in MODEL_NAMES))
 
 
+def oof_md5(folder: Path) -> str:
+    """Take the md5 of oof_predictions.csv, to tell later whether it is still that of its training.
+
+    Args:
+        folder: The model folder.
+
+    Returns:
+        The md5 of the file.
+    """
+    [md5] = build_dataset.code_md5(folder / "oof_predictions.csv").values()
+    return md5
+
+
 def is_current(folder: Path, inputs: dict, rules_md5: str) -> bool:
     """Tell whether the results of an earlier run still hold.
 
@@ -1824,8 +1844,8 @@ def is_current(folder: Path, inputs: dict, rules_md5: str) -> bool:
 
     Returns:
         True when every result file is there, development.json was made from these inputs with these
-        rules, and candidates.json and the model files are those that belong to it. That last part is not so
-        after a run that was stopped while it wrote its files.
+        rules, and candidates.json, the model files and oof_predictions.csv are those that belong to it. That
+        last part is not so after a run that was stopped while it wrote its files.
     """
     files = [*(f"{name}.csv" for name in (*SELECTION_TABLES, "cv_results", "oof_predictions")),
              *(f"{name}.json" for name in (*SELECTION_DICTS, "feature_spec")), *map(model_file, MODEL_NAMES)]
@@ -1833,7 +1853,7 @@ def is_current(folder: Path, inputs: dict, rules_md5: str) -> bool:
     return (all((folder / name).exists() for name in files) and development.get("inputs") == inputs
             and development.get("rules_hash") == rules_md5 and "candidates_md5" in frozen
             and development.get("candidates_md5") == frozen["candidates_md5"]
-            and development.get("model_md5") == model_md5(folder))
+            and (development.get("model_md5"), development.get("oof_md5")) == (model_md5(folder), oof_md5(folder)))
 
 
 def self_checks(results: dict, data: pd.DataFrame) -> list[str]:
@@ -1869,8 +1889,9 @@ def write_results(results: dict, development: dict, folder: Path) -> None:
 
     Args:
         results: What develop returned.
-        development: The content of development.json, but for model_md5. That is added here, from the model
-            files as they were written, so that evaluate_models.py can tell whether they are still the same.
+        development: The content of development.json, but for model_md5 and oof_md5. These are added here,
+            from the model files and oof_predictions.csv as they were written, so that evaluate_models.py can
+            tell whether they are still the same.
         folder: The model folder. It is made if it is not there.
     """
     write_selection(results["spec"], results["tables"], folder)
@@ -1883,7 +1904,7 @@ def write_results(results: dict, development: dict, folder: Path) -> None:
         path.parent.mkdir(exist_ok=True)
         joblib.dump(saved, tmp_path(path))
         finish(tmp_path(path), path)
-    write_json(folder / "development.json", development | {"model_md5": model_md5(folder)})
+    write_json(folder / "development.json", development | {"model_md5": model_md5(folder), "oof_md5": oof_md5(folder)})
 
 
 def print_summary(development: dict, candidates: list[dict]) -> None:

@@ -104,7 +104,7 @@ def test_lifecycle_tags(tags, expected):
 def test_derived_features_do_not_depend_on_drawing_direction():
     down = {"drop_m": 120.0, "ascent_m": 4.0, "descent_m": 124.0, "ele_min": 2000.0, "ele_max": 2120.0,
             "forest_inside_pct": 60.0, "forest_near_pct": 25.0, "aspect_main_deg": 90.0,
-            "elevation_flags": "steep;coarse"}
+            "elevation_flags": "steep;coarse", "avg_grade_pct": 24.0, "length_m": 500.0, "n_parts": 1}
     up = down | {"drop_m": -120.0, "ascent_m": 124.0, "descent_m": 4.0}
     a, b = bd.derived_features(down), bd.derived_features(up)
     assert a == b and a["descent_m"] == 124 and a["ascent_share"] == pytest.approx(4 / 128) and a["vertical_m"] == 120
@@ -114,6 +114,20 @@ def test_derived_features_do_not_depend_on_drawing_direction():
 
     level = bd.derived_features(down | {"aspect_main_deg": math.nan, "elevation_flags": math.nan})
     assert math.isnan(level["northness"]) and math.isnan(level["eastness"]) and level["dem_coarse"] == 0
+
+
+def test_average_grade_does_not_depend_on_the_order_of_the_parts():
+    """Two parts that lead down, 90 m and 30 m. The stored grade goes from the first point of one to the last of the other."""
+    run = {"ele_min": 2000.0, "ele_max": 2120.0, "forest_inside_pct": 0.0, "forest_near_pct": 0.0, "aspect_main_deg": 90.0,
+           "elevation_flags": None, "ascent_m": 2.0, "descent_m": 122.0, "length_m": 600.0}
+    in_order, swapped = run | {"avg_grade_pct": 20.0, "drop_m": 120.0}, run | {"avg_grade_pct": 1.7, "drop_m": -10.0}
+    for stored in (in_order, swapped):
+        assert bd.derived_features(stored | {"n_parts": 2})["avg_grade_pct"] == pytest.approx(20)     # (122 - 2) / 600
+        for one in (1, math.nan):                               # one part, or no samples: as stored
+            assert bd.derived_features(stored | {"n_parts": one})["avg_grade_pct"] == stored["avg_grade_pct"]
+    # Drawn uphill, all of it: the same grade.
+    uphill = swapped | {"n_parts": 2, "ascent_m": 122.0, "descent_m": 2.0}
+    assert bd.derived_features(uphill)["avg_grade_pct"] == pytest.approx(20)
 
 
 def test_shape_features_sinuosity():
@@ -205,7 +219,7 @@ def test_mismatched_manifests_are_refused():
 def checked_frame(n):
     """A frame of n runs that passes every self-check."""
     df = pd.DataFrame({"osm_key": [f"w{i}" for i in range(n)], "group_id": "g0", "aerialway": None,
-                       "forest_total_pct": 100.0, "max_grade_pct": 250.0})
+                       "forest_total_pct": 100.0, "max_grade_pct": 250.0, "avg_grade_pct": 120.0, "avg_grade_drawn_pct": 120.0})
     return df.assign(**{c: 12.5 for c in BAND_COLUMNS}, **{f"chk_{c}": 12.52 for c in BAND_COLUMNS})
 
 
@@ -366,6 +380,9 @@ def test_build_writes_one_row_per_run_line(data_dir):
     assert df["n_coverage_samples"].tolist() == [50] * 3 and df["n_slope_samples"].tolist() == [21, 21, 6]
     assert df["descent_m"].tolist() == [80] * 3 and df["descent_drawn_m"].tolist() == [2] * 3
     assert df["n_parts"].tolist() == [1, 2, 1] and df.loc["w3", "slope_p50_deg"] == 22
+    # The stored average grade is kept; for the run of two parts the predictor comes from its descent and climb.
+    assert df["avg_grade_drawn_pct"].tolist() == [1] * 3 and df["avg_grade_pct"].tolist()[::2] == [1, 1]
+    assert df.loc["w2", "avg_grade_pct"] == pytest.approx(100 * (80 - 2) / df.loc["w2", "length_m"])
 
 
 def test_build_has_every_candidate_predictor_and_no_check_columns(data_dir):

@@ -47,7 +47,7 @@ DEVELOPMENT_KEYS = {
     "leaderboard", "pair_diff", "gates", "block_ablation", "permutation_importance", "transforms", "proportional_odds",
     "coefficient_stability", "selection_stability", "learning_curves", "calibration", "in_resort_cv", "covariate_shift_auc",
     "train_metrics", "converged", "recommended", "splits", "versions", "rules_hash", "script_md5", "inputs",
-    "model_md5"}        # what development.json must hold
+    "model_md5", "oof_md5"}         # what development.json must hold
 
 
 @pytest.fixture(scope="module")
@@ -955,6 +955,7 @@ def open_once(path):
 
 
 def test_lock_refuses_then_refreeze_keeps_the_history(frozen):
+    """The lock holds as well after a refreeze, although nobody has tested the new candidates yet."""
     data, p = frozen
     first = json.loads(p.read_text())
     open_once(p)
@@ -968,6 +969,11 @@ def test_lock_refuses_then_refreeze_keeps_the_history(frozen):
     tm.freeze(CANDS[::-1], SPEC, p, data, refreeze=True)
     f = json.loads(p.read_text())
     assert len(f["openings"]) == 1 and len(f["refreezes"]) == 2 and f["candidates"] == CANDS[::-1]
+    assert f["openings"][0]["candidates_md5"] != f["candidates_md5"]
+    with pytest.raises(SystemExit, match="test set has been opened"):
+        tm.check_lock(p, refreeze=False, rules_changed_only=False)
+    with pytest.raises(SystemExit, match="test set has been opened"):
+        tm.freeze(CANDS, SPEC, p, data)
 
 
 def test_lock_stops_quietly_when_only_the_script_changed(frozen, caplog):
@@ -1246,7 +1252,8 @@ def test_finalists_are_scored_on_the_final_repeats_and_keep_the_predictions(dev,
 @pytest.fixture
 def short_search(monkeypatch, spec):
     """Leave out stages 1 to 5, and try two settings of F4 only."""
-    monkeypatch.setattr(tm, "build_feature_spec", lambda data, jobs, quick: (spec, {}))
+    no_tables = dict.fromkeys(tm.DEVELOPMENT_TABLES, pd.DataFrame())
+    monkeypatch.setattr(tm, "build_feature_spec", lambda data, jobs, quick: (spec, no_tables))
     monkeypatch.setattr(mc, "SEARCH_BUDGETS", {"F4": 2})
     monkeypatch.setitem(mc.SEARCH_SPACES, "F4", {"max_depth": [2], "min_child_weight": [1, 5], "reg_lambda": [1], "gamma": [0],
                                                  "n_estimators": [5]})
@@ -1328,6 +1335,49 @@ def test_training_stops_after_stage_7_when_a_baseline_failed(dev, short_search, 
         tm.develop(dev, dev[:0], jobs=2, quick=False)
     assert all(text in stopped.value.code for text in ("B1", "repeat 3, fold 3", "no luck")) and "B2" not in stopped.value.code
     assert "stage 7" in caplog.text and "stage 8" not in caplog.text
+
+
+def test_the_two_final_repeats_are_used_where_they_should_be(dev, model_frame, short_search, monkeypatch):
+    """Stages 6 to 12 with repeats 2 and 3, as in a full run. A quick run has one repeat, so it can't mix them up."""
+    grow = {"max_depth": [2], "min_child_weight": [1, 5], "reg_lambda": [1], "gamma": [0], "learning_rate": [0.3],
+            "n_estimators": [60], "early_stopping_rounds": [5]}
+    monkeypatch.setattr(mc, "SEARCH_BUDGETS", {"F4": 2, "F5": 2})
+    for family in ("F4", "F5"):
+        monkeypatch.setitem(mc.SEARCH_SPACES, family, grow)
+    monkeypatch.setattr(mc, "LEARNING_SHARES", (0.5, 1))
+    assert mc.FINAL_REPEATS == (2, 3)
+    found = tm.develop(dev, model_frame[model_frame["status"] == "score_only"], jobs=4, quick=False)
+
+    y, final, spec = dev["y"].to_numpy(), found["cv_results"].query("stage == 'final'"), found["spec"]
+    development = json.loads(json.dumps(found["development"], allow_nan=False))
+    curves = pd.DataFrame(development["learning_curves"]).set_index(["slot", "share"])
+    count_matters = False
+    for candidate in found["candidates"]:
+        name, own = f"candidate_{candidate['slot']}", tm.setting_name(candidate["family"], candidate["params"])
+        rows = {repeat: final[(final["setting_id"] == own) & (final["repeat"] == repeat)] for repeat in (2, 3)}
+        assert [len(r) for r in rows.values()] == [5, 5] and rows[2]["rps"].tolist() != rows[3]["rps"].tolist()
+
+        # The out-of-fold predictions are those that were scored on repeat 2.
+        raw = found["oof"].loc[found["oof"]["model"] == name, [f"raw_p{k}" for k in range(4)]].to_numpy()
+        by_fold = [mm.rps(y[held_out], raw[held_out]) for held_out in ((dev["cv_fold_r2"] == k).to_numpy() for k in range(5))]
+        assert by_fold == pytest.approx(rows[2].sort_values("fold")["rps"].tolist())
+
+        # The temperature is judged on the folds from which these predictions come.
+        facts = {repeat: tm.plain(tm.calibrate(raw, y, dev[f"cv_fold_r{repeat}"].to_numpy())[1]) for repeat in (2, 3)}
+        assert development["calibration"][name] == facts[2] != facts[3]
+
+        # The learning curves too, with the whole set as it was scored in stage 7.
+        assert curves.loc[(candidate["slot"], 1), "rps"] == pytest.approx(rows[2]["rps"].mean())
+        half = {repeat: tm.learning_curves([candidate], spec, dev, final, repeat, (0.5,), jobs=2)["rps"][0] for repeat in (2, 3)}
+        assert curves.loc[(candidate["slot"], 0.5), "rps"] == pytest.approx(half[2]) and half[2] != pytest.approx(half[3])
+
+        # The number of trees is the median over the folds of both repeats.
+        if candidate["n_trees"]:
+            best = {repeat: np.array(r["best_iteration"].tolist()) + 1 for repeat, r in rows.items()}
+            both, first = (np.rint(np.median(trees, axis=0)).tolist() for trees in (np.concatenate([best[2], best[3]]), best[2]))
+            assert candidate["n_trees"] == both
+            count_matters |= both != first
+    assert count_matters                        # or the last check could not tell one repeat from two
 
 
 # ---------------------------------------------------------------- the assumption of F1 (stage 8)
@@ -1490,6 +1540,16 @@ def test_covariate_shift_tells_whether_the_unrated_runs_look_different(dev, spec
     assert tm.covariate_shift(spec, dev[~same], longer, FEW_TREES) > 0.95
 
 
+def test_covariate_shift_is_missing_when_a_fold_has_no_unrated_run_to_fit_on(dev, spec, caplog):
+    """No unrated run at all, or all of them in one group: the fold with that group is then fitted on rated runs only."""
+    one_group = dev["group_id"] == dev["group_id"].iloc[0]
+    for score_only in (dev[:0], dev[one_group].assign(y=np.nan)):
+        caplog.clear()
+        assert math.isnan(tm.covariate_shift(spec, dev[~one_group], score_only, FEW_TREES))
+        [warning] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert "without a rating" in warning
+
+
 def test_gates_label_what_failed():
     rps = {"F1": 0.100, "F4": 0.080, "F5": 0.0952, "B1": 0.101}
     board_ = board(rps, accuracy=[0.6, 0.76, 0.75, 0.59], ar=[.7, .8, .8, .69], train_ar=[.71, .95, .85, .69],
@@ -1641,6 +1701,11 @@ def test_development_json_holds_the_md5_of_every_model_file(quick_model_dir):
     assert development["model_md5"] == {name: hashlib.md5((q / "models" / name).read_bytes()).hexdigest() for name in MODEL_FILES}
 
 
+def test_development_json_holds_the_md5_of_the_out_of_fold_predictions(quick_model_dir):
+    q = quick_model_dir / "model" / "quick"
+    assert read_results(q)[0]["oof_md5"] == hashlib.md5((q / "oof_predictions.csv").read_bytes()).hexdigest()
+
+
 def test_development_figures_are_complete(quick_model_dir):
     development, frozen = read_results(quick_model_dir / "model" / "quick")
     leaders = pd.DataFrame(development["leaderboard"]).set_index("family")
@@ -1729,8 +1794,8 @@ def test_report_prints_the_stored_summary(finished, no_training, capsys):
         assert check["gate"] in text
 
 
-@pytest.mark.parametrize("change", ["data", "cleaning", "code", "force", "missing model", "other model", "missing candidates",
-                                    "other candidates"])
+@pytest.mark.parametrize("change", ["data", "cleaning", "code", "force", "missing model", "other model", "other predictions",
+                                    "missing candidates", "other candidates"])
 def test_main_trains_when_something_changed(finished, no_training, change):
     model = finished / "model"
     if change == "data":
@@ -1743,6 +1808,8 @@ def test_main_trains_when_something_changed(finished, no_training, change):
         (model / "models" / "candidate_2.joblib").unlink()
     elif change == "other model":               # evaluate_models.py refuses such a file and says to train again
         shutil.copy(model / "models" / "candidate_2.joblib", model / "models" / "candidate_1.joblib")
+    elif change == "other predictions":         # and such a file of out-of-fold predictions too
+        pd.read_csv(model / "oof_predictions.csv")[:-1].to_csv(model / "oof_predictions.csv", index=False)
     elif change == "missing candidates":
         (model / "candidates.json").unlink()
     elif change == "other candidates":          # a run that stopped between development.json and the freeze
@@ -1814,7 +1881,7 @@ def results(quick_model_dir):
     q = quick_model_dir / "model" / "quick"
     development, frozen = read_results(q)
     kept = set(development) - {"splits", "versions", "rules_hash", "rules", "script_md5", "inputs", "candidates_md5", "quick",
-                               "started", "finished", "model_md5"}
+                               "started", "finished", "model_md5", "oof_md5"}
     tables = {name: pd.read_csv(q / f"{name}.csv", index_col=0 if name == "correlation" else None)
               for name in ("variable_analysis", "correlation", "selection_log")}
     return {"spec": json.loads((q / "feature_spec.json").read_text()), "cv_results": pd.read_csv(q / "cv_results.csv"),

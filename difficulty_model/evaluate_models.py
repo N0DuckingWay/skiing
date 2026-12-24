@@ -34,16 +34,17 @@ Typical usage example:
     python difficulty_model/evaluate_models.py --data-dir "/path/to/osm_data/data" --final-test
 
 Without --final-test nothing is scored: the script says whether the results are up to date, and what
---final-test would do. It stops when the data or the models are not those that were frozen, and until
-the predictions are saved also when the settings (model_config.py) are not. After that a setting may
-change, and the results are worked out with the present ones, whose config_hash is noted in
-metrics.json. But a few settings reach the predictions too, such as LOGIT_CLIP, which is used when a
-temperature is applied. So the script compares the saved predictions with what all six models give the
-test runs now (all_runs_checks), and stops when they differ. After a change of the settings the
-candidates are not fitted again, so sensitivity.csv is empty: a refit with other settings would say
-nothing about them. With --force the results are worked out again although they are up to date, also
-without opening the test sets again. --report prints the stored results and writes nothing. --quick shows
-that everything works, with the results of train_models.py --quick in <data-dir>/model/quick/: it
+--final-test would do. It stops when the data, the models or the out-of-fold predictions are not those
+of the training that was frozen, and until the predictions are saved also when the settings
+(model_config.py) or the code of the models (a module that train_models.py lists in code_md5) are not.
+After that a setting may change, and the results are worked out with the present ones, whose
+config_hash is noted in metrics.json. But a few settings reach the predictions too, such as LOGIT_CLIP,
+which is used when a temperature is applied. So the script compares the saved predictions with what all
+six models give the test runs now (all_runs_checks), and stops when they differ. After a change of the
+settings the candidates are not fitted again, so sensitivity.csv is empty: a refit with other settings
+would say nothing about them. With --force the results are worked out again although they are up to date,
+also without opening the test sets again. --report prints the stored results and writes nothing. --quick
+shows that everything works, with the results of train_models.py --quick in <data-dir>/model/quick/: it
 pretends to test on development runs that were left out there (quick_standins), and never uses the real
 test sets. Its results mean nothing.
 """
@@ -56,6 +57,7 @@ import itertools
 import json
 import math
 import sys
+from collections.abc import Collection
 from pathlib import Path
 
 import joblib
@@ -91,6 +93,7 @@ from elevation import file_signature  # noqa: E402
 from merge_features import write_csv  # noqa: E402
 
 CANDIDATES = tuple(name for name in tm.MODEL_NAMES if name not in tm.BASELINES)     # the candidates, as every table calls them
+SIMPLE_RULES = ("B1", "B2")             # the baselines that look at the run, which a candidate must beat to be worth its trouble
 PROBA = [f"p{k}" for k in range(len(mc.CLASS_NAMES))]           # columns of the probabilities to use
 RAW_PROBA = [f"raw_{name}" for name in PROBA]                   # columns of those before the temperature
 PREDICTIONS_NAME = "test_predictions.csv"                       # the predictions of the test runs, written first
@@ -98,7 +101,7 @@ ERRORS_NAME = "difficulty_model_errors"                         # the list of th
 RESULT_NAMES = (PREDICTIONS_NAME, "predictions_all_runs.csv", "bootstrap.csv", "segments.csv", "sensitivity.csv",
                 f"{ERRORS_NAME}.csv", f"{ERRORS_NAME}.html")    # every file this script writes before metrics.json
 SEGMENT_FIGURES = ("accuracy", "ar", "rps", "rmse_score", "bias")           # what segments.csv tells about each kind of run
-SENSITIVITY_COLUMNS = ["check", "test_set", "left_out", "model", "family", "n_train", "n_test", *mm.HEADLINE_METRICS,
+SENSITIVITY_COLUMNS = ["check", "fit", "test_set", "left_out", "model", "family", "n_train", "n_test", *mm.HEADLINE_METRICS,
                        "constant_predictors", "note"]                       # columns of sensitivity.csv (see sensitivity)
 XGBOOST_SETTING_ERRORS = ("Invalid Parameter format", "could not be parsed",
                           "Invalid type for:")              # what XGBoost says of a setting of the wrong kind
@@ -111,15 +114,19 @@ NOTES = {  # what a reader of metrics.json must know about some figures
                "comparison to go by is paired, which draws whole groups.",
     "paired": "The models were chosen by their RPS, so its three comparisons are the ones that count. Those of the other "
               "metrics are descriptive. p_holm is corrected for the three pairs of candidates, within each metric and test set.",
+    "vs_baselines": "The intervals are not corrected for the number of comparisons. They are about the test runs. The gate of "
+                    f"the training, that a candidate must beat the slope rule B1 by more than {mc.GATE_SE} standard errors, was "
+                    "a figure of the cross-validation on the development runs.",
     "secondary": "interpretation, group_bias, merge_check, largest_group_effect and psi.predictors are about the out-of-resort "
                  "test set only.",
     "stability": "train is measured on the runs a model was fitted on, so it is too good. A PSI under 0.10 is stable, over 0.25 "
                  "shifted.",
     "group_bias": "mean_residual is the rating less the score: above 0, the resort rates its runs harder than the model. The "
                   "bias in segments.csv is the other way round, the score less the rating.",
-    "sensitivity": "Each row fits a frozen configuration again on the runs that qualify; no setting is chosen again. six_level "
-                   "has six classes, so its figures are on another scale than all others. leave_band_out also fits on test "
-                   "runs, after the predictions of the candidates themselves were saved.",
+    "sensitivity": "Each refit fits a frozen configuration again on the runs that qualify; no setting is chosen again. For each "
+                   "one sensitivity.csv also has the frozen candidate measured on the same runs (fit is frozen), from its stored "
+                   "predictions. The refit of six_level has six classes, so its figures are on another scale than all others. "
+                   "leave_band_out also fits on test runs, after the predictions of the candidates themselves were saved.",
 }
 NO_REFITS = ("The refits of sensitivity.csv are left out: model_config.py changed since the candidates were frozen, and a refit "
              "with other settings would say nothing about them.")           # replaces the note on sensitivity then
@@ -165,19 +172,24 @@ def freeze_problem(frozen: dict, data_path: Path, stored: bool) -> str:
             + (" (the file, or the list of predictors in model_config.py)" if changed else ""))
 
 
-def training_problem(folder: Path, frozen: dict) -> str:
-    """Find out whether the files of the model folder come from different trainings.
+def training_problem(folder: Path, frozen: dict, stored: bool) -> str:
+    """Find out whether the files of the model folder come from different trainings, or from other code.
 
-    That happens when a training stopped while it wrote its files, or when a file was edited or replaced.
-    It must be known before the test sets are opened, because a look at them can't be taken back.
+    The first happens when a training stopped while it wrote its files, or when a file was edited or
+    replaced. Both must be known before the test sets are opened, because a look at them can't be taken
+    back: results that need another training would then need another look too.
 
     Args:
         folder: The model folder, with the files of all models.
         frozen: The content of candidates.json.
+        stored: Whether the predictions of the test runs are saved, or no run will be scored anyway. Other
+            code is no problem here then: all_runs_checks finds out whether it changes what the models predict.
 
     Returns:
-        What is wrong, or "" if candidates.json, feature_spec.json, development.json and the model files
-        (by their md5 in development.json) belong together.
+        What is wrong, or "" if candidates.json, feature_spec.json, development.json, the model files and
+        oof_predictions.csv (these by their md5 in development.json) belong together and, unless stored, the
+        modules that a training depends on (code_md5 of train_models.rules) are as they were then. An edit
+        of train_models.py alone is no problem, as in train_models.check_lock.
     """
     spec, development = (read_json(folder / name) for name in ("feature_spec.json", "development.json"))
     md5 = tm.candidates_md5(frozen["candidates"], spec, frozen["config_hash"], frozen["data_signature"])
@@ -185,7 +197,13 @@ def training_problem(folder: Path, frozen: dict) -> str:
         return f"the files in {folder} are not all from the training that froze the candidates"
     if development.get("model_md5") != tm.model_md5(folder):
         return "the model files are not those of this training"
-    return ""
+    if development.get("oof_md5") != tm.oof_md5(folder):
+        return "oof_predictions.csv is not that of this training"
+    if stored:
+        return ""
+    then, now = development["rules"]["code_md5"], tm.rules()["code_md5"]
+    changed = sorted(name for name in then | now if then.get(name) != now.get(name))
+    return f"the code changed since the models were trained ({', '.join(changed)})" if changed else ""
 
 
 def refusal(problem: str, frozen: dict, training: str = "train_models.py") -> str:
@@ -363,11 +381,34 @@ def all_runs_predictions(frame: pd.DataFrame, models: dict[str, dict], oof: pd.D
 
 # ---------------------------------------------------------------- comparing models, and the test sets
 
-def paired_differences(bootstrap: pd.DataFrame, metrics: list[str]) -> pd.DataFrame:
-    """Compare every two models over the same bootstrap draws.
+def draw_differences(bootstrap: pd.DataFrame, pairs: Collection[tuple[str, str]],
+                     metrics: list[str]) -> list[tuple[dict, pd.Series]]:
+    """Take the difference between two models within each bootstrap draw.
 
     Which groups are drawn moves the metrics of all models up or down together. The difference within
     each draw leaves that out.
+
+    Args:
+        bootstrap: The draws of one test set (model_metrics.group_bootstrap).
+        pairs: The models to compare, two by two.
+        metrics: The metrics to compare them by.
+
+    Returns:
+        One (facts, differences) tuple per metric and pair. facts has a, b, metric, mean_diff (metric of a
+        less that of b, mean over the draws), low and high (its 95% interval). Draws in which the metric of
+        either is missing are skipped; if that is all of them, the figures are missing too.
+    """
+    by_model = {name: own.set_index("draw")[metrics] for name, own in bootstrap.groupby("model")}
+    found = []
+    for metric, (a, b) in itertools.product(metrics, pairs):
+        diffs = (by_model[a][metric] - by_model[b][metric]).dropna()
+        low, high = (diffs.quantile(p / 100) for p in mc.INTERVAL_PERCENTILES)
+        found.append(({"a": a, "b": b, "metric": metric, "mean_diff": diffs.mean(), "low": low, "high": high}, diffs))
+    return found
+
+
+def paired_differences(bootstrap: pd.DataFrame, metrics: list[str]) -> pd.DataFrame:
+    """Compare every two models over the same bootstrap draws.
 
     The models were chosen by their RPS, so its comparisons are the ones that count; those of the other
     metrics are descriptive. That is why Holm's correction is made within each metric: the others (of which
@@ -378,26 +419,36 @@ def paired_differences(bootstrap: pd.DataFrame, metrics: list[str]) -> pd.DataFr
         metrics: The metrics to compare them by.
 
     Returns:
-        One row per metric and pair of models: a, b, metric, mean_diff (metric of a less that of b, mean
-        over the draws), low and high (its 95% interval), p_value (two-sided: twice the share of the
-        draws in which the difference is 0 or has the rarer sign, counting one more draw than there
-        are, so it is never 0), p_holm (the same after Holm's correction for the number of pairs, within
-        the metric) and distinguishable (whether the interval leaves out 0). Draws in which a metric is
-        missing are skipped; if that is all of them, the figures are missing too.
+        One row per metric and pair of models: the facts of draw_differences, p_value (two-sided: twice the
+        share of the draws in which the difference is 0 or has the rarer sign, counting one more draw than
+        there are, so it is never 0), p_holm (the same after Holm's correction for the number of pairs,
+        within the metric) and distinguishable (whether the interval leaves out 0).
     """
-    by_model = {name: own.set_index("draw")[metrics] for name, own in bootstrap.groupby("model", sort=False)}
-    rows = []
-    for metric, (a, b) in itertools.product(metrics, itertools.combinations(by_model, 2)):
-        diffs = (by_model[a][metric] - by_model[b][metric]).dropna()
-        low, high = (diffs.quantile(p / 100) for p in mc.INTERVAL_PERCENTILES)
+    rows, pairs = [], list(itertools.combinations(bootstrap["model"].unique(), 2))
+    for facts, diffs in draw_differences(bootstrap, pairs, metrics):
         rarer = min((diffs <= 0).sum(), (diffs >= 0).sum())
-        rows.append({"a": a, "b": b, "metric": metric, "mean_diff": diffs.mean(), "low": low, "high": high,
-                     "p_value": min(1.0, 2 * (rarer + 1) / (len(diffs) + 1)) if len(diffs) else math.nan,
-                     "p_holm": math.nan, "distinguishable": bool(low > 0 or high < 0)})
+        rows.append(facts | {"p_value": min(1.0, 2 * (rarer + 1) / (len(diffs) + 1)) if len(diffs) else math.nan,
+                             "p_holm": math.nan, "distinguishable": bool(facts["low"] > 0 or facts["high"] < 0)})
     table = pd.DataFrame(rows)
     for _, p_values in table["p_value"].dropna().groupby(table["metric"]):
         table.loc[p_values.index, "p_holm"] = multipletests(p_values, method="holm")[1]
     return table
+
+
+def baseline_differences(bootstrap: pd.DataFrame, metrics: list[str]) -> pd.DataFrame:
+    """Compare every candidate with the simple rules B1 and B2 over the same bootstrap draws.
+
+    They stand apart from paired_differences, whose correction is for the three pairs of candidates.
+
+    Args:
+        bootstrap: The draws of one test set (model_metrics.group_bootstrap), for the candidates and baselines.
+        metrics: The metrics to compare them by.
+
+    Returns:
+        One row per metric, candidate (a) and rule (b), with the facts of draw_differences.
+    """
+    pairs = list(itertools.product(CANDIDATES, SIMPLE_RULES))
+    return pd.DataFrame([facts for facts, _ in draw_differences(bootstrap, pairs, metrics)])
 
 
 def in_vs_out(bootstrap: pd.DataFrame, overall: dict[str, dict]) -> dict[str, dict]:
@@ -584,6 +635,7 @@ def evaluate_set(rows: pd.DataFrame, draws: int, seed: int) -> tuple[dict, pd.Da
         "deciles": {name: decile_facts(y, p) for name, p in proba.items()},
         "curves": {name: curve_points(y, p) for name, p in proba.items()},
         "paired": tm.records(pairs),
+        "vs_baselines": tm.records(baseline_differences(bootstrap, list(mm.HEADLINE_METRICS))),
         "mcnemar": mcnemar_tests(y, candidates),
         "agreement": agreement(candidates),
         "calibration": {name: {"scaled": calibration_facts(y, p), "raw": calibration_facts(y, raw[name])}
@@ -607,6 +659,7 @@ def evaluate(predictions: pd.DataFrame, draws: int, jobs: int) -> tuple[dict, pd
           intervals: the 95% interval of each headline metric of each model.
           per_class, confusion, deciles, curves: tables and curves of each model.
           paired: the differences between the candidates (paired_differences).
+          vs_baselines: those of each candidate to B1 and B2 (baseline_differences).
           mcnemar, agreement: how often the candidates are right, and say the same.
           calibration: of each model, with its temperature (scaled) and without (raw).
           in_vs_out: per model and headline metric, not by test set.
@@ -805,7 +858,9 @@ def group_bias(df: pd.DataFrame, score: np.ndarray) -> pd.DataFrame:
     Returns:
         One row per resort (unit, see resort_names), those that rate easiest first: group_id, n (runs) and mean_residual (mean
         of rating less score: above 0, the resort rates its runs harder than the model). attrs["icc"] is the
-        intraclass_correlation of the residuals: the share of the model's misses that is a habit of the resort.
+        intraclass_correlation of the residuals: the share of the model's misses that the runs of a resort have in common. That
+        is the resort's way of rating, or something about the resort that the predictors miss, such as coarse heights or a
+        resort of which only half is mapped. The figure can't tell these apart.
     """
     runs = pd.DataFrame({"unit": resort_names(df).to_numpy(), "group_id": df["group_id"].to_numpy(),
                          "residual": df["y"].to_numpy() - score})
@@ -1207,8 +1262,9 @@ def refit(candidate: dict, spec: dict, train: pd.DataFrame, tests: dict[str, pd.
             tree counts at all five thresholds, and no temperature is applied, because it was found for four classes.
 
     Returns:
-        One dict per entry of tests, with the columns of SENSITIVITY_COLUMNS but for check and left_out. When the runs allow no
-        fit, or an ordered logit does not settle, the metrics are missing, note says why, and so does a warning in the log.
+        One dict per entry of tests, with the columns of SENSITIVITY_COLUMNS but for check, fit and left_out. When the runs
+        allow no fit, or an ordered logit does not settle, the metrics are missing, note says why, and so does a warning in the
+        log.
 
     Raises:
         TypeError: There is a mistake in the code, such as a setting that the model does not have.
@@ -1246,7 +1302,29 @@ def refit(candidate: dict, spec: dict, train: pd.DataFrame, tests: dict[str, pd.
     return rows
 
 
-def sensitivity(frozen: dict, frame: pd.DataFrame, spec: dict, jobs: int) -> pd.DataFrame:
+def frozen_figures(candidate: dict, all_runs: pd.DataFrame, n_train: int, tests: dict[str, pd.DataFrame]) -> list[dict]:
+    """Measure a frozen candidate on the runs of a refit, from the predictions it gave them. Nothing is fitted or scored.
+
+    Args:
+        candidate: An entry of the candidates in candidates.json.
+        all_runs: The table of predictions_all_runs.csv, by osm_key.
+        n_train: Number of runs the frozen candidate was fitted on.
+        tests: The runs to measure it on, by test_set: those of refit.
+
+    Returns:
+        One dict per entry of tests, with the keys of those of refit.
+    """
+    name, rows = f"candidate_{candidate['slot']}", []
+    for test_set, runs in tests.items():
+        proba = all_runs.loc[runs["osm_key"], [f"{name}_{column}" for column in PROBA]].to_numpy()
+        none = dict.fromkeys(mm.HEADLINE_METRICS, math.nan)
+        metrics = mm.headline_metrics(runs["y"].to_numpy(int), proba) if len(runs) else none
+        rows.append({"test_set": test_set, "model": name, "family": candidate["family"], "n_train": n_train, "n_test": len(runs)}
+                    | metrics | {"constant_predictors": "", "note": ""})
+    return rows
+
+
+def sensitivity(frozen: dict, frame: pd.DataFrame, spec: dict, all_runs: pd.DataFrame, jobs: int) -> pd.DataFrame:
     """Fit the three frozen configurations again on other runs, to see how much the results depend on them.
 
     Nothing is chosen here. Run it only once the test runs are scored, because leave_band_out fits on them too.
@@ -1255,18 +1333,24 @@ def sensitivity(frozen: dict, frame: pd.DataFrame, spec: dict, jobs: int) -> pd.
         frozen: The content of candidates.json.
         frame: The runs, with test_set (load_runs).
         spec: The predictor lists.
+        all_runs: The table of predictions_all_runs.csv.
         jobs: Number of fits at the same time, on threads.
 
     Returns:
-        The table of sensitivity.csv, one row per check, candidate and test set. Each check but the last fits on the
-        development runs that qualify and measures on those of each test set that do:
+        The table of sensitivity.csv, two rows per check, candidate and test set, told apart by fit: "refit" is the
+        configuration fitted again, and "frozen" the candidate as it was frozen, measured on the same runs (frozen_figures).
+        So a difference between the two comes from the fit, while one between a check and the results on all test runs can
+        also come from the kind of run. Each check but the last fits on the development runs that qualify and measures on
+        those of each test set that do:
           fine_dem_only: runs without any heights from 10 m or 30 m data.
           no_label_conflict: runs whose merged pieces agree on the rating.
           no_short_flat: runs that are neither very_short nor flat.
           min_length_100: runs of at least SENSITIVITY_MIN_LENGTH_M.
-          six_level: all runs, with the six OSM ratings as the classes.
+          six_level: all runs, with the six OSM ratings as the classes. The frozen row has the four classes of the
+            candidate, so here the two are on different scales.
           leave_band_out: development and test runs together (test_set "pooled"), fitted on three longitude bands and
-            measured on the fourth, named in left_out.
+            measured on the fourth, named in left_out. The frozen row takes the out-of-fold predictions of its development
+            runs.
         constant_predictors were left out of the fit (without_constants). note says why figures are missing.
     """
     rated = frame[frame["status"] == "model"]
@@ -1285,7 +1369,10 @@ def sensitivity(frozen: dict, frame: pd.DataFrame, spec: dict, jobs: int) -> pd.
     tasks = [(fit, candidate) for fit in fits for candidate in frozen["candidates"]]
     found = Parallel(n_jobs=jobs, prefer="threads")(
         delayed(refit)(candidate, spec, train, tests, check == "six_level") for (check, _, train, tests), candidate in tasks)
-    rows = [{"check": check, "left_out": left_out} | row for ((check, left_out, *_), _), own in zip(tasks, found) for row in own]
+    n_train, by_key, rows = int((rated["test_set"] == "").sum()), all_runs.set_index("osm_key"), []
+    for ((check, left_out, _, tests), candidate), refitted in zip(tasks, found):
+        for fit, own in (("refit", refitted), ("frozen", frozen_figures(candidate, by_key, n_train, tests))):
+            rows += [{"check": check, "fit": fit, "left_out": left_out} | row for row in own]
     return pd.DataFrame(rows, columns=SENSITIVITY_COLUMNS)
 
 
@@ -1442,7 +1529,7 @@ def analyse(predictions: pd.DataFrame, all_runs: pd.DataFrame, oof: pd.DataFrame
         refits, note = pd.DataFrame(columns=SENSITIVITY_COLUMNS), NO_REFITS
     else:
         log.info("fitting the candidates again on other runs")
-        refits, note = sensitivity(frozen, runs, spec, jobs), NOTES["sensitivity"]
+        refits, note = sensitivity(frozen, runs, spec, all_runs, jobs), NOTES["sensitivity"]
 
     rated = (runs["status"] == "model").to_numpy()
     best = [f"candidate_{frozen['recommended']}_{column}" for column in PROBA]
@@ -1628,7 +1715,7 @@ def main(argv: list[str] | None = None) -> None:
         ap.error("--quick never opens the test sets, so it can't go with --final-test")
     setup_logging()
 
-    data_dir = args.data_dir.resolve()
+    started, data_dir = now_iso(), args.data_dir.resolve()
     folder, data_path = mc.model_dir(data_dir, args.quick), mc.model_dir(data_dir) / tm.DATA_NAME
     trained = ("candidates.json", "feature_spec.json", "development.json", "oof_predictions.csv",
                *map(tm.model_file, tm.MODEL_NAMES))
@@ -1646,7 +1733,7 @@ def main(argv: list[str] | None = None) -> None:
             print_summary(read_json(folder / "metrics.json"))
         return
     stored = not args.quick and was_scored(frozen) and predictions_path.exists()
-    stop = refusal(freeze_problem(frozen, data_path, stored) or training_problem(folder, frozen), frozen, training)
+    stop = refusal(freeze_problem(frozen, data_path, stored) or training_problem(folder, frozen, stored), frozen, training)
     if not args.quick and (args.report or not args.final_test):
         explain(frozen, stored, stop)
         return
@@ -1691,7 +1778,8 @@ def main(argv: list[str] | None = None) -> None:
                                  "that was fitted on it. Either the rating in OSM or the model may be wrong.")
     write_json(folder / "metrics.json", metrics | more | {
         "bootstrap": {"draws": draws, "seeds": mc.BOOTSTRAP_SEEDS}, "candidates_md5": frozen["candidates_md5"],
-        "inputs": inputs, "config_hash": mc.config_hash(), "rules_hash": rules_md5, "quick": args.quick, "finished": now_iso()})
+        "inputs": inputs, "config_hash": mc.config_hash(), "rules_hash": rules_md5, "quick": args.quick,
+        "started": started, "finished": now_iso()})
     log.info("done: results in %s", folder)
 
 

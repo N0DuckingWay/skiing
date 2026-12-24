@@ -78,7 +78,7 @@ Reads `difficulty_dataset.csv`, and the run lines of `ski_nature_merged.gpkg` to
 | `drop_rule` | The rule that dropped the run |
 | `y`, `y6` | The rating as class 0-3, and as one of six levels (novice 0 to extreme 5) |
 | `very_short`, `short`, `very_long`, `flat`, `overlaps_longer_run`, `drawn_uphill`, `steep_flag`, `dem_coarse`, `mixed_sources`, `label_conflict`, `is_road`, `closed_loop`, `aspect_missing` | Flags, 0 or 1 (`dem_coarse` and `is_road` are in the dataset already) |
-| `slope_p90_grp_rank` and the rest of block G in `model_config.py` | How steep, long and high the run is beside the others of its group that are not dropped |
+| `slope_p90_grp_rank` and the rest of block G in `model_config.py` | How steep, long and high the run is beside the others of its group. All runs that were not dropped count, also those of the test sets. Only their terrain is used, never their rating |
 | `trail_id` | Runs of one group with the same name share it; a run without a name has its own |
 | `split` | `dev`, `test` or `test_in` (see below); empty unless `status` is `model` |
 | `cv_fold_r1`, `cv_fold_r2`, `cv_fold_r3` | Fold 0-4 of each `dev` run in three repeats |
@@ -90,7 +90,7 @@ Applied in this order. A run is dropped by the first drop rule that matches, whe
 |---|---|---|
 | R01 | has a rating written with capitals or spaces, or a list of ratings | Repaired (the hardest of a list is taken) |
 | R02 | has no rating | Only scored |
-| R03 | is rated `freeride` | Only scored |
+| R03 | is rated `freeride`. A merged run has the hardest rating of its pieces, and there `freeride` comes above every rating but `extreme`: so one piece tagged `freeride` makes the whole run count as freeride, unless another piece is `extreme` | Only scored |
 | R04 | has a rating that is not on the OSM list | Dropped |
 | R05 | is tagged abandoned, disused, proposed, razed or removed | Dropped |
 | R06 | is shorter than 50 m | Flag `very_short` |
@@ -99,7 +99,7 @@ Applied in this order. A run is dropped by the first drop rule that matches, whe
 | R09 | has heights from two height datums | Dropped |
 | R10 | is steeper than 55 degrees over half its length | Dropped |
 | R11 | lies within 5 m of a longer run of its group for 90% of its length (for runs under 20 m: within a quarter of their length). A longer run that was itself dropped, by this rule or one above, does not count | No name, or the same name (small misspellings ignored): dropped as mapped twice; the longer run stays. Another name: kept, flag `overlaps_longer_run`, and listed for review as "kept; flagged" |
-| R12 | is drawn uphill | Flag `drawn_uphill` |
+| R12 | is drawn uphill: its line does not end lower than it starts. The parts of a run that has several are stored in any order, so such a run counts as drawn uphill when its parts together climb more than they drop | Flag `drawn_uphill` |
 | R13 | has a grade over 100% | Flag `steep_flag` |
 | R14 | has heights from 10 m or 30 m data | Flag `dem_coarse` |
 | R15 | has heights from more than one source | Flag `mixed_sources`; the 3D page warns that the height profile can step where two sources meet |
@@ -126,7 +126,7 @@ Reads `difficulty_model_data.csv` and `difficulty_cleaning.json`, and uses devel
 |---|---|
 | `candidates.json` | The three candidates and which one is recommended, frozen for the test; every time the test runs were looked at |
 | `models/` | The candidates and baselines, fitted on all development runs. The files of B1 and B2 (and of F1, if it is a candidate) hold the ratings of those runs, because they keep the whole statsmodels result, so they are not for shipping as they are |
-| `development.json` | Comparison of all models, checks, learning curves, calibration, whether each final fit converged, the inputs and versions used, and the md5 of every model file (`model_md5`) |
+| `development.json` | Comparison of all models, checks, learning curves, calibration, whether each final fit converged, the inputs and versions used, and the md5 of every model file (`model_md5`) and of `oof_predictions.csv` (`oof_md5`) |
 | `cv_results.csv` | Every setting tried, scored on each fold. `not_converged` is 1 where the fit stopped before its coefficients settled, and empty where it failed with an error |
 | `oof_predictions.csv` | A prediction for every development run by models that did not see it |
 | `feature_spec.json` | The predictors of each model and how they are prepared |
@@ -138,7 +138,7 @@ Reads `difficulty_model_data.csv` and `difficulty_cleaning.json`, and uses devel
 | `--jobs` | Number of parallel threads |
 | `--refreeze` | Trains again although the test runs were already looked at. This stays on record |
 
-The linear models (F1 and F2) can't use predictors side by side that say nearly the same together. This is measured by the variance inflation factor (VIF), which must be under 5 for each. While it is not, one predictor after the other is dropped: the weakest of those whose removal alone brings every VIF under the limit, even when its own VIF is fine. Only when no single removal is enough, the one with the highest VIF goes. The strongest predictor always stays; when only its VIF is too high, the one goes that lowers it most. `selection_log.csv` says for every dropped predictor which of these rules applied.
+The linear models (F1 and F2) can't use predictors side by side that say nearly the same together. This is measured by the variance inflation factor (VIF), which must be under 5 for each. It is worked out from the values as measured (for a predictor that is nearly always 0: from whether it is above 0), before extreme values are capped and logarithms are taken, so the columns that a model is fitted on can have a higher one. While a VIF is over the limit, one predictor after the other is dropped: the weakest of those whose removal alone brings every VIF under the limit, even when its own VIF is fine. Only when no single removal is enough, the one with the highest VIF goes. The strongest predictor always stays; when only its VIF is too high, the one goes that lowers it most. `selection_log.csv` says for every dropped predictor which of these rules applied.
 
 No model calls a class impossible. The random forest (F3), the XGBoost model per threshold (F5) and the ordered logits (F1, B1, B2) could give a class a probability of exactly 0, so 0.001 (`PROB_FLOOR`) is added to each of their probabilities before they are scaled to add up to 1. The others (B0, F2, F4, F6) don't need it.
 
@@ -161,9 +161,9 @@ Scores the three frozen candidates and the baselines on both sets of test runs, 
 | `predictions_all_runs.csv` | Each candidate's probabilities, most probable class and expected score for every run that was not dropped. A development run has the prediction of a model that did not see it (`prediction_type` is `oof`), every other run that of the final model (`final`) |
 | `bootstrap.csv` | The main metrics in 1,000 random draws of whole groups, from which the 95% intervals come |
 | `segments.csv` | The results by kind of run: country, longitude, resolution of the heights, resort or not, size of the group, length, gladed, groomed, `ctx_missing` (the group is too small to compare the run with), every cleaning flag, and every resort with at least 20 test runs. Kinds with fewer than 30 test runs have no figures. Two rows per model are about `all runs`: "every run counts the same" is the usual result, "every group counts the same" the mean over the results of the groups, so that large resorts have no more weight than small ones |
-| `sensitivity.csv` | The results when the candidates are fitted again on other runs (see below) |
+| `sensitivity.csv` | The results when the candidates are fitted again on other runs, and those of the frozen candidates on the same runs (see below) |
 | `difficulty_model_errors.csv/.html` | The 100 rated runs whose rating is furthest from the prediction of the recommended candidate, with links to openstreetmap.org. Some of these ratings are probably wrong in OSM |
-| `metrics.json` | All other results: metrics and intervals, tables per class and per tenth of the score, curves, differences between the candidates, calibration, in-resort against out-of-resort, and the analyses below. `notes` says what to know about some of them |
+| `metrics.json` | All other results: metrics and intervals, tables per class and per tenth of the score, curves, differences between the candidates, differences of each candidate to the simple rules B1 and B2 (`vs_baselines`), calibration, in-resort against out-of-resort, and the analyses below. `notes` says what to know about some of them |
 
 | Option | Effect |
 |---|---|
@@ -178,9 +178,9 @@ Scores the three frozen candidates and the baselines on both sets of test runs, 
 python difficulty_model/evaluate_models.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data" --final-test
 ```
 
-Before the test runs are opened, the script stops if the data or the models are not the ones that were frozen (the md5 of every model file is compared too), and, as long as no predictions are saved, also if the settings are not. Without `--final-test` it tells you so beforehand. Two checks can only come later: that the new predictions are complete, before they are saved, and that the saved predictions are still what the models give the test runs now, before any result is worked out. The second one also finds a changed setting that reaches the predictions. Once the test runs have been looked at, restore what was changed: training again needs `--refreeze`, and the new candidates another look.
+Before the test runs are opened, the script stops if the data, the models or the out-of-fold predictions are not the ones that were frozen (the md5 of every model file and of `oof_predictions.csv` is compared), and, as long as no predictions are saved, also if the settings are not, or if `model_metrics.py`, `ordinal_models.py`, `variable_analysis.py`, `clean_dataset.py` or `model_config.py` was edited since the training: it names the files, and `train_models.py` must run again first. Without `--final-test` it tells you so beforehand. Two checks can only come later: that the new predictions are complete, before they are saved, and that the saved predictions are still what the models give the test runs now, before any result is worked out. The second one also finds a changed setting that reaches the predictions. Once the test runs have been looked at, restore what was changed: training again needs `--refreeze`, and the new candidates another look.
 
-Two figures need care. `rps_skill` compares a model with always giving the class shares of the test runs themselves, so the baseline B0, which knows only those of the development runs, scores slightly under 0. McNemar's test counts runs as independent although runs of one resort are alike, so go by the paired differences.
+Three figures need care. `rps_skill` compares a model with always giving the class shares of the test runs themselves, so the baseline B0, which knows only those of the development runs, scores slightly under 0. McNemar's test counts runs as independent although runs of one resort are alike, so go by the paired differences. The intervals of `vs_baselines` are not corrected for the number of comparisons; and the check of step 3 that a candidate beats B1 by more than 2 standard errors was about the cross-validation, not about the test runs.
 
 ### Further analyses
 In `metrics.json`. Those marked with * look at the out-of-resort test runs only.
@@ -190,13 +190,18 @@ In `metrics.json`. Those marked with * look at the out-of-resort test runs only.
 | `stability` | Are the results on the test runs as good as in development? |
 | `psi` | Do the scores and the predictors* have the same distribution as in development? Under 0.10 is stable, over 0.25 shifted. Predictors with missing values are compared where they have one, and the missing shares are given beside |
 | `interpretation`* | What do the candidates go by? Coefficients of the simple candidate, how much worse each model gets when a predictor is shuffled, how the score changes with the six most important predictors, and the contributions inside the XGBoost models |
-| `group_bias`* | Do some resorts rate harder than the model expects? `mean_residual` is the rating less the score, so above 0 means a hard-rating resort. `icc` is the share of the errors that is a habit of the resort. (`bias` in `segments.csv` has the opposite sign: score less rating) |
+| `group_bias`* | Do some resorts rate harder than the model expects? `mean_residual` is the rating less the score, so above 0 means a hard-rating resort. `icc` is the share of the errors that the runs of a resort have in common: the resort's way of rating, or something about the resort that the predictors miss, such as coarse heights or a resort that is only half mapped. It can't tell these apart. (`bias` in `segments.csv` has the opposite sign: score less rating) |
 | `merge_check`* | Can the models tell `novice` from `easy`, and `expert` from `extreme`, which share a class? |
 | `largest_group_effect`* | How much do the results depend on the largest group? |
 | `score_only` | What do the models say about unrated and freeride runs? |
 
 ### Refits (`sensitivity.csv`)
-Each check fits the three frozen configurations again, with the same settings, on the development runs that qualify, and scores the test runs that qualify.
+Each check fits the three frozen configurations again, with the same settings, on the development runs that qualify, and scores the test runs that qualify. Every check has two rows per candidate and test set, told apart by the column `fit`:
+
+- `refit`: the candidate fitted again.
+- `frozen`: the candidate as it was frozen, measured on the same runs from its saved predictions. Nothing is fitted for it, and it is no new look at the test runs.
+
+So the difference between the two rows shows what fitting without the other runs changes. A difference between a check and the results on all test runs is mostly due to the kind of run.
 
 | `check` | Runs that qualify |
 |---|---|
@@ -204,8 +209,8 @@ Each check fits the three frozen configurations again, with the same settings, o
 | `no_label_conflict` | Merged pieces agree on the rating |
 | `no_short_flat` | Neither `very_short` nor `flat` |
 | `min_length_100` | At least 100 m long |
-| `six_level` | All, with the six OSM ratings as classes. These figures are on another scale than all others |
-| `leave_band_out` | All, development and test runs together (`test_set` is `pooled`): fitted on three longitude bands, measured on the fourth (`left_out`) |
+| `six_level` | All, with the six OSM ratings as classes. The figures of the refit are on another scale than all others, also than those of its `frozen` row, which has the four classes |
+| `leave_band_out` | All, development and test runs together (`test_set` is `pooled`): fitted on three longitude bands, measured on the fourth (`left_out`). The `frozen` row takes the out-of-fold predictions for the development runs of that band |
 
 When the runs allow no fit, the figures are missing and `note` says why; the log says it too. The file has no rows when `model_config.py` changed since the candidates were frozen, because such refits would say nothing about them.
 
