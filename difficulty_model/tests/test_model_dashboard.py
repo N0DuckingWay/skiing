@@ -286,6 +286,8 @@ def test_groups_on_the_map_are_those_of_the_modelled_runs(art):
     where = figure(section(art, "data"), "Where")
     modelled = art["model_data"][art["model_data"]["status"] == "model"]
     assert sum(len(trace.x) for trace in where.data) == modelled["group_id"].nunique()
+    drawn = {trace.name: len(trace.x) for trace in where.data}
+    assert drawn["Out-of-resort test groups"] == modelled[modelled["split"] == "test"]["group_id"].nunique() > 0
 
 
 # ---------------------------------------------------------------- model development
@@ -391,6 +393,8 @@ def test_side_by_side_table_is_in_less_out(art):
     at = next(i for i, (m, k) in enumerate(zip(models, metrics)) if m["model"] == "candidate_1" and k["text"] == "Accuracy")
     stored = art["metrics"]["in_vs_out"]["candidate_1"]["accuracy"]
     assert column(both, "Difference")[at]["sort"] == stored["diff"] == pytest.approx(stored["in"] - stored["out"])
+    assert stored["in"] != stored["out"]
+    assert [column(both, name)[at]["sort"] for name in ("Out-of-resort", "In-resort")] == [stored["out"], stored["in"]]
 
 
 def test_notes_of_the_results_are_shown(art):
