@@ -76,7 +76,8 @@ def base():
         "w_extreme": {"difficulty_raw": "extreme", "slope_p50_deg": 41.0},
         "w_abandoned": {"difficulty_raw": "easy", "lifecycle": "piste:abandoned"},
         "w_short": {"difficulty_raw": "easy", "length_m": 30.0, "vertical_m": 8.0, "n_slope_samples": 31},
-        "w_few_samples": {"difficulty_raw": "expert", "n_slope_samples": 4, "n_coverage_samples": 27, "elevation_flags": "coarse"},
+        "w_few_samples": {"difficulty_raw": "expert", "n_slope_samples": 4, "n_coverage_samples": 27,
+                          "elevation_flags": "coarse"},
         "w_flat": {"difficulty_raw": "easy", "vertical_m": 3.0, "drop_m": 3.0} | level,
         "w_conflict": {"label_conflict_values": "easy;intermediate", "merged_ids": "w_conflict;r7;w8"},
         "w_loop": {"sinuosity": np.nan}, "w_two_datums": {"elevation_flags": "mixed_sources;mixed_datum"},
@@ -111,7 +112,8 @@ def test_rules_route_and_drop(base, base_geoms):
 
 
 def test_no_rule_reads_label_and_features_together(base, base_geoms):
-    flipped = base.assign(difficulty_raw=base["difficulty_raw"].map({"easy": "expert", "expert": "easy"}).fillna(base["difficulty_raw"]))
+    swapped = {"easy": "expert", "expert": "easy"}
+    flipped = base.assign(difficulty_raw=base["difficulty_raw"].map(swapped).fillna(base["difficulty_raw"]))
     a, _ = cd.apply_rules(base, base_geoms)
     b, _ = cd.apply_rules(flipped, base_geoms)
     assert a["drop_rule"].fillna("").tolist() == b["drop_rule"].fillna("").tolist()
@@ -256,13 +258,15 @@ def test_a_run_with_another_name_is_kept_and_flagged(long, short, same):
     assert (row["rule"], row["osm_key"], row["name"]) == ("R11", "w1", short or "")
     assert row["action"] == ("drop" if same else "kept; flagged")
     assert row["before"] == f"along w0 ({long or 'no name'})" and row["osm_link"] == "https://www.openstreetmap.org/way/1"
-    assert row["after"].startswith("dropped" if same else "kept") and row["after"].split()[-1] == "https://www.openstreetmap.org/way/0"
+    assert row["after"].startswith("dropped" if same else "kept")
+    assert row["after"].split()[-1] == "https://www.openstreetmap.org/way/0"
 
 
 def test_a_run_only_scored_stays_so_when_it_lies_along_another():
     df = runs({"length_m": 300.0, "name": "Main"}, {"length_m": 280.0, "name": "Side", "difficulty_raw": "freeride"})
     out, review = cd.apply_rules(df, gpd.GeoSeries([line(300), line(280, east=2)], index=df["osm_key"], crs=4326))
-    assert out.loc[1, ["status", "overlaps_longer_run"]].tolist() == ["score_only", 1] and [r["rule"] for r in review] == ["R03", "R11"]
+    assert out.loc[1, ["status", "overlaps_longer_run"]].tolist() == ["score_only", 1]
+    assert [r["rule"] for r in review] == ["R03", "R11"]
 
 
 def test_review_files_list_a_kept_run_with_links_to_both(tmp_path):
@@ -285,7 +289,8 @@ def test_a_run_along_several_is_compared_with_all_of_them():
 
 def test_kept_runs_do_not_count_as_dropped_in_the_summary():
     df = runs({"length_m": 300.0, "name": "Main"}, {"length_m": 290.0, "name": "Side"}, {"length_m": 280.0})
-    out, review = cd.apply_rules(df, gpd.GeoSeries([line(300), line(290, east=2), line(280, east=1)], index=df["osm_key"], crs=4326))
+    shapes = [line(300), line(290, east=2), line(280, east=1)]
+    out, review = cd.apply_rules(df, gpd.GeoSeries(shapes, index=df["osm_key"], crs=4326))
     summary = cd.summarize(out, review)
     rule = next(row for row in summary["funnel"] if row["rule"] == "R11")
     assert (rule["action"], rule["n"], rule["n_by_class"], rule["n_left"]) == ("drop", 1, {"intermediate": 1}, 2)
@@ -323,7 +328,8 @@ def test_trail_ids(mixed):
 def test_splits_keep_groups_and_trails_whole(mixed):
     out, info = cd.assign_splits(mixed, min_class_rows=5, max_class_gap=0.15)
     out_groups = set(out.loc[out["split"] == "test", "group_id"])
-    assert not out_groups & set(out.loc[out["split"] != "test", "group_id"])               # out-of-resort groups are held out whole
+    # Out-of-resort groups are held out whole.
+    assert not out_groups & set(out.loc[out["split"] != "test", "group_id"])
     assert 0.1 < (out["split"] == "test").mean() < 0.3 and 0.05 < (out["split"] == "test_in").mean() < 0.2
     inside = out[out["split"].isin(["dev", "test_in"])]
     assert inside.groupby("trail_id")["split"].nunique().max() == 1                         # a named trail is never on both sides
@@ -361,7 +367,8 @@ def test_a_minimum_per_class_is_asked_of_the_development_folds(mixed):
 def test_folds_must_be_alike_in_size(mixed):
     """A group with 30% of the runs makes its fold too large wherever it goes."""
     with pytest.raises(SystemExit, match="no split"):
-        cd.assign_splits(mixed.assign(group_id=mixed["group_id"].mask(mixed.index < 120, "g0")), min_class_rows=0, max_class_gap=1.0)
+        cd.assign_splits(mixed.assign(group_id=mixed["group_id"].mask(mixed.index < 120, "g0")),
+                         min_class_rows=0, max_class_gap=1.0)
 
 
 def test_a_group_drawn_whole_gets_its_last_trail_back():
@@ -402,7 +409,8 @@ def test_split_summary_is_ready_for_json(mixed):
     assert set(info["seeds"]) == set(info["fold_sizes"]) == {"test", "r1", "r2", "r3"}
     assert info["seeds"]["test"] >= mc.SEED and info["seeds"]["r2"] >= mc.CV_SEEDS[1]
     assert set(info["class_shares"]) == {"dev", "test", "test_in", "r1", "r2", "r3"} and len(info["class_shares"]["r3"]) == 5
-    assert list(info["class_shares"]["dev"]) == list(mc.CLASS_NAMES) and sum(info["class_shares"]["dev"].values()) == pytest.approx(1)
+    assert list(info["class_shares"]["dev"]) == list(mc.CLASS_NAMES)
+    assert sum(info["class_shares"]["dev"].values()) == pytest.approx(1)
     largest = info["largest_groups"]["test"][0]
     assert largest["rows"] == 10 and largest["share"] == pytest.approx(10 / info["rows_by_split"]["test"])
 
@@ -414,7 +422,8 @@ def test_model_frame_fixture_is_complete(model_frame):
     assert set(mc.ALLOWLIST) <= set(model_frame.columns)
     assert (model_frame["status"] == "model").sum() == 600 and (model_frame["status"] == "score_only").sum() == 60
     assert model_frame[model_frame["split"] == "dev"].groupby("cv_fold_r1")["y"].nunique().min() == 4
-    assert {"dev", "test", "test_in"} <= set(model_frame["split"]) and model_frame.loc[model_frame["split"] == "test_in", "y"].nunique() == 4
+    assert {"dev", "test", "test_in"} <= set(model_frame["split"])
+    assert model_frame.loc[model_frame["split"] == "test_in", "y"].nunique() == 4
 
 
 @pytest.mark.parametrize("seed", range(5))
@@ -471,8 +480,10 @@ def test_self_checks_pass_on_the_made_up_dataset(model_frame):
     ("out-of-resort", lambda df: df.assign(split=df["split"].mask(df.index == df[df["split"] == "test"].index[0], "test_in"))),
     ("trail", lambda df: df.assign(trail_id=df["trail_id"].mask(df["group_id"] == "g1", "g1/all"))),
     ("no development run", lambda df: df.assign(split=df["split"].mask(df["group_id"] == "g1", "test_in"))),
-    ("folds of repeat 2", lambda df: df.assign(cv_fold_r2=df["cv_fold_r2"].mask(df.index == df[df["split"] == "dev"].index[0], 9))),
-    ("no fold in repeat 3", lambda df: df.assign(cv_fold_r3=df["cv_fold_r3"].mask(df.index == df[df["split"] == "dev"].index[0]))),
+    ("folds of repeat 2",
+     lambda df: df.assign(cv_fold_r2=df["cv_fold_r2"].mask(df.index == df[df["split"] == "dev"].index[0], 9))),
+    ("no fold in repeat 3",
+     lambda df: df.assign(cv_fold_r3=df["cv_fold_r3"].mask(df.index == df[df["split"] == "dev"].index[0]))),
     ("length_m", lambda df: df.assign(length_m=df["length_m"].mask(df.index == 5))),
 ])
 def test_self_checks_name_what_is_wrong(model_frame, message, change):
@@ -489,7 +500,8 @@ def test_self_checks_allow_the_known_gaps(model_frame):
 
 # ---------------------------------------------------------------- the whole script
 
-FILES = ["difficulty_cleaning.json", "difficulty_cleaning_review.csv", "difficulty_cleaning_review.html", "difficulty_model_data.csv"]
+FILES = ["difficulty_cleaning.json", "difficulty_cleaning_review.csv", "difficulty_cleaning_review.html",
+         "difficulty_model_data.csv"]
 
 
 @pytest.fixture(scope="module")
@@ -515,7 +527,8 @@ def data_dir(tmp_path, big_frame):
     shapes = {"lines": lines.to_numpy(), "multilinestrings": [shapely.MultiLineString([line(9)])],
               "multipolygons": [line(9).buffer(0.001)]}
     for layer, rows in layers.items():
-        pyogrio.write_dataframe(gpd.GeoDataFrame(rows, geometry=shapes[layer], crs=4326), merged, layer=layer, promote_to_multi=False)
+        pyogrio.write_dataframe(gpd.GeoDataFrame(rows, geometry=shapes[layer], crs=4326), merged, layer=layer,
+                                promote_to_multi=False)
     big_frame.to_csv(tmp_path / "model" / "difficulty_dataset.csv", index=False)
     (tmp_path / "model" / "difficulty_dataset.json").write_text(json.dumps(
         {"inputs": {"ski_nature_merged": file_signature(merged)}, "input_snapshot": "2026-11-08T21:21:00Z",
@@ -546,7 +559,8 @@ def test_script_writes_the_cleaned_dataset(data_dir, big_frame, model_frame, cap
     assert df.loc[~dropped & (df["ctx_missing"] == 0)].groupby("group_id")["grp_n_runs"].first().equals(
         df[~dropped].groupby("group_id").size().astype(float).rename("grp_n_runs"))         # dropped runs are nobody's neighbour
     printed = capsys.readouterr().out
-    assert "4,060" in printed and "3,998" in printed and str(json.loads(manifest_of(data_dir))["splits"]["seeds"]["r1"]) in printed
+    assert "4,060" in printed and "3,998" in printed
+    assert str(json.loads(manifest_of(data_dir))["splits"]["seeds"]["r1"]) in printed
 
 
 def manifest_of(data_dir):

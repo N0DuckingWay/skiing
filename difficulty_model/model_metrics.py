@@ -319,6 +319,21 @@ def calibration_slope_intercept(y_binary: np.ndarray, p: np.ndarray) -> tuple[fl
     return float(fit.coef_[0, 0]), float(fit.intercept_[0])
 
 
+def psi_of_shares(expected: np.ndarray, actual: np.ndarray) -> float:
+    """Population stability index of runs that are sorted into bins already.
+
+    Args:
+        expected: Share of the reference runs in each bin.
+        actual: Share of the runs to compare with them in each bin, in the same order.
+
+    Returns:
+        The sum over the bins of (actual share - expected share) * ln(actual share / expected
+        share). A share under PSI_FLOOR, such as that of an empty bin, counts as PSI_FLOOR.
+    """
+    before, after = (np.maximum(shares, mc.PSI_FLOOR) for shares in (expected, actual))
+    return float(((after - before) * np.log(after / before)).sum())
+
+
 def psi(expected: np.ndarray, actual: np.ndarray, bins: int = mc.QUANTILE_BINS) -> float:
     """Population stability index: how far a figure's distribution has moved from a reference.
 
@@ -328,17 +343,14 @@ def psi(expected: np.ndarray, actual: np.ndarray, bins: int = mc.QUANTILE_BINS) 
         bins: Number of bins of about equal size (bin_edges) made from expected.
 
     Returns:
-        The sum over the bins of (actual share - expected share) * ln(actual share / expected
-        share). An empty bin counts as a share of PSI_FLOOR. Under 0.10 is stable, over 0.25
-        shifted. NaN when either is empty or has missing values.
+        psi_of_shares of these bins. Under 0.10 is stable, over 0.25 shifted. NaN when either is
+        empty or has missing values.
     """
     if not len(expected) or not len(actual) or np.isnan(expected).any() or np.isnan(actual).any():
         return math.nan
     edges = bin_edges(expected, bins)
-    before, after = (
-        np.maximum(np.bincount(np.searchsorted(edges, v), minlength=len(edges) + 1) / len(v), mc.PSI_FLOOR)
-        for v in (expected, actual))
-    return float(((after - before) * np.log(after / before)).sum())
+    return psi_of_shares(*(np.bincount(np.searchsorted(edges, v), minlength=len(edges) + 1) / len(v)
+                           for v in (expected, actual)))
 
 
 # ---------------------------------------------------------------- all metrics together

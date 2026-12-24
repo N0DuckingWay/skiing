@@ -32,7 +32,7 @@ All results go to `<data-dir>/model/`, which git ignores. A script does nothing 
 
 Run times on the full data:
 
-- Step 1: 50 s and 1.6 to 2.6 GB of memory (2.6 GB when the per-run steepness figures are remade). It finds 909 groups, the largest with 4.0% of the runs.
+- Step 1: 50 s and 1.6 to 2.0 GB of memory, 2.6 GB when the per-run steepness figures are remade. It finds 909 groups, the largest with 4.0% of the runs.
 - Step 2: 13 s and 0.5 GB. It leaves 27,550 runs for modeling (18,745 for development, 5,502 in the out-of-resort test, 3,303 in the in-resort test); 2,866 are only scored and 313 dropped.
 - Step 3 - timing: to be measured on the final run. A first full run took 24 min 30 s with `--jobs 6` and 2.6 GB.
 - Step 4 - timing: to be measured on the first real run.
@@ -135,13 +135,17 @@ Reads `difficulty_model_data.csv` and `difficulty_cleaning.json`, and uses devel
 | `--jobs` | Number of parallel threads |
 | `--refreeze` | Trains again although the test runs were already looked at. This stays on record |
 
+The linear models (F1 and F2) can't use predictors side by side that say nearly the same together. This is measured by the variance inflation factor (VIF), which must be under 5 for each. While it is not, one predictor after the other is dropped: the weakest of those whose removal alone brings every VIF under the limit, even when its own VIF is fine. Only when no single removal is enough, the one with the highest VIF goes. The strongest predictor always stays; when only its VIF is too high, the one goes that lowers it most. `selection_log.csv` says for every dropped predictor which of these rules applied.
+
+No model calls a class impossible. The random forest (F3), the XGBoost model per threshold (F5) and the ordered logits (F1, B1, B2) could give a class a probability of exactly 0, so 0.001 (`PROB_FLOOR`) is added to each of their probabilities before they are scaled to add up to 1. The others (B0, F2, F4, F6) don't need it.
+
 Within a kind of model, the setting used is the simplest of the three best settings that is within one SE (standard error of the difference) of the best.
 
 **The figures in `development.json` are slightly optimistic.** The settings are tuned on other folds than those of the comparison of all models. But the last choice, among the three best settings of each kind, and the choice of the candidates are made on the folds of that comparison, and the predictors are chosen on all development runs. In the first run on the real data, F4 (XGBoost) had a ranked probability score (RPS, lower is better) of 0.0849; with the predictors and the setting chosen again inside each fold it was 0.0855. Only the results on the test runs (step 4) are quoted as the performance of the models.
 
 The settings tried are in `SEARCH_SPACES` of `model_config.py`. The range for the neural network's penalty (`alpha` of F6) was widened from 0.1 to 3 after the first development run, because the scores were still improving towards that limit. The test runs had not been looked at.
 
-A kind of model is left out of the comparison only when none of its settings was fitted in every fold. The script stops without writing anything when a kind of model could not be fitted a single time, or when a baseline is missing a score. The ordered logit (F1) is an exception: when its only problem is that it did not converge, the training goes on, and the multinomial logit (F2) takes its place as the simple candidate.
+A kind of model is left out of the comparison only when none of its settings was fitted in every fold. The script stops without writing anything when a kind of model could not be fitted a single time, or when a baseline is missing a score. The ordered logit (F1) is an exception: when its only problem is that it did not converge, the training goes on, and the multinomial logit (F2) takes its place as the simple candidate. F2 also takes its place when it is better by more than one SE and F1 did not pass the check of its assumption (each predictor matters equally at every threshold between two classes). When that could not be checked because some threshold has no best fit, the log names the predictors, and the reason in `candidates.json` says so.
 
 Once the test runs have been looked at, the script refuses to train again without `--refreeze`, because what they showed must not guide the next choice.
 
@@ -153,7 +157,7 @@ Scores the three frozen candidates and the baselines on both sets of test runs, 
 | `test_predictions.csv` | The class probabilities of every test run, by each candidate and baseline. `raw_p0`..`raw_p3` are those before the temperature |
 | `predictions_all_runs.csv` | Each candidate's probabilities, most probable class and expected score for every run that was not dropped. A development run has the prediction of a model that did not see it (`prediction_type` is `oof`), every other run that of the final model (`final`) |
 | `bootstrap.csv` | The main metrics in 1,000 random draws of whole groups, from which the 95% intervals come |
-| `segments.csv` | The results by kind of run: country, longitude, resolution of the heights, resort or not, size of the group, length, gladed, groomed, every cleaning flag, and every resort with at least 20 test runs. Kinds with fewer than 30 test runs have no figures |
+| `segments.csv` | The results by kind of run: country, longitude, resolution of the heights, resort or not, size of the group, length, gladed, groomed, `ctx_missing` (the group is too small to compare the run with), every cleaning flag, and every resort with at least 20 test runs. Kinds with fewer than 30 test runs have no figures. Two rows per model are about `all runs`: "every run counts the same" is the usual result, "every group counts the same" the mean over the results of the groups, so that large resorts have no more weight than small ones |
 | `sensitivity.csv` | The results when the candidates are fitted again on other runs (see below) |
 | `difficulty_model_errors.csv/.html` | The 100 rated runs whose rating is furthest from the prediction of the recommended candidate, with links to openstreetmap.org. Some of these ratings are probably wrong in OSM |
 | `metrics.json` | All other results: metrics and intervals, tables per class and per tenth of the score, curves, differences between the candidates, calibration, in-resort against out-of-resort, and the analyses below. `notes` says what to know about some of them |
@@ -171,7 +175,7 @@ Scores the three frozen candidates and the baselines on both sets of test runs, 
 python difficulty_model/evaluate_models.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data" --final-test
 ```
 
-The script stops if the data or the models are not the ones that were frozen (the md5 of every model file is compared too, before the test runs are opened), and before the predictions are saved also if the settings are not. Without `--final-test` it tells you so beforehand. Once the test runs have been looked at, restore what was changed: training again needs `--refreeze`, and the new candidates another look.
+Before the test runs are opened, the script stops if the data or the models are not the ones that were frozen (the md5 of every model file is compared too), and, as long as no predictions are saved, also if the settings are not. Without `--final-test` it tells you so beforehand. Two checks can only come later: that the new predictions are complete, before they are saved, and that the saved predictions are still what the models give the test runs now, before any result is worked out. The second one also finds a changed setting that reaches the predictions. Once the test runs have been looked at, restore what was changed: training again needs `--refreeze`, and the new candidates another look.
 
 Two figures need care. `rps_skill` compares a model with always giving the class shares of the test runs themselves, so the baseline B0, which knows only those of the development runs, scores slightly under 0. McNemar's test counts runs as independent although runs of one resort are alike, so go by the paired differences.
 
@@ -200,7 +204,7 @@ Each check fits the three frozen configurations again, with the same settings, o
 | `six_level` | All, with the six OSM ratings as classes. These figures are on another scale than all others |
 | `leave_band_out` | All, development and test runs together (`test_set` is `pooled`): fitted on three longitude bands, measured on the fourth (`left_out`) |
 
-The file has no rows when `model_config.py` changed since the candidates were frozen, because such refits would say nothing about them.
+When the runs allow no fit, the figures are missing and `note` says why; the log says it too. The file has no rows when `model_config.py` changed since the candidates were frozen, because such refits would say nothing about them.
 
 ## Step 5: the dashboard (`model_dashboard.py`)
 Puts the saved results on one page, `difficulty_model_dashboard.html`. It fits and scores nothing, so it can be run at any time and never touches the test runs.

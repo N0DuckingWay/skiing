@@ -266,6 +266,18 @@ def test_psi_by_hand():
     assert np.isnan(mm.psi(np.arange(10), np.array([]))) and np.isnan(mm.psi(np.arange(3.0), np.array([1, np.nan])))
 
 
+def test_psi_of_shares_holds_the_formula_and_the_floor():
+    rng = np.random.default_rng(2)
+    before, after = rng.dirichlet(np.ones(10), size=2)
+    assert mm.psi_of_shares(before, after) == pytest.approx(((after - before) * np.log(after / before)).sum(), abs=1e-12)
+    empty = (1e-4 - 0.4) * np.log(1e-4 / 0.4) + (1 - 0.6) * np.log(1 / 0.6)         # an empty bin counts as a share of 1e-4
+    assert mm.psi_of_shares([0.4, 0.6], [0, 1]) == pytest.approx(empty, abs=1e-12)
+    # psi is that of the shares of its bins: tenths here.
+    values = rng.normal(size=1000)
+    share = np.bincount(np.searchsorted(np.sort(values)[99:900:100], values + 0.3), minlength=10) / 1000
+    assert mm.psi(values, values + 0.3) == pytest.approx(mm.psi_of_shares(np.full(10, 0.1), share), abs=1e-12)
+
+
 def test_ece_by_hand():
     p = np.repeat([0.1, 0.9], 10)
     y = np.repeat([1, 0, 1, 0], [3, 7, 8, 2])

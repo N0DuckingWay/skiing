@@ -56,7 +56,9 @@ def test_no_label_derived_name_in_the_allowlist():
     assert not set(mc.ALLOWLIST) & mc.NEVER_COLUMNS
     assert not [c for c in mc.ALLOWLIST if c.startswith(("name_", "merge", "resort"))]
     assert not set(mc.BLOCKS["X1"] + mc.BLOCKS["X2"]) & set(mc.ALLOWLIST)
-    assert {"along_p90_deg", "along_over_30_pct", "along_under_10_pct", "flat_pct", "longest_over_30_m"} <= set(mc.ALLOWLIST)   # 'lon' / 'lat' inside a name is fine
+    # 'lon' or 'lat' inside a name is fine.
+    assert {"along_p90_deg", "along_over_30_pct", "along_under_10_pct", "flat_pct",
+            "longest_over_30_m"} <= set(mc.ALLOWLIST)
 
 
 def test_allowlist_is_blocks_a_to_i_without_repeats():

@@ -35,14 +35,17 @@ Typical usage example:
 
 Without --final-test nothing is scored: the script says whether the results are up to date, and what
 --final-test would do. It stops when the data or the models are not those that were frozen, and until
-the predictions are saved also when the settings (model_config.py) are not. Saved predictions no longer
-depend on the settings, so from then on the results are worked out with the present ones, whose
-config_hash is noted in metrics.json. The candidates are not fitted again then, so sensitivity.csv is
-empty: a refit with other settings would say nothing about them. With --force the results are worked out again although they are
-up to date, also without opening the test sets again. --report prints the stored results and writes
-nothing. --quick shows that everything works, with the results of train_models.py --quick in
-<data-dir>/model/quick/: it pretends to test on development runs that were left out there
-(quick_standins), and never uses the real test sets. Its results mean nothing.
+the predictions are saved also when the settings (model_config.py) are not. After that a setting may
+change, and the results are worked out with the present ones, whose config_hash is noted in
+metrics.json. But a few settings reach the predictions too, such as LOGIT_CLIP, which is used when a
+temperature is applied. So the script compares the saved predictions with what all six models give the
+test runs now (all_runs_checks), and stops when they differ. After a change of the settings the
+candidates are not fitted again, so sensitivity.csv is empty: a refit with other settings would say
+nothing about them. With --force the results are worked out again although they are up to date, also
+without opening the test sets again. --report prints the stored results and writes nothing. --quick shows
+that everything works, with the results of train_models.py --quick in <data-dir>/model/quick/: it
+pretends to test on development runs that were left out there (quick_standins), and never uses the real
+test sets. Its results mean nothing.
 """
 
 from __future__ import annotations
@@ -60,6 +63,7 @@ import numpy as np
 import pandas as pd
 import xgboost as xgb
 from joblib import Parallel, delayed
+from scipy.stats import f_oneway
 from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.inspection import partial_dependence, permutation_importance
 from statsmodels.stats.contingency_tables import mcnemar
@@ -96,6 +100,7 @@ RESULT_NAMES = (PREDICTIONS_NAME, "predictions_all_runs.csv", "bootstrap.csv", "
 SEGMENT_FIGURES = ("accuracy", "ar", "rps", "rmse_score", "bias")           # what segments.csv tells about each kind of run
 SENSITIVITY_COLUMNS = ["check", "test_set", "left_out", "model", "family", "n_train", "n_test", *mm.HEADLINE_METRICS,
                        "constant_predictors", "note"]                       # columns of sensitivity.csv (see sensitivity)
+XGBOOST_SETTING_ERRORS = ("Invalid Parameter format", "could not be parsed")    # what XGBoost says of a setting of the wrong kind
 TEST_SET_TITLES = {"out": "out-of-resort (resorts the models never saw)",
                    "in": "in-resort (new trails at resorts they know)"}     # what print_summary calls the test sets
 NOTES = {  # what a reader of metrics.json must know about some figures
@@ -139,8 +144,9 @@ def freeze_problem(frozen: dict, data_path: Path, stored: bool) -> str:
     Args:
         frozen: The content of candidates.json.
         data_path: difficulty_model_data.csv. Its test runs are read only to take the signature.
-        stored: Whether the predictions of the test runs are saved. Other settings are no problem then: they
-            change how the results are worked out, but not the candidates or their predictions.
+        stored: Whether the predictions of the test runs are saved. Other settings are no problem here then,
+            because most only change how the results are worked out. all_runs_checks finds out later whether
+            one of them changed what the models predict.
 
     Returns:
         What changed, or "" if there is no problem.
@@ -769,16 +775,15 @@ def intraclass_correlation(values: np.ndarray, units: np.ndarray) -> float:
         0 when units differ no more than chance makes them (it can be a little below). NaN when there is one unit only,
         no unit has two runs, or all values are equal.
     """
-    values = pd.Series(np.asarray(values, dtype=float))
-    by_unit = values.groupby(np.asarray(units))
-    sizes, n = by_unit.size(), len(values)
+    by_unit = [own.to_numpy() for _, own in pd.Series(np.asarray(values, dtype=float)).groupby(np.asarray(units))]
+    sizes, n = np.array([len(own) for own in by_unit]), len(values)
     if not 1 < len(sizes) < n:
         return math.nan
-    between = (sizes * (by_unit.mean() - values.mean()) ** 2).sum() / (len(sizes) - 1)
-    within = ((values - by_unit.transform("mean")) ** 2).sum() / (n - len(sizes))
+    f = f_oneway(*by_unit).statistic            # mean square between units / mean square within; NaN if all values are equal
+    if np.isinf(f):
+        return 1.0                              # all runs of a unit have the same value
     typical_size = (n - (sizes ** 2).sum() / n) / (len(sizes) - 1)      # the mean size, corrected for unequal ones
-    total = between + (typical_size - 1) * within
-    return float((between - within) / total) if total > 0 else math.nan
+    return float((f - 1) / (f - 1 + typical_size))      # (between - within) / (between + (typical_size - 1) * within)
 
 
 def group_bias(df: pd.DataFrame, score: np.ndarray) -> pd.DataFrame:
@@ -845,7 +850,7 @@ def merge_check(df: pd.DataFrame, score: np.ndarray) -> dict[str, dict]:
 # ---------------------------------------------------------------- drift
 
 def category_psi(expected: pd.Series, actual: pd.Series) -> float:
-    """The PSI (model_metrics.psi) of a figure that is a text: every category is a bin.
+    """The PSI of a figure that is a text: every category is a bin (model_metrics.psi_of_shares).
 
     Args:
         expected: The reference values, none missing.
@@ -857,9 +862,8 @@ def category_psi(expected: pd.Series, actual: pd.Series) -> float:
     if expected.empty or actual.empty:
         return math.nan
     before, after = (values.value_counts(normalize=True) for values in (expected, actual))
-    before, after = (shares.reindex(before.index.union(after.index), fill_value=0).clip(lower=mc.PSI_FLOOR)
-                     for shares in (before, after))
-    return float(((after - before) * np.log(after / before)).sum())
+    categories = before.index.union(after.index)
+    return mm.psi_of_shares(before.reindex(categories, fill_value=0), after.reindex(categories, fill_value=0))
 
 
 def predictor_drift(development: pd.DataFrame, test: pd.DataFrame, spec: dict) -> list[dict]:
@@ -1166,6 +1170,21 @@ def without_constants(family: str, spec: dict, runs: pd.DataFrame) -> tuple[dict
     return spec | {name: {key: [c for c in columns if c not in left_out] for key, columns in spec[name].items()}}, left_out
 
 
+def is_setting_error(error: ValueError) -> bool:
+    """Tell whether a fit failed because a setting is of the wrong kind, such as 3.0 or a text for a whole number.
+
+    That is a mistake in the code. Any other ValueError is about the runs: they allow no fit.
+
+    Args:
+        error: What the fit raised.
+
+    Returns:
+        True for scikit-learn's error for a setting, which is a TypeError too, and for that of XGBoost, which only its text
+        tells from others.
+    """
+    return isinstance(error, TypeError) or any(text in str(error) for text in XGBOOST_SETTING_ERRORS)
+
+
 def refit(candidate: dict, spec: dict, train: pd.DataFrame, tests: dict[str, pd.DataFrame],
           six_level: bool = False) -> list[dict]:
     """Fit a frozen configuration on other runs, and measure it.
@@ -1179,8 +1198,12 @@ def refit(candidate: dict, spec: dict, train: pd.DataFrame, tests: dict[str, pd.
             tree counts at all five thresholds, and no temperature is applied, because it was found for four classes.
 
     Returns:
-        One dict per entry of tests, with the columns of SENSITIVITY_COLUMNS but for check and left_out. When the fit fails, or
-        an ordered logit does not settle, the metrics are missing and note says why.
+        One dict per entry of tests, with the columns of SENSITIVITY_COLUMNS but for check and left_out. When the runs allow no
+        fit, or an ordered logit does not settle, the metrics are missing, note says why, and so does a warning in the log.
+
+    Raises:
+        TypeError: There is a mistake in the code, such as a setting that the model does not have.
+        ValueError: A setting of the candidate is of the wrong kind (is_setting_error), which is a mistake in the code too.
     """
     target, levels = ("y6", len(mc.TARGET6_ORDER)) if six_level else ("y", len(mc.CLASS_NAMES))
     trees, temperature = candidate["n_trees"], None if six_level else candidate["temperature"]
@@ -1191,11 +1214,16 @@ def refit(candidate: dict, spec: dict, train: pd.DataFrame, tests: dict[str, pd.
     try:
         om.fit_model(model, train, train[target].astype(int), train["group_id"])
     except ValueError as error:
+        if is_setting_error(error):
+            raise
         model, note = None, f"the fit failed: {error}"
     if model is not None and not tm.has_converged(model):
         note = "the search for the coefficients did not converge"
         if isinstance(model[-1], om.OrderedLogit):              # as in the cross-validation; F2 is only a little off
             model = None
+    if model is None:
+        log.warning("candidate_%d (%s) could not be fitted again on %d other runs: %s", candidate["slot"], candidate["family"],
+                    len(train), note)
 
     rows, left_out = [], ";".join(constant)
     for test_set, runs in tests.items():
@@ -1489,6 +1517,9 @@ def prediction_checks(predictions: pd.DataFrame, frame: pd.DataFrame) -> list[st
 def all_runs_checks(all_runs: pd.DataFrame, predictions: pd.DataFrame, models: dict[str, dict], frame: pd.DataFrame,
                     changed: bool) -> list[str]:
     """Check that the models at hand, baselines included, are those that made the predictions of the test runs.
+
+    For every test run it compares the stored probabilities (p0.., after the temperature) of the three candidates and
+    the three baselines with those that the model files and the present settings give now. They may differ by 1e-6.
 
     Args:
         all_runs: The table of predictions_all_runs.csv. It says what the candidates give the test runs now.

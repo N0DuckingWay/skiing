@@ -276,7 +276,8 @@ def test_vif_is_that_of_a_regression_with_an_intercept_on_filled_values(toy):
     df = pd.DataFrame({"a": 100 + toy["sig"], "b": 100 + toy["noise"], "c": (100 + toy["sig"]).where(toy.index % 10 != 0)})
     assert va.vif_prune(df, ["a", "b"])[1]["vif"].tolist() == pytest.approx([1, 1], abs=0.01)
     filled = df["c"].fillna(df["c"].median())
-    assert va.vif_prune(df, ["a", "c"], limit=100)[1]["vif"][0] == pytest.approx(1 / (1 - np.corrcoef(df["a"], filled)[0, 1] ** 2))
+    r = np.corrcoef(df["a"], filled)[0, 1]
+    assert va.vif_prune(df, ["a", "c"], limit=100)[1]["vif"][0] == pytest.approx(1 / (1 - r ** 2))
     assert len(va.vif_prune(df, ["a", "b", "c"])[0]) == 2
 
 
@@ -370,8 +371,71 @@ def test_vif_prune_drops_what_helps_most_while_no_single_variable_is_enough(toy)
     assert dropped.index.tolist() == ["part_1", "part_0"]
     assert f"lowers the VIF of lead most, from {vif_of_lead():.3g} to {first['part_1']:.3g}" in dropped["reason"].iloc[0]
     assert f"falls under the limit, from {first['part_1']:.3g} to {second['part_0']:.3g}" in dropped["reason"].iloc[1]
-    again = va.vif_prune(df, list(df), protected="lead")[0]         # without iv all are equally strong: what helps most goes
-    assert set(df) - set(again) == {"part_1", "echo"}
+    assert "no single" in dropped["reason"].iloc[0] and "weakest of the 4" in dropped["reason"].iloc[1]
+    # Without iv the second one is chosen by its own VIF.
+    again = va.vif_prune(df, list(df), protected="lead")[1].set_index("variable")
+    left = va.vif_prune(df, [c for c in df if c != "part_1"], limit=1000)[1].set_index("variable")["vif"]
+    assert again.index[again["decision"] == "dropped"].tolist() == ["part_1", left.drop("lead").idxmax()]
+
+
+@pytest.fixture
+def grouped_slope():
+    """A run's slope is that of its group, a weak predictor, plus how it compares with the group, a strong one.
+
+    The strong one has a VIF just over the limit, the weak one is under it, and without either every VIF is fine.
+    """
+    level, beside, rest = np.random.default_rng(5).normal(size=(3, 4000))
+    df = pd.DataFrame({"grp_slope_p90_median": 0.9 * level, "slope_p90_grp_z": 1.1 * beside})
+    df["slope_p90_deg"] = df.sum(axis=1) + 0.53 * rest
+    vif = va.vif_prune(df, list(df), limit=1000)[1].set_index("variable")["vif"]
+    assert vif["grp_slope_p90_median"] < mc.VIF_LIMIT < vif["slope_p90_grp_z"] < 1.1 * mc.VIF_LIMIT < vif["slope_p90_deg"]
+    return df
+
+
+GROUPED_IV = pd.Series({"grp_slope_p90_median": 0.23, "slope_p90_grp_z": 2.09, "slope_p90_deg": 2.2})
+
+
+@pytest.mark.parametrize("protected, enough", [("slope_p90_deg", 2), (None, 3)])
+def test_vif_prune_drops_the_weakest_variable_whose_removal_is_enough(grouped_slope, protected, enough):
+    """The strong variable is over the limit itself, but it stays when a weak one can go instead."""
+    kept, log = va.vif_prune(grouped_slope, list(grouped_slope), protected=protected, iv=GROUPED_IV)
+    assert kept == ["slope_p90_grp_z", "slope_p90_deg"]
+    gone = log.iloc[0]
+    assert gone["variable"] == "grp_slope_p90_median" and gone["vif"] < mc.VIF_LIMIT
+    assert gone["reason"].startswith("VIF ") and f"weakest of the {enough} whose removal is enough" in gone["reason"]
+
+
+def test_vif_prune_without_iv_drops_the_highest_vif_whose_removal_is_enough(grouped_slope):
+    kept, log = va.vif_prune(grouped_slope, list(grouped_slope), protected="slope_p90_deg")
+    assert kept == ["grp_slope_p90_median", "slope_p90_deg"] and "highest VIF of the 2" in log["reason"][0]
+    # That strongest_first prefers the bands "over X degrees" doesn't count: nothing is known of the strength.
+    named = grouped_slope.rename(columns={"slope_p90_grp_z": mc.OVER_BAND_COLUMNS[0]})
+    assert va.vif_prune(named, list(named), protected="slope_p90_deg")[0] == kept
+    assert va.vif_prune(grouped_slope, list(grouped_slope))[0] == ["grp_slope_p90_median", "slope_p90_grp_z"]
+
+
+def test_vif_prune_drops_the_highest_vif_while_no_single_removal_is_enough(toy):
+    """Two pairs that have nothing to do with each other: one of each has to go, and the closer pair comes first."""
+    rng = np.random.default_rng(4)
+    df = pd.DataFrame({"far": toy["sig"], "far_twin": toy["sig"] + 0.3 * rng.normal(size=len(toy)),
+                       "close": toy["noise"], "close_twin": toy["noise"] + 0.1 * rng.normal(size=len(toy))})
+    first = va.vif_prune(df, list(df), limit=1000)[1].set_index("variable")["vif"]
+    iv = pd.Series({"far": 0.1, "far_twin": 0.2, "close": 0.3, "close_twin": 0.4})
+    log = va.vif_prune(df, list(df), iv=iv)[1]
+    dropped = log[log["decision"] == "dropped"]
+    assert dropped["variable"].tolist() == [first.idxmax(), "far"] and first.idxmax().startswith("close")
+    assert first["far"] < first["far_twin"]                         # the second goes for being weak, not for its VIF
+    assert "highest VIF" in dropped["reason"][0] and "no single" in dropped["reason"][0]
+    assert "weakest of the 2" in dropped["reason"][1]
+
+
+def test_vif_prune_says_when_only_one_variable_would_do(toy):
+    """No "weakest of the 1"."""
+    iv = pd.Series({"sig": 2.0, "sig2": 1.0, "noise": 0.0})
+    reason = va.vif_prune(toy, ["sig", "sig2", "noise"], protected="sig", iv=iv)[1]["reason"][0]
+    assert "the only one whose removal is enough" in reason and "weakest" not in reason
+    constant = va.vif_prune(toy, ["sig", "const", "noise"])[1]["reason"][0]
+    assert "the only one whose removal is enough" in constant
 
 
 def test_linear_redundancy_gives_up_the_weakest_variable_for_the_strongest(toy):
@@ -440,7 +504,8 @@ def test_linear_redundancy_drops_what_does_not_rise_or_falls_the_wrong_way(toy):
 def test_indicator_columns_are_judged_as_above_zero(toy):
     """The first two are positive for the same runs, but there one falls while the other rises."""
     positive, size = toy["sig"] > 0, toy["noise"].clip(-3, 3)
-    df = pd.DataFrame({"slope_over_40_pct": np.where(positive, 30 - size, 0), "along_over_40_pct": np.where(positive, 30 + size, 0),
+    df = pd.DataFrame({"slope_over_40_pct": np.where(positive, 30 - size, 0),
+                       "along_over_40_pct": np.where(positive, 30 + size, 0),
                        "rock_inside_pct": np.where(toy["sig"] + toy["gappy"].fillna(0) > 0, 30 - 5 * toy["sig"], 0)})
     assert va.correlation_clusters(df, list(df), mc.LINEAR_CLUSTER_RHO).nunique() == 3
     table = va.bivariate_table(df, toy["y"], list(df)).assign(monotone=False)
@@ -556,7 +621,8 @@ def test_excluded_band_does_not_take_its_cluster_with_it(toy):
 def test_leakage_alarm_stops_the_run(toy):
     leaky = toy.assign(forest_inside_pct=toy["y"] * 30.0)
     with pytest.raises(SystemExit, match="leakage"):
-        va.selection_funnel(leaky, leaky["y"], ["sig", "forest_inside_pct"], allowed={"sig", "forest_inside_pct"}, expected_sign={"sig": 0, "forest_inside_pct": 0})
+        va.selection_funnel(leaky, leaky["y"], ["sig", "forest_inside_pct"], allowed={"sig", "forest_inside_pct"},
+                            expected_sign={"sig": 0, "forest_inside_pct": 0})
     falling = toy.assign(forest_inside_pct=100 - toy["y"] * 30.0)
     with pytest.raises(SystemExit, match="forest_inside_pct"):
         va.selection_funnel(falling, falling["y"], ["forest_inside_pct"], {"forest_inside_pct"}, mc.EXPECTED_SIGN)
@@ -580,7 +646,8 @@ def test_spec_records_how_each_column_is_treated(toy):
         "columns": list(df), "log": ["length_m"], "share": ["slope_over_30_pct", "rock_near_pct"],     # z is below 0 in places
         "indicator": ["slope_over_30_pct"], "spline": [], "categorical": ["grooming_cat"],
         "monotone": ["slope_p90_deg", "slope_over_30_pct", "slope_p90_grp_z"]}
-    assert va.spec_entry(df, ["slope_p90_deg"]) == dict.fromkeys(SPEC_KEYS, []) | {"columns": ["slope_p90_deg"], "monotone": ["slope_p90_deg"]}
+    assert va.spec_entry(df, ["slope_p90_deg"]) == dict.fromkeys(SPEC_KEYS, []) | {
+        "columns": ["slope_p90_deg"], "monotone": ["slope_p90_deg"]}
 
 
 def test_funnel_marks_text_and_mostly_zero_columns(toy):

@@ -151,7 +151,8 @@ def make_model_frame(n: int = 600, groups: int = 30, seed: int = 0) -> pd.DataFr
         road_path_near_pct=some(0.2) * rng.uniform(0, 40, total), unmapped_pct=some(0.7) * rng.uniform(0, 100, total),
         forest_total_pct=df["forest_inside_pct"] + df["forest_near_pct"],
         gladed=some(0.1), lit=some(0.05), oneway=some(0.3), is_road=some(0.03),
-        grooming_cat=rng.choice(["untagged", "classic", "mogul", "backcountry", "other"], total, p=[0.55, 0.25, 0.07, 0.05, 0.08]),
+        grooming_cat=rng.choice(["untagged", "classic", "mogul", "backcountry", "other"], total,
+                                p=[0.55, 0.25, 0.07, 0.05, 0.08]),
         aspect_main_deg=aspect, aspect_missing=np.isnan(aspect).astype(int),
         northness=np.nan_to_num(np.cos(np.radians(aspect))), eastness=np.nan_to_num(np.sin(np.radians(aspect))),
         aspect_spread=np.where(np.isnan(aspect), 1.0, rng.uniform(0, 1, total)))
@@ -191,7 +192,8 @@ def make_model_frame(n: int = 600, groups: int = 30, seed: int = 0) -> pd.DataFr
     # Splits: whole groups out, then whole trails of the other groups, but never a group's first trail.
     inside = df[(rows < n) & (group % 5 != 0)]
     trails = inside.drop_duplicates("trail_id")
-    drawn = rng.choice(trails.loc[trails["group_id"].duplicated(), "trail_id"], round(mc.IN_RESORT_SHARE * len(trails)), replace=False)
+    drawn = rng.choice(trails.loc[trails["group_id"].duplicated(), "trail_id"], round(mc.IN_RESORT_SHARE * len(trails)),
+                       replace=False)
     df["split"] = pd.Series(np.nan, index=rows, dtype="str")
     df.loc[(rows < n) & (group % 5 == 0), "split"] = "test"
     df.loc[inside.index, "split"] = np.where(inside["trail_id"].isin(drawn), "test_in", "dev")
@@ -234,7 +236,8 @@ def make_manifests(frame: pd.DataFrame) -> dict[str, dict]:
                       | {name: fold.value_counts().sort_index().tolist() for name, fold in folds.items()},
         "class_shares": {name: shares(runs["y"]) for name, runs in model.groupby("split")}
                         | {name: [shares(y) for _, y in dev["y"].groupby(fold)] for name, fold in folds.items()},
-        "largest_groups": {name: [{"group_id": group, "rows": int(n), "share": float(n / size[name])} for group, n in rows.items()]
+        "largest_groups": {name: [{"group_id": group, "rows": int(n), "share": float(n / size[name])}
+                                  for group, n in rows.items()]
                            for name, rows in largest.items()},
         "rows_by_split": size.to_dict()}
     made_up = {"inputs": {"made_up": {"path": "made up", "size": 1, "mtime_ns": 1}}}
@@ -242,7 +245,8 @@ def make_manifests(frame: pd.DataFrame) -> dict[str, dict]:
         "difficulty_dataset.json": made_up | {
             "rules_hash": bd.rules_hash(), "input_snapshot": "2026-11-08T21:21:35Z",
             "rows_by_raw_label": frame["difficulty_raw"].fillna(bd.NO_LABEL).value_counts().to_dict(),
-            "groups": {"n_groups": int(frame["group_id"].nunique()), "largest_share": float(frame["group_id"].value_counts(normalize=True).max()),
+            "groups": {"n_groups": int(frame["group_id"].nunique()),
+                       "largest_share": float(frame["group_id"].value_counts(normalize=True).max()),
                        "rebuilt": []},
             "untagged_counts": {name: int(len(frame) - frame[name].sum()) for name in ("gladed", "lit", "oneway")},
             "feature_ids_attached": True},

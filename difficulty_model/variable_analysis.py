@@ -393,36 +393,41 @@ def cluster_keepers(clusters: pd.Series, iv: pd.Series) -> pd.Series:
 
 def vif_prune(df: pd.DataFrame, columns: list[str], limit: float = mc.VIF_LIMIT, protected: str | None = None,
               iv: pd.Series | None = None) -> tuple[list[str], pd.DataFrame]:
-    """Drop variables that the others predict together, the worst first.
+    """Drop variables that the others predict together, one at a time, until every VIF is under a limit.
 
     The variance inflation factor (VIF) of a variable is 1 / (1 - R^2) of a linear regression on
     all the others: 1 when they say nothing about it, infinite when they give it exactly.
 
+    While some VIF is over the limit, the first of these rules that applies says which variable goes:
+
+    1. Of the variables whose removal alone brings every VIF under the limit, the weakest one. It may
+       be under the limit itself, and so a strong variable that is over it can stay.
+    2. No single removal is enough: the one with the highest VIF among those that are over the limit,
+       leaving out the protected one.
+    3. No single removal is enough and only the protected one is over the limit: the one whose removal
+       lowers the VIF of the protected one most. So one that has nothing to do with it stays.
+
     Args:
         df: The runs. Missing values count as the variable's median.
         columns: The variables, numbers only.
-        limit: Variables are dropped one at a time until every VIF is under this.
+        limit: What every VIF must be under in the end.
         protected: A variable that stays however high its VIF is: the others give way until its
-            VIF is under the limit too. While any other is over the limit, the one of them with the
-            highest VIF goes. When only the protected one is, the weakest goes of the variables whose
-            removal alone brings its VIF under the limit. If there is none, the one goes whose removal
-            lowers its VIF most. So one that has nothing to do with it stays. A constant can't be
-            protected, as its VIF never falls.
-        iv: iv_mean of each variable, by name, which says which is the weakest (strongest_first). Only
-            used with protected. Without it, or when several are equally weak, the one goes that lowers
-            the VIF of protected most.
+            VIF is under the limit too. A constant can't be protected, as its VIF never falls.
+        iv: iv_mean of each variable, by name. The weakest one of rule 1 is the last of
+            strongest_first; of several that are equally weak the one with the highest VIF goes.
+            Without iv nothing is known of the strength, and rule 1 drops the one with the highest
+            VIF of those whose removal is enough.
 
     Returns:
         A (kept, log) tuple. kept lists the variables that stay, in the order given. log has one
         row per variable: variable, vif (when it was dropped, or at the end), decision ("kept" or
-        "dropped") and reason (empty when kept). The dropped ones come first, in order. A variable
-        may be dropped with a VIF under the limit to lower that of the protected one; its reason
-        says so, with that VIF before and after, and which of the two rules above chose it.
+        "dropped") and reason (empty when kept). The dropped ones come first, in order. The reason
+        gives the VIF and the rule that chose the variable. When its removal is enough and one other
+        variable was over the limit, it names that one, with its VIF before and after.
     """
     values = df[columns].astype(float)
     values = values.fillna(values.median())
     constant = values.columns[values.nunique() == 1]
-    strength = pd.Series(0.0, index=columns) if iv is None else iv
     kept, log = list(columns), []
 
     def vif_among(variable: str, together: list[str]) -> float:
@@ -433,25 +438,41 @@ def vif_prune(df: pd.DataFrame, columns: list[str], limit: float = mc.VIF_LIMIT,
         with np.errstate(divide="ignore", invalid="ignore"):        # an R^2 of exactly 1
             return variance_inflation_factor(design, together.index(variable) + 1)
 
+    def vif_without(gone: str, variable: str) -> float:
+        """VIF a variable would have if another one of the kept ones went."""
+        return vif_among(variable, [k for k in kept if k != gone])
+
+    def change(variable: str, gone: str) -> str:
+        """The VIF of a variable now and after another one went, for the log."""
+        return f"from {vif[variable]:.3g} to {vif_without(gone, variable):.3g}"
+
     while kept:
         vif = pd.Series({c: vif_among(c, kept) for c in kept})
         if vif.max() < limit:
             log += [{"variable": c, "vif": vif[c], "decision": "kept", "reason": ""} for c in kept]
             break
         others = vif[(vif.index != protected) | vif.index.isin(constant)]
-        worst = others.idxmax()
-        reason = f"VIF {vif[worst]:.3g}"
-        if vif[worst] < limit:                                      # only the protected one is over the limit
-            after = pd.Series({c: vif_among(protected, [k for k in kept if k != c]) for c in others.index})
-            enough = after[after < limit].sort_values(ascending=False, kind="stable")
-            worst = strongest_first(enough.index, strength)[-1] if len(enough) else after.idxmin()
-            change = f"from {vif[protected]:.3g} to {after[worst]:.3g}"
-            reason = f"VIF {vif[worst]:.3g}, but " + (
-                f"without it the VIF of {protected} falls under the limit, {change}; the weakest of the {len(enough)} that "
-                "would do" if len(enough) else
-                f"dropping it lowers the VIF of {protected} most, {change}; no single variable is enough")
+        over = vif.index[vif >= limit]                              # a removal never raises the VIF of another variable
+        enough = [c for c in others.index if all(vif_without(c, k) < limit for k in over if k != c)]
+        if enough:
+            by_vif = vif[enough].sort_values(kind="stable").index
+            worst = by_vif[-1] if iv is None else strongest_first(by_vif, iv)[-1]
+            effect, relieved = "every VIF is under the limit", [k for k in over if k != worst]
+            if len(relieved) == 1:
+                effect = f"the VIF of {relieved[0]} falls under the limit, {change(relieved[0], worst)}"
+            rule = "the only one" if len(enough) == 1 else (
+                f"the {'highest VIF' if iv is None else 'weakest'} of the {len(enough)}")
+            reason = f"without it {effect}; {rule} whose removal is enough"
+        elif others.max() >= limit:
+            worst = others.idxmax()
+            reason = "the highest VIF of those that may go; no single removal is enough"
+        else:                                                       # only the protected one is over the limit
+            worst = min(others.index, key=lambda c: vif_without(c, protected))
+            reason = (f"dropping it lowers the VIF of {protected} most, {change(protected, worst)}; "
+                      "no single removal is enough")
         kept.remove(worst)
-        log.append({"variable": worst, "vif": vif[worst], "decision": "dropped", "reason": reason})
+        log.append({"variable": worst, "vif": vif[worst], "decision": "dropped",
+                    "reason": f"VIF {vif[worst]:.3g}; {reason}"})
     return kept, pd.DataFrame(log, columns=["variable", "vif", "decision", "reason"])
 
 
@@ -532,7 +553,7 @@ def linear_redundancy(df: pd.DataFrame, y: np.ndarray, columns: list[str], table
     but one of each cluster that correlates at LINEAR_CLUSTER_RHO; and what vif_prune drops.
     Excluded variables go first so that they can't take the place of one that may be used. The
     strongest variable left after the clusters is protected from vif_prune: the others together often
-    explain it best, and then it would be the first to go, and its whole cluster with it.
+    explain it best, and then it could be the first to go, and its whole cluster with it.
 
     Args:
         df: The development runs.

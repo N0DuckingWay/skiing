@@ -18,6 +18,12 @@ columns. All that is learned from data (caps, medians, scales, categories, coeff
 learned in fit, so a model fitted on training runs knows nothing about other runs. predict_proba
 gives one column per class, easiest first (classes_).
 
+No model calls a class impossible. The ordered logits (B1, B2, F1), the random forest (F3) and F5
+could give a class exactly 0, which makes the log loss infinite when that class is the right one, so
+they add PROB_FLOOR to every class (with_floor). The others don't need it: B0 gives the shares of the
+classes, and F2, F4 and F6 end in a softmax, which only gives 0 when the scores of two classes are over
+100 apart, far more than capped inputs and a limited number of trees lead to.
+
 Use fit_model rather than fit: XGBoost needs the group of every run to decide how many trees to
 grow, and fit_model hands the groups on to the models that want them.
 
@@ -65,6 +71,20 @@ LINEAR_STEPS = ("log", "share", "indicator", "spline")  # spec keys that change 
 
 # ---------------------------------------------------------------- estimators
 
+def with_floor(proba: np.ndarray, floor: float) -> np.ndarray:
+    """Give every class a little probability, so that none is called impossible.
+
+    Args:
+        proba: (n, K) array of class probabilities whose rows add up to 1.
+        floor: What is added to each of them before the rows are scaled to add up to 1 again.
+
+    Returns:
+        The new probabilities: (n, K) array, none under floor / (1 + K * floor). Every one is changed by
+        the same rising rule, so the order of the classes in a row and of the runs in a column stays.
+    """
+    return (proba + floor) / (1 + proba.shape[1] * floor)
+
+
 class PriorClassifier(DummyClassifier):
     """Gives every run the class shares of the training runs (B0)."""
 
@@ -87,8 +107,13 @@ class OrderedLogit(ProbabilityClassifier):
     no intercept, so the columns of X must not add up to a constant (a full set of 0/1 columns
     for the categories of one predictor does).
 
+    predict_proba adds a little to every class (with_floor). F is 0 or 1 to the last digit for a run far
+    from a threshold, and the classes beyond it would get exactly 0.
+
     Args:
         distr: The distribution F: "logit", or "probit" for the normal distribution.
+        prob_floor: What is added to the probability of every class. It is kept with the fitted model, so a
+            later change of PROB_FLOOR does not change what a saved model predicts.
 
     Attributes:
         classes_: The classes, easiest first.
@@ -99,8 +124,9 @@ class OrderedLogit(ProbabilityClassifier):
         result_: The statsmodels result. It holds the training rows, which summary_frame needs.
     """
 
-    def __init__(self, distr: str = "logit"):
+    def __init__(self, distr: str = "logit", prob_floor: float = mc.PROB_FLOOR):
         self.distr = distr
+        self.prob_floor = prob_floor
 
     def fit(self, X, y) -> OrderedLogit:
         """Find the coefficients by maximum likelihood.
@@ -123,7 +149,8 @@ class OrderedLogit(ProbabilityClassifier):
 
     def predict_proba(self, X) -> np.ndarray:
         """Probability of each class: (n, K) array."""
-        return self.result_.model.predict(self.result_.params, exog=validate_data(self, X, reset=False))
+        proba = self.result_.model.predict(self.result_.params, exog=validate_data(self, X, reset=False))
+        return with_floor(proba, self.prob_floor)
 
     def summary_frame(self, groups) -> pd.DataFrame:
         """Table of the coefficients and how certain they are.
@@ -157,17 +184,16 @@ class CumulativeOrdinalClassifier(ProbabilityClassifier):
     the threshold before it is lowered to it. The class probabilities are the differences.
 
     Lowering an answer leaves nothing for the class between the two thresholds, but no class is
-    impossible. So a little is added to every class, and the row is scaled to add up to 1 again. This
-    changes the answers to one threshold by the same rule for every run: the run that was more likely to
-    be harder than class k still is, and monotone_columns still holds.
+    impossible. So a little is added to every class (with_floor). This changes the answers to one
+    threshold by the same rule for every run: the run that was more likely to be harder than class k
+    still is, and monotone_columns still holds.
 
     Args:
         base_estimator: The yes/no classifier.
         monotone_columns: Columns of X whose growth must never lower the answers. base_estimator
             must be an XGBClassifier then, and X a DataFrame. None or empty for no such rule.
-        prob_floor: What is added to the probability of every class. With K classes none is then under
-            prob_floor / (1 + K * prob_floor). It is kept with the fitted model, so a later change of
-            PROB_FLOOR does not change what a saved model predicts.
+        prob_floor: What is added to the probability of every class. It is kept with the fitted model, so a
+            later change of PROB_FLOOR does not change what a saved model predicts.
 
     Attributes:
         classes_: The classes, easiest first.
@@ -219,8 +245,28 @@ class CumulativeOrdinalClassifier(ProbabilityClassifier):
     def predict_proba(self, X) -> np.ndarray:
         """Probability of each class: (n, K) array."""
         harder = np.column_stack([model.predict_proba(X)[:, 1] for model in self.estimators_]).astype(float)
-        proba = -np.diff(np.minimum.accumulate(harder, axis=1), axis=1, prepend=1, append=0)
-        return (proba + self.prob_floor) / (1 + proba.shape[1] * self.prob_floor)
+        return with_floor(-np.diff(np.minimum.accumulate(harder, axis=1), axis=1, prepend=1, append=0), self.prob_floor)
+
+
+class FlooredRandomForest(RandomForestClassifier):
+    """A random forest that never calls a class impossible (F3).
+
+    A class that none of the leaves of a run has seen would get exactly 0. So a little is added to every
+    class (with_floor).
+
+    Attributes:
+        prob_floor_: What is added: PROB_FLOOR at the time of the fit. A later change of the setting does
+            not change what a saved model predicts.
+    """
+
+    def fit(self, X, y, sample_weight=None) -> FlooredRandomForest:
+        """Grow the trees, as RandomForestClassifier does."""
+        self.prob_floor_ = mc.PROB_FLOOR
+        return super().fit(X, y, sample_weight)
+
+    def predict_proba(self, X) -> np.ndarray:
+        """Probability of each class: (n, K) array."""
+        return with_floor(super().predict_proba(X), self.prob_floor_)
 
 
 class GroupedEarlyStopping(ProbabilityClassifier):
@@ -507,11 +553,11 @@ def build_model(family: str, params: dict, spec: dict, n_trees: int | list[int] 
     else:
         entry = spec[mc.FAMILY_LISTS[family]]
     if family in ("B1", "B2", "F1"):
-        model = OrderedLogit(**params)
+        model = OrderedLogit(prob_floor=mc.PROB_FLOOR, **params)
     elif family == "F2":
         model = LogisticRegression(solver="saga", random_state=mc.SEED, **params)   # the one solver for elastic net
     elif family == "F3":
-        model = RandomForestClassifier(n_jobs=1, random_state=mc.SEED, **params)
+        model = FlooredRandomForest(n_jobs=1, random_state=mc.SEED, **params)
     elif family == "F6":
         model = SilentMLPClassifier(early_stopping=False, random_state=mc.SEED, **params)   # its own would split groups
     else:

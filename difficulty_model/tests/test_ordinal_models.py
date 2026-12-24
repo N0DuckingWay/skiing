@@ -79,8 +79,9 @@ def test_prior_classifier_gives_everyone_the_class_shares(ordinal_data):
 
 def test_ordered_logit_recovers_signs_and_gives_probabilities(ordinal_data):
     X, y, g = ordinal_data
-    m = om.OrderedLogit().fit(X[["a", "b"]], y)
+    m = om.OrderedLogit(prob_floor=0).fit(X[["a", "b"]], y)
     p = m.predict_proba(X[["a", "b"]])
+    assert om.OrderedLogit().fit(X[["a", "b"]], y).predict_proba(X[["a", "b"]]) == pytest.approx((p + 0.001) / 1.004)
     assert p.shape == (1200, 4) and np.allclose(p.sum(1), 1) and (p >= 0).all()
     assert m.coef_[0] > 1 and m.coef_[1] < 0 and list(m.classes_) == [0, 1, 2, 3] and m.converged_
     assert {"coef", "se_cluster", "p", "odds_ratio"} <= set(m.summary_frame(g).columns)
@@ -182,16 +183,19 @@ def test_cumulative_classifier_gives_every_class_a_little():
         assert (np.diff(harder[order, k]) >= -1e-12).all() and np.abs(harder[:, k] - repaired[:, k]).max() < 0.004
 
 
-def test_floor_is_part_of_the_fitted_model(ordinal_data, monkeypatch):
+@pytest.mark.parametrize("family", ["B1", "B2", "F1", "F3", "F5"])
+def test_floor_is_part_of_the_fitted_model(ordinal_data, monkeypatch, family):
     """A later change of the setting must not change what a frozen model predicts."""
     X, y, g = ordinal_data
-    model = om.fit_model(om.build_model("F5", {}, SPEC, n_trees=5), X, y, g)
+    model = om.fit_model(om.build_model(family, FEW_TREES.get(family, {}), SPEC, n_trees=5), X, y, g)
     before, file = model.predict_proba(X), io.BytesIO()
     joblib.dump(model, file)
     monkeypatch.setattr(mc, "PROB_FLOOR", 0.1)
     file.seek(0)
     assert np.array_equal(joblib.load(file).predict_proba(X), before)
-    assert om.build_model("F5", {}, SPEC)[-1].estimator.prob_floor == 0.1   # a new model takes the setting of now
+    # A new model takes the setting of now: what is left of the probabilities without a floor is 1 / 1.4 of them.
+    new = om.fit_model(om.build_model(family, FEW_TREES.get(family, {}), SPEC, n_trees=5), X, y, g).predict_proba(X)
+    assert new == pytest.approx((before * 1.004 - 0.001 + 0.1) / 1.4)
 
 
 def test_cumulative_classifier_fits_one_model_per_threshold():
@@ -210,7 +214,8 @@ def test_cumulative_classifier_fits_one_model_per_threshold():
 
 def test_grouped_early_stopping_modes(ordinal_data):
     X, y, g = ordinal_data
-    es = om.GroupedEarlyStopping(XGBClassifier(n_estimators=300, early_stopping_rounds=10, max_depth=2)).fit(X[NUMBERS], y, groups=g)
+    stopping = XGBClassifier(n_estimators=300, early_stopping_rounds=10, max_depth=2)
+    es = om.GroupedEarlyStopping(stopping).fit(X[NUMBERS], y, groups=g)
     assert 0 < es.best_iteration_ < 300
     fixed = om.GroupedEarlyStopping(XGBClassifier(n_estimators=300, max_depth=2), n_trees_fixed=25).fit(X[NUMBERS], y)
     assert fixed.predict_proba(X[NUMBERS]).shape == (1200, 4)
@@ -270,7 +275,8 @@ def test_clipper_and_temperature():
     t = om.TemperatureScaler().fit(p, y)
     assert t.temperature_ > 1 and log_loss(y, t.transform(p)) < log_loss(y, p)
     assert t.temperature_ == pytest.approx(3, rel=0.1) and t.transform(p) == pytest.approx(honest, abs=0.03)
-    assert om.TemperatureScaler().fit(honest ** 0.5 / (honest ** 0.5).sum(1, keepdims=True), y).temperature_ == pytest.approx(0.5, rel=0.1)
+    unsure = honest ** 0.5 / (honest ** 0.5).sum(1, keepdims=True)
+    assert om.TemperatureScaler().fit(unsure, y).temperature_ == pytest.approx(0.5, rel=0.1)
 
 
 def test_clipper_ignores_missing_values_and_keeps_names():
@@ -401,6 +407,29 @@ def test_every_family_fits_clones_and_predicts(ordinal_data):
     assert om.fit_model(om.build_model("F1", {}, SPEC), X, y, g)[-1].converged_
 
 
+def clear_cut_runs(seed):
+    """A (X, y, groups) tuple like ordinal_data, but the class follows from the slope with hardly any chance in it."""
+    rng = np.random.default_rng(seed)
+    x = rng.normal(size=(1200, 3))
+    y = np.digitize(40 * x[:, 0] - 0.5 * x[:, 1] + rng.logistic(size=1200), [-28, 0, 28])
+    X = pd.DataFrame(x, columns=NUMBERS).assign(cat=rng.choice(list("vwxyz"), 1200), gappy=x[:, 2],
+                                                slope_p90_deg=20 + 6 * x[:, 0], slope_p90_grp_rank=x[:, 0])
+    return X, y, rng.integers(0, 40, 1200)
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_no_family_calls_a_class_impossible(family):
+    """An exact 0 makes the log loss infinite if that class is the right one."""
+    model = om.fit_model(om.build_model(family, FEW_TREES.get(family, {}), SPEC), *clear_cut_runs(seed=0))
+    new, _, _ = clear_cut_runs(seed=1)
+    numbers = [*NUMBERS, "gappy", "slope_p90_deg", "slope_p90_grp_rank"]
+    new.loc[0, numbers], new.loc[1, numbers] = 1e6, -1e6            # beyond all it was fitted on
+    p = model.predict_proba(new)
+    assert (p > 0).all() and p.sum(axis=1) == pytest.approx(np.ones(1200))
+    if family in ("B1", "B2", "F1", "F3"):      # these would give 0 without the floor; F5 would where its thresholds cross
+        assert p.min() == pytest.approx(mc.PROB_FLOOR / (1 + 4 * mc.PROB_FLOOR), rel=1e-3)
+
+
 def test_families_repeat_and_survive_saving(ordinal_data):
     X, y, g = ordinal_data
     g = pd.Series(g).map("g{}".format)                          # group ids are text in the dataset
@@ -509,7 +538,8 @@ def test_every_family_fits_the_modeling_dataset(model_frame):
     tree = BASE | {"columns": mc.ALLOWLIST, "categorical": ["grooming_cat"], "monotone": mc.MONOTONE_UP,
                    "share": [c for c in mc.ALLOWLIST if c.endswith("_pct")], "log": ["length_m", "vertical_m"]}
     linear = BASE | {"columns": ["slope_p90_deg", "length_m", "forest_total_pct", "gladed", "grooming_cat"],
-                     "categorical": ["grooming_cat"], "share": ["forest_total_pct"], "log": ["length_m"], "spline": ["slope_p90_deg"]}
+                     "categorical": ["grooming_cat"], "share": ["forest_total_pct"], "log": ["length_m"],
+                     "spline": ["slope_p90_deg"]}
     spec = {"linear": linear, "linear_full": tree, "tree": tree}
     for fam in FAMILIES:            # y is a float column and the group ids are text, as in the CSV
         m = om.fit_model(om.build_model(fam, FEW_TREES.get(fam, {}), spec), dev, dev["y"], dev["group_id"])

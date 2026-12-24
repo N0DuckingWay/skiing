@@ -7,6 +7,7 @@ import json
 import logging
 import shutil
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +16,7 @@ import pytest
 import xgboost as xgb
 from scipy.special import softmax
 from scipy.stats import binomtest, f_oneway
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.inspection import permutation_importance
 
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
@@ -530,6 +532,9 @@ def test_intraclass_correlation_is_that_of_the_analysis_of_variance():
     typical = (7 - (4 + 9 + 4) / 7) / 2                         # mean size of the units, corrected for their differences
     assert ev.intraclass_correlation(values, units) == pytest.approx((f - 1) / (f - 1 + typical))
     assert ev.intraclass_correlation(np.array([1.0, 1, 0, 0]), np.array(list("aabb"))) == 1
+    # Two units of two: the mean squares are 16 between them and 2 within, so it is (16 - 2) / (16 + 2).
+    assert ev.intraclass_correlation(np.array([1.0, 5, 3, 7]), np.array(list("abab"))) == pytest.approx(7 / 9, abs=1e-12)
+    assert np.isnan(ev.intraclass_correlation(np.full(4, 0.1), np.array(list("aabb"))))
     assert np.isnan(ev.intraclass_correlation(values, np.arange(7))) and np.isnan(ev.intraclass_correlation(values, np.zeros(7)))
 
 
@@ -659,6 +664,15 @@ def test_psi_compares_scores_and_predictors_with_the_development_runs(drift):
     before, after = (frame.loc[where, "grooming_cat"].value_counts(normalize=True) for where in (dev, out))
     after = after.reindex(before.index, fill_value=0).clip(lower=mc.PSI_FLOOR)
     assert rows["grooming_cat"]["psi"] == pytest.approx(((after - before) * np.log(after / before)).sum())
+
+
+def test_category_psi_is_that_of_the_shares():
+    """As worked out by hand; a category that one side lacks counts as an empty bin."""
+    before, after = pd.Series(list("aaabbbbbcc")), pd.Series(list("aabbbddddd"))
+    old, new = np.array([0.3, 0.5, 0.2, 1e-4]), np.array([0.2, 0.3, 1e-4, 0.5])
+    expected = ((new - old) * np.log(new / old)).sum()
+    assert ev.category_psi(before, after) == pytest.approx(expected, abs=1e-12)
+    assert np.isnan(ev.category_psi(before, after[:0])) and np.isnan(ev.category_psi(before[:0], after))
 
 
 def test_score_only_summary(drift):
@@ -878,17 +892,42 @@ def test_sensitivity_leaves_out_a_predictor_that_became_constant(refitted):
 
 
 @pytest.mark.filterwarnings("ignore:Maximum Likelihood optimization failed")
-def test_a_refit_that_fails_says_why_and_stops_nothing(model_frame, monkeypatch):
+def test_a_refit_that_fails_says_why_and_stops_nothing(model_frame, monkeypatch, caplog):
     frame = model_frame.assign(test_set=ev.test_set_labels(model_frame, quick=False))
     dev, tests = frame[frame["split"] == "dev"], {"out": frame[frame["test_set"] == "out"]}
     lost = dev[dev["y"] != 3]                   # three tree counts, but only two thresholds
     [row] = ev.refit(REFIT[2], REAL_SPEC, lost, tests)
     assert row["note"] and np.isnan(row["rps"]) and row["n_train"] == len(lost)
+    [warning] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert all(text in warning for text in ("candidate_3", "F5", row["note"]))
+    caplog.clear()
     monkeypatch.setattr(mc, "LOGIT_MAX_ITER", 1)
     [row] = ev.refit(REFIT[0], REAL_SPEC, dev, tests)
     assert "converge" in row["note"] and np.isnan(row["accuracy"])
-    with pytest.raises(TypeError):              # a mistake in the code is no failed fit
-        ev.refit(REFIT[0] | {"params": {"no_such_setting": 1}}, REAL_SPEC, dev, tests)
+    [warning] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert all(text in warning for text in ("candidate_1", "F1", "converge"))
+
+
+@pytest.mark.parametrize("candidate, params", [
+    (0, {"no_such_setting": 1}), (1, {"max_depth": 3.0}), (1, {"max_depth": "deep"}), (2, {"max_depth": 3.0}),
+    (1, {"learning_rate": "fast"}), ("F2", {"C": "typo"}), ("F3", {"max_depth": 3.0})])
+def test_a_refit_with_a_setting_of_the_wrong_kind_stops(model_frame, candidate, params):
+    """That is a mistake in the code and no failed fit. For F4 and F5 XGBoost gives a plain ValueError."""
+    dev = model_frame[model_frame["split"] == "dev"]
+    wrong = REFIT[candidate] if isinstance(candidate, int) else {
+        "slot": 1, "family": candidate, "n_trees": None, "temperature": None}
+    with pytest.raises((TypeError, ValueError)):
+        ev.refit(wrong | {"params": params}, REAL_SPEC, dev, {"out": dev[:50]})
+
+
+def test_a_refit_of_the_multinomial_logit_that_does_not_settle_keeps_its_figures(model_frame, caplog):
+    """It is only a little off, which is no failure. The note says so in the table."""
+    dev = model_frame[model_frame["split"] == "dev"]
+    f2 = {"slot": 1, "family": "F2", "params": {"max_iter": 1}, "n_trees": None, "temperature": None}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        [row] = ev.refit(f2, REAL_SPEC, dev, {"out": dev[:50]})
+    assert "converge" in row["note"] and np.isfinite(row["rps"]) and not caplog.records
 
 
 # ---------------------------------------------------------------- the whole script, --quick

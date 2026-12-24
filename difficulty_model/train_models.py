@@ -453,7 +453,8 @@ def within_one_se(families: Iterable[str], best: str, pair_diff: pd.DataFrame) -
     return [f for f in families if f == best or gaps.loc[(f, best), "diff"] <= gaps.loc[(f, best), "se"]]
 
 
-def choose_candidates(leaderboard: pd.DataFrame, pair_diff: pd.DataFrame, po_violated: bool) -> list[dict]:
+def choose_candidates(leaderboard: pd.DataFrame, pair_diff: pd.DataFrame, po_violated: bool,
+                      po_unknown: bool = False) -> list[dict]:
     """Choose the three families that go to the test.
 
     1. The transparent benchmark: F1. It is F2 instead when F1 has no valid score, or when F1 did not
@@ -468,6 +469,8 @@ def choose_candidates(leaderboard: pd.DataFrame, pair_diff: pd.DataFrame, po_vio
         pair_diff: The differences between the families, as for within_one_se.
         po_violated: Whether F1 did not pass that check: some row of odds_check violates the assumption,
             or could not be estimated, which must not count as a pass.
+        po_unknown: Whether the only thing in the way was that rows could not be estimated: none is known
+            to violate the assumption. The choice is the same, but the reason says so.
 
     Returns:
         Three dicts with slot (1 to 3, as above), family and reason (why, for people to read).
@@ -483,16 +486,16 @@ def choose_candidates(leaderboard: pd.DataFrame, pair_diff: pd.DataFrame, po_vio
     if "F1" not in rps.index and "F2" not in rps.index:
         sys.exit("Neither F1 nor F2 has a valid score, so there is no transparent benchmark. The log says why they failed.")
 
+    check = ("could not be checked for its proportional-odds assumption, because some threshold has no best fit," if po_unknown
+             else "did not pass the check of its proportional-odds assumption,")
     if "F1" not in rps.index:
         benchmark, why = "F2", "F1 has no valid score"
     elif not po_violated:
         benchmark, why = "F1", "the simplest family"
     elif "F2" in rps.index and "F1" not in within_one_se(["F1"], "F2", pair_diff):
-        benchmark, why = "F2", ("F1 did not pass the check of its proportional-odds assumption, and F2 is better by more "
-                                "than one SE")
+        benchmark, why = "F2", f"F1 {check} and F2 is better by more than one SE"
     else:
-        benchmark, why = "F1", ("the simplest family; it did not pass the check of its proportional-odds assumption, but F2 "
-                                "is not better by more than one SE")
+        benchmark, why = "F1", f"the simplest family; it {check} but F2 is not better by more than one SE"
     best = rps.drop(["F1", "F2"], errors="ignore").idxmin()
     left = rps.drop([benchmark, best])
     lowest = left.idxmin()
@@ -1466,7 +1469,8 @@ def odds_check(spec: dict, data: pd.DataFrame) -> pd.DataFrame:
         variable (its predictor) and column (its name, which differs for curves and categories) in front,
         and predictor_violates at the end. The columns of one curve or category belong together, so this
         judges the predictor as a whole: True if any of its columns violates the assumption, None if none
-        does but one could not be estimated, else False.
+        does but one could not be estimated, else False. The log names the predictors with a column that
+        could not be estimated.
     """
     design = om.build_model("F1", {}, spec)[:-1].fit_transform(data)        # needs no fit of the logit itself
     table = om.proportional_odds_check(design, data["y"], data["group_id"]).rename_axis("column").reset_index()
@@ -1474,6 +1478,9 @@ def odds_check(spec: dict, data: pd.DataFrame) -> pd.DataFrame:
     found = {name: set(own) for name, own in table.groupby("variable")["violates"]}
     table["predictor_violates"] = pd.Series([True if True in found[name] else None if None in found[name] else False
                                              for name in table["variable"]], dtype=object)
+    if not table["estimable"].all():
+        log.warning("the proportional-odds assumption of F1 could not be checked for %s: some threshold has no best fit",
+                    ", ".join(table.loc[~table["estimable"], "variable"].unique()))
     return table
 
 
@@ -1736,7 +1743,8 @@ def develop(data: pd.DataFrame, score_only: pd.DataFrame, jobs: int, quick: bool
     log.info("stage 9: the three candidates")
     entries, calibration = {}, {}
     passed = odds["violates"].eq(False).all()           # None (not estimable) is no pass
-    for chosen in choose_candidates(leaderboard, pair_diff, po_violated=not passed):
+    unknown = not passed and not odds["violates"].eq(True).any()
+    for chosen in choose_candidates(leaderboard, pair_diff, po_violated=not passed, po_unknown=unknown):
         name, setting = f"candidate_{chosen['slot']}", facts.loc[chosen["family"], "setting_id"]
         own = final[final["setting_id"] == setting]
         temperature, calibration[name] = calibrate(held_out[setting], y, data[f"cv_fold_r{repeats[0]}"].to_numpy())

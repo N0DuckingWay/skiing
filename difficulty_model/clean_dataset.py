@@ -210,7 +210,8 @@ def apply_rules(df: pd.DataFrame, geoms: gpd.GeoSeries) -> tuple[pd.DataFrame, l
         before, after = (pd.Series(value, index=df.index)[where] for value in (before, after))
         for run, was, now in zip(df[where].to_dict("records"), before, after):
             members = (text(run["merged_ids"]) or "").split(";")
-            review.append({"rule": rule, "action": action or RULES[rule][0], "before": was, "after": now, "osm_key": run["osm_key"],
+            review.append({"rule": rule, "action": action or RULES[rule][0], "before": was, "after": now,
+                           "osm_key": run["osm_key"],
                            "osm_link": osm_page(run["osm_key"]),
                            "member_links": " ".join(osm_page(key) for key in members if key), "map_link": run["map_link"],
                            **{c: text(run[c]) or "" for c in ("name", "resort", "difficulty_raw")}})
@@ -410,7 +411,8 @@ def summarize(df: pd.DataFrame, review: list[dict]) -> dict:
         dropped_share_by_class (0 to 1); flag_counts (among them the runs that R11 keeps).
     """
     label = [name or reading for name, reading in map(mc.normalize_label, df["difficulty_raw"])]
-    kind = pd.Series([mc.CLASS_NAMES[mc.TARGET_MAP[name]] if name in mc.TARGET_MAP else name for name in label], index=df["osm_key"])
+    kind = pd.Series([mc.CLASS_NAMES[mc.TARGET_MAP[name]] if name in mc.TARGET_MAP else name for name in label],
+                     index=df["osm_key"])
     matched = {rule: set() for rule in RULES}
     for row in review:
         matched[row["rule"]].add(row["osm_key"])
@@ -454,7 +456,8 @@ def self_checks(df: pd.DataFrame, n_runs: int) -> list[str]:
     fail(model & ~df["y"].isin(range(len(mc.CLASS_NAMES))), f"to model with y outside 0..{len(mc.CLASS_NAMES) - 1}")
     fail(model & ~split.isin(SPLITS), "to model with no split")
     fail(~model & split.notna(), "with a split but not to model")
-    fail((split == "test") & group.isin(group[dev | test_in]), "of the out-of-resort test set in a group with dev or test_in runs")
+    fail((split == "test") & group.isin(group[dev | test_in]),
+         "of the out-of-resort test set in a group with dev or test_in runs")
     fail(test_in & trail.isin(trail[dev]), "of the in-resort test set on a trail with development runs")
     fail(test_in & ~group.isin(group[dev]), "of the in-resort test set in a group with no development run")
     for repeat in range(1, len(mc.CV_SEEDS) + 1):
@@ -475,12 +478,14 @@ REVIEW_HTML = """<!doctype html>
 <title>Difficulty dataset cleaning review</title>
 <style>
 :root{--bg:#fff;--fg:#1d1d1f;--muted:#6e6e73;--line:#e5e5ea;--accent:#0a66c2;--chip:#f2f2f7}
-@media (prefers-color-scheme:dark){:root{--bg:#1c1c1e;--fg:#f2f2f7;--muted:#a1a1a6;--line:#3a3a3c;--accent:#64a8ff;--chip:#2c2c2e}}
+@media (prefers-color-scheme:dark){:root{--bg:#1c1c1e;--fg:#f2f2f7;--muted:#a1a1a6;--line:#3a3a3c;--accent:#64a8ff;
+--chip:#2c2c2e}}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,system-ui,sans-serif}
 header{padding:16px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg)}
 h1{font-size:18px;margin:0 0 8px} .meta{color:var(--muted);font-size:12px}
 .controls{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-input,select{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);max-width:100%}
+input,select{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);
+max-width:100%}
 input{flex:1;min-width:200px}
 main{padding:0 16px 32px;overflow-x:auto}
 table{border-collapse:collapse;width:100%;margin-top:8px}
@@ -510,10 +515,14 @@ used('rule').forEach(v=>$('rule').insertAdjacentHTML('beforeend',`<option value=
 used('action').forEach(v=>$('action').insertAdjacentHTML('beforeend',`<option>${esc(v)}</option>`));
 function render(){const f=$('rule').value,a=$('action').value,q=$('q').value.toLowerCase();
  const rows=D.rows.filter(r=>(!f||r.rule===f)&&(!a||r.action===a)&&(!q||JSON.stringify(r).toLowerCase().includes(q)));
- $('body').innerHTML=rows.slice(0,LIMIT).map(r=>`<tr><td><span class="chip" title="${esc(D.rules[r.rule])}">${esc(r.rule)}</span></td>
- <td>${esc(r.action)}</td><td>${esc(r.name)}</td><td>${esc(r.resort)}</td><td>${link(r.osm_link,r.osm_key)}</td><td>${link(r.map_link,'map')}</td>
- <td>${esc(r.difficulty_raw)}</td><td>${esc(r.before)}</td><td>${linked(r.after)}</td><td>${linked(r.member_links)}</td></tr>`).join('');
- $('count').textContent=`${rows.length.toLocaleString()} rows`+(rows.length>LIMIT?` (showing the first ${LIMIT}; filter to narrow down)`:'');}
+ $('body').innerHTML=rows.slice(0,LIMIT).map(r=>`<tr>
+ <td><span class="chip" title="${esc(D.rules[r.rule])}">${esc(r.rule)}</span></td>
+ <td>${esc(r.action)}</td><td>${esc(r.name)}</td><td>${esc(r.resort)}</td>
+ <td>${link(r.osm_link,r.osm_key)}</td><td>${link(r.map_link,'map')}</td>
+ <td>${esc(r.difficulty_raw)}</td><td>${esc(r.before)}</td>
+ <td>${linked(r.after)}</td><td>${linked(r.member_links)}</td></tr>`).join('');
+ $('count').textContent=`${rows.length.toLocaleString()} rows`
+  +(rows.length>LIMIT?` (showing the first ${LIMIT}; filter to narrow down)`:'');}
 for(const id of ['rule','action','q'])$(id).oninput=render;render();
 </script></body></html>
 """
