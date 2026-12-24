@@ -28,7 +28,11 @@ python difficulty_model/train_models.py --data-dir "/Users/zdhoffman/Coding Proj
 
 All results go to `<data-dir>/model/`, which git ignores. A script does nothing when its inputs, the settings and its code are the same as last time. `--force` runs it anyway, and `--report` prints the summary without writing anything.
 
-Run times of steps 1 to 3 - timing: to be measured on the first real run.
+Run times on the full data:
+
+- Step 1: 50 s and 1.6 GB of memory on the first run (909 groups, the largest with 4.0% of the runs).
+- Step 2: 13 s and 0.5 GB. It leaves 27,550 runs for modeling (18,745 for development, 5,502 in the out-of-resort test, 3,303 in the in-resort test); 2,866 are only scored and 313 dropped.
+- Step 3 - timing: to be measured on the first real run.
 
 ## Target
 The four classes the models predict, and the OSM ratings (`piste:difficulty`) each one holds:
@@ -124,7 +128,7 @@ Reads `difficulty_model_data.csv` and `difficulty_cleaning.json`, and uses devel
 
 | Option | Effect |
 |---|---|
-| `--quick` | Only shows that the script works: few settings, small models, results in `model/quick/`. They mean nothing |
+| `--quick` | Only shows that the script works: few settings, small models, results in `model/quick/`. They mean nothing. Takes 6 min 31 s and 1.4 GB of memory on the full data (13,156 development runs after its pretend test runs are set aside) |
 | `--jobs` | Number of parallel threads |
 | `--refreeze` | Trains again although the test runs were already looked at. This stays on record |
 
