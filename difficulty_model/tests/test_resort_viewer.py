@@ -33,6 +33,9 @@ import train_models as tm  # noqa: E402
 from conftest import CANDS, SPEC, make_model_frame  # noqa: E402
 from download_dem import write_index  # noqa: E402
 
+# rasterio warns about its own code each time dem_fixtures writes a raster, which only this module of the folder does.
+pytestmark = pytest.mark.filterwarnings("ignore:Use `@` matmul:PendingDeprecationWarning")
+
 RUNS = pd.DataFrame([       # metres east and north of the corner of the plane; a run goes from north to south unless said
     ("w1", "g0", "Alpha", "model", "dev", None, "intermediate"), ("w2", "g0", "Alpha", "model", "dev", None, "advanced"),
     ("w3", "g0", None, "model", "dev", None, "easy"), ("w4", "g0", "Alpha", "model", "test_in", None, "expert"),
@@ -320,6 +323,75 @@ def test_shares_that_differ_from_the_stored_ones_are_named():
     assert rv.share_problems(nothing, nothing) == []                         # without runs the shares are NaN on both sides
 
 
+@pytest.fixture(scope="module")
+def finished(tmp_path_factory):
+    """A data folder whose files are built. No test may change it."""
+    data_dir = make_viewer_dir(tmp_path_factory.mktemp("viewer"))
+    built(data_dir)
+    return data_dir
+
+
+def check_files(data_dir, change=lambda shapes, entries: None):
+    """What self_checks says of the finished files, after change was called with the shapes and the entries of the index."""
+    folder = data_dir / "model" / "resorts"
+    shapes, entries = rv.file_shapes(folder), rv.read_js(folder / "index.js")["resorts"]
+    change(shapes, entries)
+    df = rv.read_runs(data_dir / "model" / tm.DATA_NAME, quick=False, opened=False)
+    return rv.self_checks(shapes, entries, df, opened=False, full=True, sizes={})
+
+
+def row_of(shapes, key):
+    return next(shape for shape in shapes if shape["k"] == key)
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda shapes, entries: shapes.append(row_of(shapes, "w5") | {"file": "w8.js"}), "in more than one file: w5"),
+    (lambda shapes, entries: shapes.remove(row_of(shapes, "w5")), "in no file: w5"),
+    (lambda shapes, entries: row_of(shapes, "w96").update(drawn=False), "no line, or a coordinate is missing: w96"),
+    (lambda shapes, entries: entries[1].update(key=entries[0]["key"]), "two resorts have the same key: "),
+    (lambda shapes, entries: entries[1].update(label=entries[0]["label"]), "two resorts have the same label: Alpha, USA")])
+def test_each_check_of_the_finished_files_fires(finished, change, message):
+    assert check_files(finished) == []
+    [failure] = check_files(finished, change)
+    assert failure.startswith(message)
+
+
+@pytest.mark.parametrize("lines", [[], [[]], [[0, 0, 0, 50, None, 0]], [[0, 0, 0, 50, 50, None]]])
+def test_a_line_that_is_not_complete_is_read_back_as_not_drawn(tmp_path, finished, lines):
+    path = next(path for path in (finished / "model" / "resorts").glob("w*.js") if '"w11"' in path.read_text())
+    content = rv.read_js(path)
+    content["runs"][0]["l"] = lines
+    rv.write_js(tmp_path / path.name, "x=", content)
+    assert not row_of(rv.file_shapes(tmp_path), "w11")["drawn"]
+
+
+def ground_where(known):
+    """Ground.heights with heights only where known(x, y) is true, x and y in metres from the corner of the plane."""
+    def heights(self, epsg, x, y):
+        return np.where(known(x - fx.X0, y - fx.Y0), fx.plane(x, y), np.nan)
+    return heights
+
+
+@pytest.mark.parametrize("known, words", [
+    (lambda x, y: np.full(len(x), False), "Alpha, USA and 3 more"), (lambda x, y: x < 300, "Beta, USA and 2 more")])
+def test_a_build_without_ground_stops_and_says_what_to_look_at(tmp_path, monkeypatch, capsys, known, words):
+    """Without its grid files PROJ gives no heights and no error, and the page would show lines in the air."""
+    data_dir = make_viewer_dir(tmp_path)
+    monkeypatch.setattr(rv.Ground, "heights", ground_where(known))
+    with pytest.raises(SystemExit, match="Self-checks failed; no files written"):
+        rv.main(["--data-dir", str(data_dir)])
+    out = capsys.readouterr().out
+    assert words in out and "PROJ_NETWORK=ON" in out and "cdn.proj.org" in out
+    assert not list((data_dir / "model").glob("*resorts*"))
+
+
+def test_ground_under_half_of_the_vertices_is_enough(tmp_path, monkeypatch):
+    """Every line runs from 220 to 400 m north, so this leaves one end of each without ground."""
+    monkeypatch.setattr(rv.Ground, "heights", ground_where(lambda x, y: y > 310))
+    _, files, _ = built(make_viewer_dir(tmp_path))
+    assert len(files) == 4
+
+
 # ---------------------------------------------------------------- what the files hold
 
 ENTRY = set("key label name region named lat lon step n nearby areas dev test same others runs".split())
@@ -361,7 +433,8 @@ def test_the_files_hold_what_the_schema_says(tmp_path):
     manifest = json.loads((data_dir / "model" / "resorts" / "manifest.json").read_text())
     assert set(manifest) == set("inputs data_rules_hash page_rules_hash quick opened candidates_md5 frozen_at openings "
                                 "resorts entries runs runs_by_kind runs_nearby areas_shown areas_far coarse_ground "
-                                "match bytes started finished".split())
+                                "lines_without_heights match bytes started finished".split())
+    assert manifest["lines_without_heights"] == 0
 
 
 def test_geometry_is_right(tmp_path):
@@ -392,6 +465,52 @@ def test_runs_that_would_be_missed_are_shown_and_counted(tmp_path):
     assert not far["named"] and far["n"] == 1 and "nearby" not in runs["w11"]["w"]
     manifest = json.loads((data_dir / "model" / "resorts" / "manifest.json").read_text())
     assert (manifest["runs_nearby"], manifest["areas_shown"], manifest["areas_far"]) == (2, 1, 0)      # w3 and w9
+
+
+def test_a_build_of_some_resorts_leaves_out_what_was_counted_on_the_whole_map(tmp_path):
+    """These numbers would be wrong beside the other counts of a part."""
+    data_dir = make_viewer_dir(tmp_path)
+    rv.main(["--data-dir", str(data_dir), "--resorts", "beta"])
+    manifest = json.loads((data_dir / "model" / "resorts_part" / "manifest.json").read_text())
+    assert manifest["areas_far"] is manifest["lines_without_heights"] is None and manifest["entries"] == 1
+
+
+def without_heights(shape, *gaps):
+    """The line with the heights of some vertices missing: gaps are (part, first, last + 1)."""
+    parts = [shapely.get_coordinates(part, include_z=True) for part in shapely.get_parts(shape)]
+    for part, start, end in gaps:
+        parts[part][start:end, 2] = np.nan
+    return shapely.MultiLineString(parts)
+
+
+def test_a_vertex_without_height_takes_the_nearest_one_along_the_line():
+    shape = without_heights(line(20, (400, 320), (310, 220)), (0, 0, 2), (0, 4, 6), (1, 0, 10))
+    first, second = rv.to_metres(shape, 32612)
+    right = fx.plane(first[:, 0], first[:, 1])
+    assert first[:, 2] == pytest.approx(right[[2, 2, 2, 3, 3, 6, 6, 7, 8]], abs=0.01)
+    assert np.isnan(second[:, 2]).all()                 # nothing is known of this part
+
+
+def test_lines_without_any_height_are_left_out_and_counted(tmp_path):
+    """w5 has no height at all, w1 none in its second part and too few in the first, and a lift none at one end."""
+    data_dir = make_viewer_dir(tmp_path)
+    path = data_dir / "out" / "ski_elevation.gpkg"
+    ways = pyogrio.read_dataframe(path, layer="way_profiles").set_index("osm_key", drop=False)
+    gaps = {"w1": [(0, 3, 6), (1, 0, 10)], "w5": [(0, 0, 19)], "w90": [(0, 0, 3)]}
+    ways["geometry"] = [without_heights(shape, *gaps.get(key, [])) for key, shape in ways.geometry.items()]
+    pyogrio.write_dataframe(ways, path, layer="way_profiles", geometry_type="MultiLineString Z")
+    index, files, runs = built(data_dir)
+    assert "w5" not in runs and len(runs) == 11 and len(runs["w1"]["l"]) == 1
+    alpha = next(file for file in files if any(run["k"] == "w1" for run in file["runs"]))
+    entry = next(entry for entry in index["resorts"] if entry["name"] == "Alpha")
+    assert entry["n"] == len(alpha["runs"]) and "w5" not in entry["runs"].split()
+    assert None not in alpha["lifts"][0]["l"]
+    manifest = json.loads((data_dir / "model" / "resorts" / "manifest.json").read_text())
+    assert (manifest["lines_without_heights"], manifest["runs"]) == (2, 11)
+    assert check_files(data_dir) == ["in no file: w5"]              # main knows that it was left out on purpose
+    df = rv.read_runs(data_dir / "model" / tm.DATA_NAME, quick=False, opened=False)
+    scenes = rv.read_scenes(data_dir / "out", df, None)
+    assert scenes["unmeasured"] == {"w5"} and scenes["nearby"].index.equals(df.index)       # run_facts is about every run
 
 
 @pytest.mark.parametrize("state, quick", [("closed", False), ("open", False), ("open", True)])

@@ -230,13 +230,15 @@ def test_no_figure_is_explained_by_how_dark_a_colour_is(art):
 
 JSC = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"     # the JavaScript engine of macOS
 BROWSER = """
-const heard = {}, saved = [], button = {}, root = { dataset: {} }, system = { matches: SYSTEM_DARK };
+const heard = {}, saved = [], button = {}, kept = { theme: STORED }, root = { dataset: {} }, system = { matches: SYSTEM_DARK };
 let fired = 0;
 const storage = act => { if (BLOCKED) throw new Error("no storage"); return act(); };
 system.addEventListener = (name, act) => { heard.system = act; };
 globalThis.matchMedia = () => system;
+globalThis.addEventListener = (name, act) => { heard[name] = act; };
 globalThis.Event = class { constructor(type) { this.type = type; } };
-globalThis.localStorage = { getItem: () => storage(() => STORED), setItem: (name, value) => storage(() => saved.push(value)) };
+globalThis.localStorage = { getItem: () => storage(() => kept.theme),
+  setItem: (name, value) => storage(() => saved.push(value)) };
 globalThis.document = { documentElement: root, getElementById: id => id === "theme" ? button : null,
   addEventListener: (name, act) => { heard[name] = act; },
   dispatchEvent: event => { if (event.type === "themechange") fired += 1; } };
@@ -248,6 +250,21 @@ heard.DOMContentLoaded(); button.onclick(); const pressed = [root.dataset.theme,
 heard.system();
 print(JSON.stringify({ before, first, pressed, last: fired, saved }));
 """         # the theme before the body is there, after a change of the system, after a press, and after another change
+BACK_STORY = """
+kept.theme = LATER;
+heard.pageshow({ persisted: PERSISTED });
+print(JSON.stringify([root.dataset.theme || "none", isDark(), fired]));
+"""         # another page stored LATER, then the browser shows this page again: as it was left (PERSISTED), or loaded anew
+
+
+def run_theme_script(tmp_path, story, **settings):
+    """Run THEME_JS and a story after it in BROWSER, with these constants, and return what the story prints."""
+    file = tmp_path / "theme.js"
+    file.write_text("\n".join([*(f"const {name} = {json.dumps(value)};" for name, value in settings.items()),
+                               BROWSER, md.THEME_JS, story]))
+    done = subprocess.run([JSC, str(file)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout
+    return json.loads(done.stdout)
 
 
 def test_all_pages_share_one_look(quick_model_dir):
@@ -259,6 +276,7 @@ def test_all_pages_share_one_look(quick_model_dir):
     assert md.freeze_line(frozen, metrics, quick=True) in visible(html)
     assert len(md.GROUND_CLASS_COLORS) == len(md.CLASS_SIGNS) == len(mc.CLASS_NAMES)
     assert {md.DIFFERENCE_COLORS[key] for key in ("easier1", "same", "harder1")} <= set(md.DARK_COLORS)
+    assert 'document.addEventListener("themechange", () => drawn.forEach(draw));' in html       # figures get the new colours
 
 
 def test_the_shared_style_is_ready_for_any_page(quick_model_dir):
@@ -286,18 +304,30 @@ def test_top_bar_links_the_three_pages(current):
     ("light", True, "light", "dark"), ("purple", True, "none", "light"), ("blocked", True, "none", "light")])
 def test_the_theme_script_keeps_the_choice(tmp_path, stored, system_dark, at_once, pressed):
     blocked = stored == "blocked"
-    settings = {"SYSTEM_DARK": system_dark, "BLOCKED": blocked, "STORED": stored}
-    file = tmp_path / "theme.js"
-    file.write_text("\n".join([*(f"const {name} = {json.dumps(value)};" for name, value in settings.items()),
-                               BROWSER, md.THEME_JS, THEME_STORY]))
-    done = subprocess.run([JSC, str(file)], capture_output=True, text=True)
-    assert done.returncode == 0, done.stdout
-    told = json.loads(done.stdout)
+    told = run_theme_script(tmp_path, THEME_STORY, SYSTEM_DARK=system_dark, BLOCKED=blocked, STORED=stored)
     chosen = at_once != "none"
     assert told["before"] == [at_once, at_once == "dark" if chosen else system_dark, False]
     assert told["first"] == (0 if chosen else 1)                # the system counts only while nothing is chosen
     assert told["pressed"] == [pressed, pressed == "dark", told["first"] + 1]
     assert told["last"] == told["first"] + 1 and told["saved"] == ([] if blocked else [pressed])
+
+
+@pytest.mark.skipif(not Path(JSC).exists(), reason="needs the JavaScript engine of macOS")
+@pytest.mark.parametrize("stored, later, persisted, told", [
+    ("light", "dark", True, ["dark", True, 1]), (None, "dark", True, ["dark", True, 1]),
+    ("dark", "dark", True, ["dark", True, 0]), (None, "light", True, ["light", False, 0]),      # looks the same: not drawn again
+    ("dark", None, True, ["dark", True, 0]), ("dark", "purple", True, ["dark", True, 0]),       # no choice to follow
+    ("light", "dark", False, ["light", False, 0])])         # a page loaded anew has read the choice already
+def test_a_page_shown_again_follows_the_choice_made_on_another(tmp_path, stored, later, persisted, told):
+    """The button "back" of a browser shows a page as it was left, without running its scripts again."""
+    settings = {"SYSTEM_DARK": False, "BLOCKED": False, "STORED": stored, "LATER": later, "PERSISTED": persisted}
+    assert run_theme_script(tmp_path, BACK_STORY, **settings) == told
+
+
+@pytest.mark.skipif(not Path(JSC).exists(), reason="needs the JavaScript engine of macOS")
+def test_a_page_shown_again_keeps_its_theme_when_the_storage_is_blocked(tmp_path):
+    settings = {"SYSTEM_DARK": True, "BLOCKED": True, "STORED": "light", "LATER": "light", "PERSISTED": True}
+    assert run_theme_script(tmp_path, BACK_STORY, **settings) == ["none", True, 0]
 
 
 TESTED = {"candidates_md5": "1a2b3c4d5e6f", "opened_at": "2026-12-24T10:00:00+00:00",
@@ -1011,6 +1041,21 @@ def test_shares_by_class_are_those_of_the_confusion_matrix(art):
             for r in rows if r["runs"] == test_set]
 
 
+def test_the_direction_of_the_misses_comes_from_the_shared_shares(art, monkeypatch):
+    for test_set in ("out", "in"):
+        rows = md.direction_rows(art, test_set)
+        assert [(row["model"], row["k"]) for row in rows] == [(m, k) for m in MODELS for k in range(-1, 4)]
+        for row in rows:                                        # the same numbers as counted by hand, to the last digit
+            counts = np.array(art["metrics"]["confusion"][test_set][row["model"]])
+            own = counts if row["k"] < 0 else np.where(np.arange(4)[:, None] == row["k"], counts, 0)
+            assert row["n"] == own.sum() and (row["easier"], row["right"], row["harder"]) == (
+                np.tril(own, -1).sum() / own.sum(), np.trace(own) / own.sum(), np.triu(own, 1).sum() / own.sum())
+    made_up = {"n": 10, "same": 0.5, "harder": 0.3, "easier": 0.2, "within_one": 0.9, "within_two": 1.0}
+    monkeypatch.setattr(md.mm, "match_shares", lambda counts: made_up)
+    assert {(row["n"], row["easier"], row["right"], row["harder"]) for row in md.direction_rows(art, "out")} == {
+        (10, 0.2, 0.5, 0.3)}
+
+
 def test_a_class_without_runs_has_dashes_and_no_shares(art):
     confusion = copy.deepcopy(art["metrics"]["confusion"])
     confusion["out"]["candidate_1"][3] = [0, 0, 0, 0]
@@ -1039,6 +1084,7 @@ def test_the_summary_names_the_test_runs_of_each_line(art):
     answer = table(section(art, "summary"), "How often the models give the official rating")
     assert [c["label"] for c in answer["columns"]] == ["Model", "Test runs", *SHARES]
     assert texts(answer, "Test runs") == ["Out-of-resort", "In-resort"] * len(MODELS)
+    assert "Section 8 has the intervals of Same rating and Within 1; the other shares have none." in answer["how"]
 
 
 def test_only_same_and_within_one_have_intervals(art):
@@ -1051,7 +1097,8 @@ def test_only_same_and_within_one_have_intervals(art):
         assert not [cell for label in ("Rated harder", "Rated easier") for cell in column(answer, label) if cell.get("detail")]
     answer = table(section(art, "development"), "Development runs")
     assert not [cell for label in ("Same rating", "Within 1") for cell in column(answer, label) if cell.get("detail")]
-    for name, words in (("test_results", "The other columns have none"), ("development", "Development runs have no intervals")):
+    for name, words in (("test_results", "The other columns have none"), ("development", "Development runs have no intervals"),
+                        ("errors", "Rated easier, Rated harder and Within 2 have none")):
         assert words in shown(art, name)
 
 
@@ -1133,6 +1180,25 @@ def test_bars_are_centred_on_the_runs_rated_the_same(art, name, runs, test_set):
     assert fig.layout.xaxis.visible is False                                # no numbers on the axis
 
 
+def contrast(one, other):
+    """The contrast of two colours, 1 to 21, as WCAG 2 defines it."""
+    def luminance(color):
+        parts = np.array([int(color[i:i + 2], 16) for i in (1, 3, 5)]) / 255
+        return np.where(parts <= 0.04045, parts / 12.92, ((parts + 0.055) / 1.055) ** 2.4) @ [0.2126, 0.7152, 0.0722]
+    dark, light = sorted((luminance(one), luminance(other)))
+    return (light + 0.05) / (dark + 0.05)
+
+
+def test_the_words_on_the_grey_bar_can_be_read_in_both_themes(art):
+    assert contrast("#ffffff", "#000000") == pytest.approx(21) and contrast("#767676", "#ffffff") == pytest.approx(4.54, abs=0.01)
+    charts = [figure(section(art, "test_results"), "The models beside", s) for s in ("out", "in")]
+    for fig in (*charts, figure(section(art, "development"), "The models beside")):
+        [same] = [trace for trace in fig.data if trace.name == "Same rating"]
+        ink, bar = same.textfont.color, same.marker.color
+        assert contrast(ink, bar) >= 4.5 and contrast(md.DARK_COLORS[ink], md.DARK_COLORS[bar]) >= 4.5
+        assert same.textfont.weight == "bold" and f": {ink};" in md.PAGE_CSS                # one of the page's own colours
+
+
 def test_no_model_has_its_colour_where_the_colours_mean_easier_and_harder(art):
     """Violet and orange are close to the colours of candidates 1 and 2."""
     results, development, errors = (section(art, name) for name in ("test_results", "development", "errors"))
@@ -1148,6 +1214,7 @@ def test_no_model_has_its_colour_where_the_colours_mean_easier_and_harder(art):
 def test_harder_means_the_same_on_the_whole_page(art):
     html = shown(art, *SECTIONS)
     assert not re.search(r"called (easier|harder)|right class<|rated (easier|harder) than (predicted|the model)", html, re.I)
+    assert "calls these runs" not in html and html.count("rates these runs harder than their official rating") == 2
     chart = figure(section(art, "errors"), "Rated easier or harder", "out")
     assert {trace.name: trace.marker.color for trace in chart.data} == {
         "Rated easier": md.DIFFERENCE_COLORS["easier1"], "Rated harder": md.DIFFERENCE_COLORS["harder1"]}
@@ -1608,6 +1675,24 @@ def test_an_unnamed_group_among_the_resorts_is_called_by_its_place(art, unnamed)
     assert f"{place} ({group})" in effect["how"]
 
 
+def test_runs_without_a_name_beside_named_ones_go_by_that_resort(art, unnamed):
+    """evaluate_models.py gives them the id of their group, but the place of a whole resort would be no name for them."""
+    runs = art["model_data"].query("status == 'model'")
+    group = runs.groupby("group_id")["resort"].count().loc[lambda n: n > 0].index[0]
+    resort = runs.loc[runs["group_id"] == group, "resort"].mode()[0]
+    words = f"{resort}, runs without a resort name"
+    stability = section(with_resorts(art, {resort: 0.5, group: 0.6, unnamed[0]: 0.7}), "stability")
+    resorts = table(stability, "Accuracy of each resort", "out")
+    assert dict(zip(texts(resorts, "Resort"), texts(resorts, "Group, if it has no name"))) == {
+        resort: md.DASH, words: group, unnamed[1]: unnamed[0]}
+    bias = {m: found | {"rows": [{"unit": group, "group_id": group, "n": 40, "mean_residual": 0.9}]}
+            for m, found in art["metrics"]["group_bias"].items()}
+    errors = section(changed(art, "metrics", group_bias=bias), "errors")
+    assert texts(table(errors, "Every resort of the out-of-resort test"), "Resort") == [words]
+    assert list(figure(errors, "Resorts that rate").layout.yaxis.ticktext) == [f"{words} (40)"]
+    assert md.group_table(art).loc[group, "name"] == resort         # the group as a whole has the name of the resort
+
+
 def test_the_habits_of_an_unnamed_group_go_by_its_place(art, unnamed):
     group, place = unnamed
     row = {"unit": group, "group_id": group, "n": 40, "mean_residual": 0.9}
@@ -1738,6 +1823,13 @@ def test_every_metric_has_a_formula(art):
     assert set(md.FORMULAS) == set(mm.METRIC_KEYS) == set(md.METRICS)
     formulas = table(section(art, "provenance"), "Metrics")
     assert texts(formulas, "Metric") == [name for name, _, _ in md.METRICS.values()] and all(texts(formulas, "Formula"))
+
+
+def test_the_headline_metrics_come_first():
+    """The table of all metrics says so."""
+    for table_of in (md.METRICS, md.FORMULAS):
+        assert set(list(table_of)[:len(mm.HEADLINE_METRICS)]) == set(mm.HEADLINE_METRICS)
+    assert list(md.METRICS) == list(md.FORMULAS)
 
 
 def test_limits_call_the_predictions_of_unrated_runs_extrapolation(art):

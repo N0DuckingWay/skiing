@@ -100,7 +100,8 @@ RESULT_NAMES = (PREDICTIONS_NAME, "predictions_all_runs.csv", "bootstrap.csv", "
 SEGMENT_FIGURES = ("accuracy", "ar", "rps", "rmse_score", "bias")           # what segments.csv tells about each kind of run
 SENSITIVITY_COLUMNS = ["check", "test_set", "left_out", "model", "family", "n_train", "n_test", *mm.HEADLINE_METRICS,
                        "constant_predictors", "note"]                       # columns of sensitivity.csv (see sensitivity)
-XGBOOST_SETTING_ERRORS = ("Invalid Parameter format", "could not be parsed")    # what XGBoost says of a setting of the wrong kind
+XGBOOST_SETTING_ERRORS = ("Invalid Parameter format", "could not be parsed",
+                          "Invalid type for:")              # what XGBoost says of a setting of the wrong kind
 TEST_SET_TITLES = {"out": "out-of-resort (resorts the models never saw)",
                    "in": "in-resort (new trails at resorts they know)"}     # what print_summary calls the test sets
 NOTES = {  # what a reader of metrics.json must know about some figures
@@ -1527,7 +1528,8 @@ def all_runs_checks(all_runs: pd.DataFrame, predictions: pd.DataFrame, models: d
     """Check that the models at hand, baselines included, are those that made the predictions of the test runs.
 
     For every test run it compares the stored probabilities (p0.., after the temperature) of the three candidates and
-    the three baselines with those that the model files and the present settings give now. They may differ by 1e-6.
+    the three baselines with those that the model files and the present settings give now. Each may be off by 1e-6,
+    however large it is.
 
     Args:
         all_runs: The table of predictions_all_runs.csv. It says what the candidates give the test runs now.
@@ -1547,7 +1549,7 @@ def all_runs_checks(all_runs: pd.DataFrame, predictions: pd.DataFrame, models: d
             now = by_run.loc[own["osm_key"], [f"{name}_{column}" for column in PROBA]]
         else:
             now = tm.with_temperature(tm.class_probabilities(saved["model"], runs.loc[own["osm_key"]]), saved["temperature"])
-        if not np.allclose(now, own[PROBA], atol=1e-6):
+        if not np.allclose(now, own[PROBA], rtol=0, atol=1e-6):
             odd.append(name)
     if not odd:
         return []

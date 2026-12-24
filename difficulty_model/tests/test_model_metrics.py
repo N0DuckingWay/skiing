@@ -173,7 +173,8 @@ def test_match_shares_by_hand():
     assert got["within_one"] == pytest.approx(0.95) and got["within_two"] == pytest.approx(0.95)    # one easy run called expert
     easy = mm.match_shares(np.where(np.arange(4)[:, None] == 0, counts, 0))
     assert easy["n"] == 4 and easy["easier"] == 0 and easy["same"] == pytest.approx(0.5)
-    assert np.isnan(mm.match_shares(np.zeros((4, 4), int))["same"])
+    nothing = mm.match_shares(np.zeros((4, 4), int))
+    assert nothing.pop("n") == 0 and len(nothing) == 5 and np.isnan(list(nothing.values())).all()
 
 
 def test_match_shares_agree_with_all_metrics():

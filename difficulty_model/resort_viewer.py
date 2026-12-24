@@ -101,6 +101,7 @@ FIGURE_DIGITS = 7                               # significant digits of a figure
 PLACE_DIGITS = 5                                # decimals of latitudes and longitudes in a file: about 1 m
 SAME_PROBA = 1e-6                               # two stored probabilities this close count as the same
 MAX_FILE_MB = 4                                 # a larger file means a mistake; the largest resort needs about 1 MB
+MIN_GROUND = 0.5                                # share of the run vertices of a resort that must have ground under them
 LOG_EVERY = 100                                 # a line in the log after this many resorts
 
 
@@ -297,7 +298,14 @@ def read_runs(data_path: Path, quick: bool, opened: bool) -> pd.DataFrame:
 # ---------------------------------------------------------------- predictions
 
 def example(keys: Iterable[str]) -> str:
-    """Name the first of some osm_keys in a message, and how many more there are: "w5 and 2 more"."""
+    """Name the first of some things in a message, and say how many more there are.
+
+    Args:
+        keys: Their names, for example osm_keys; at least one.
+
+    Returns:
+        A text such as "w5 and 2 more", or "w5" alone.
+    """
     first, *more = keys
     return first + (f" and {len(more):,} more" if more else "")
 
@@ -489,6 +497,27 @@ def read_credits(manifest: Path, used: set[str]) -> list[str]:
     return list(dict.fromkeys([OSM_CREDIT, *(source["attribution"] for source in known["sources"] if source["key"] in used)]))
 
 
+def with_heights(lines: gpd.GeoDataFrame) -> tuple[gpd.GeoDataFrame, int]:
+    """Leave out every line of which no height is known, because it can't be drawn on the ground.
+
+    Args:
+        lines: Runs and lifts with heights, each a line in one part or several.
+
+    Returns:
+        A tuple (kept, left_out). kept has the ways that have a height somewhere, without their parts that have none.
+        left_out is the number of parts that are gone, those of ways that are gone altogether included.
+    """
+    parts, way = shapely.get_parts(lines.geometry.to_numpy(), return_index=True)
+    places, part = shapely.get_coordinates(parts, include_z=True, return_index=True)
+    known = np.bincount(part, np.isfinite(places[:, 2]), minlength=len(parts)) > 0
+    if known.all():
+        return lines, 0
+    left_out = int((~known).sum())
+    log.warning("%d lines without any height are left out", left_out)
+    own, at = np.unique(way[known], return_inverse=True)
+    return lines.iloc[own].set_geometry(shapely.multilinestrings(parts[known], indices=at), crs=lines.crs), left_out
+
+
 # ---------------------------------------------------------------- resorts
 
 def resort_table(df: pd.DataFrame, entry: pd.Series, places: pd.DataFrame, states: gpd.GeoDataFrame | None) -> pd.DataFrame:
@@ -547,11 +576,19 @@ def to_metres(geom: shapely.Geometry, epsg: int) -> list[np.ndarray]:
         epsg: The UTM zone.
 
     Returns:
-        Each part as an (n, 3) array: metres east and north, and the height as it is.
+        Each part as an (n, 3) array: metres east and north, and the height. A vertex without height has that of the
+        nearest vertex along the part that has one; a part without any height stays without.
     """
-    turn = elevation.transformer("EPSG:4326", f"EPSG:{epsg}").transform
-    places = (shapely.get_coordinates(part, include_z=True) for part in shapely.get_parts(geom))
-    return [np.column_stack([*turn(lon_lat_z[:, 0], lon_lat_z[:, 1]), lon_lat_z[:, 2]]) for lon_lat_z in places]
+    turn, parts = elevation.transformer("EPSG:4326", f"EPSG:{epsg}").transform, []
+    for part in shapely.get_parts(geom):
+        lon, lat, z = shapely.get_coordinates(part, include_z=True).T
+        x, y = turn(lon, lat)
+        known = np.isfinite(z)
+        if known.any() and not known.all():
+            along = np.r_[0, np.cumsum(np.hypot(np.diff(x), np.diff(y)))][:, None]
+            z = z[known][cKDTree(along[known]).query(along)[1]]
+        parts.append(np.column_stack([x, y, z]))
+    return parts
 
 
 def cable(parts: list[np.ndarray]) -> np.ndarray:
@@ -665,7 +702,8 @@ def resort_file(key: str, layout: dict, runs: list[dict], lifts: pd.DataFrame, a
     epsg, grid = layout["epsg"], layout["grid"]
     known = np.concatenate([part for run in layout["runs"] for part in run])
     known = known[np.isfinite(known[:, 2])]
-    lines = [rs.downhill_parts([rs.simplify(part) for part in run]) for run in layout["runs"]]
+    lines = [rs.downhill_parts([rs.simplify(part, facts["k"]) for part in run])
+             for facts, run in zip(runs, layout["runs"], strict=True)]
     rings = [area_rings(geom, epsg, functools.partial(heights, epsg), known) for geom in areas.geometry]
     drawn = [*(part for run in lines for part in run), *layout["lifts"], *(ring for area in rings for ring in area)]
     base = math.floor(np.nanmin(np.concatenate([grid["z"].ravel(), *(part[:, 2] for part in drawn)])))
@@ -735,7 +773,16 @@ def run_facts(df: pd.DataFrame, proba: np.ndarray, nearby: pd.Series) -> dict[st
 
 
 def compared(runs: Iterable[dict], evidence: str) -> list[dict]:
-    """The runs of a file that have a rating and a prediction, and whose comparison is worth evidence ("dev" or "test")."""
+    """Pick the runs whose prediction can be compared with their rating.
+
+    Args:
+        runs: Runs as in the files.
+        evidence: What the comparison must be worth (resort_shapes.KINDS): "dev" for development runs predicted out of
+            fold, "test" for test runs.
+
+    Returns:
+        The runs of that kind that have both a rating and a prediction.
+    """
     return [run for run in runs if rs.KINDS[run["kind"]][0] == evidence and run["y"] is not None and run["c"] is not None]
 
 
@@ -792,6 +839,23 @@ def shared_facts(frozen: dict, df: pd.DataFrame, proba: np.ndarray) -> dict:
 
 # ---------------------------------------------------------------- checks of the finished files
 
+def over_ground(parts: list[list], terrain: dict) -> dict[str, int]:
+    """Count the vertices of a run that have ground under them.
+
+    Args:
+        parts: The parts of its line as in the file: x, y, z, x, y, z, ... in decimetres from the corner of the grid.
+        terrain: The grid of the file: step in metres, and z, its rows of heights, None where none is known.
+
+    Returns:
+        A dict: vertices, how many the run has, and on_ground, for how many of them the nearest node of the grid has
+        a height.
+    """
+    grid = np.array(terrain["z"], dtype=float)                              # None becomes NaN, here and below
+    places = np.array([value for part in parts for value in part], dtype=float).reshape(-1, 3)
+    column, row = np.rint(places[np.isfinite(places[:, :2]).all(axis=1), :2].T / (10 * terrain["step"])).astype(int)
+    return {"vertices": len(places), "on_ground": int(np.isfinite(grid[row, column]).sum())}
+
+
 def file_shapes(folder: Path) -> list[dict]:
     """Read back what the files hold.
 
@@ -800,7 +864,8 @@ def file_shapes(folder: Path) -> list[dict]:
 
     Returns:
         One dict per run, run area and lift: file, what ("runs", "areas" or "lifts"), its fields as they are in the
-        file, without l, and drawn: whether it has a line without a missing coordinate.
+        file, without l, and drawn: whether it has a line without a missing coordinate. A run also has vertices and
+        on_ground (over_ground).
     """
     rows = []
     for path in resort_files(folder):
@@ -810,6 +875,8 @@ def file_shapes(folder: Path) -> list[dict]:
                 parts = [shape.pop("l")] if what == "lifts" else shape.pop("l")
                 rows.append({"file": path.name, "what": what, **shape,
                              "drawn": bool(parts) and all(part and None not in part for part in parts)})
+                if what == "runs":
+                    rows[-1] |= over_ground(parts, content["terrain"])
     return rows
 
 
@@ -904,6 +971,12 @@ def self_checks(shapes: list[dict], entries: list[dict], df: pd.DataFrame, opene
     if full:
         expect(times == 0, df["osm_key"], "in no file")
     expect(~table["drawn"], table["k"], "no line, or a coordinate is missing")
+    ground = runs.groupby("file")[["vertices", "on_ground"]].sum()
+    bare = set(ground.index[ground["on_ground"] < MIN_GROUND * ground["vertices"]])
+    if labels := [entry["label"] for entry in entries if f"{entry['key']}.js" in bare]:
+        fails.append(f"no ground height is known under more than {1 - MIN_GROUND:.0%} of the run vertices of "
+                     f"{example(labels)}. PROJ finds no heights and says nothing when it can't get its "
+                     "datum grids: set PROJ_NETWORK=ON and see that cdn.proj.org can be reached")
     for name in ("key", "label"):
         values = pd.Series([entry[name] for entry in entries])
         if values.duplicated().any():
@@ -942,7 +1015,8 @@ def read_scenes(out: Path, df: pd.DataFrame, texts: list[str] | None) -> dict:
         A dict: resorts, the rows of resort_table to build; others, the labels of the other resorts of the group, by
         entry; runs and lifts, lists of osm_key by entry; shapes, the line of each run and lift by osm_key; lift_facts
         (read_lifts); areas, the run areas that no run line stands for, with their entry (missing when no run is near);
-        nearby, for each run of df whether it is in its resort only because that is the nearest.
+        nearby, for each run of df whether it is in its resort only because that is the nearest; unmeasured, the osm_keys
+        of the runs without any height, which are in no resort; left_out, how many lines have none (with_heights).
 
     Raises:
         SystemExit: A run has no line, or texts match no resort.
@@ -955,6 +1029,10 @@ def read_scenes(out: Path, df: pd.DataFrame, texts: list[str] | None) -> dict:
     lifts = lines[(lines["kind"] == "lift") & lines["osm_key"].isin(lift_facts.index)]
     lost = df.loc[~df["osm_key"].isin(runs["osm_key"]), "osm_key"]
     stop_on_failures([f"{ELEVATION_NAME} has no line for {example(lost)}"] if len(lost) else [])
+    lines, left_out = with_heights(pd.concat([runs, lifts]))
+    runs, lifts = lines[lines["kind"] == "run"], lines[lines["kind"] == "lift"]
+    drawn = df["osm_key"].isin(runs["osm_key"])
+    unmeasured, every, df = set(df.loc[~drawn, "osm_key"]), df.index, df[drawn]
 
     points = points_of(runs, "osm_key")
     joined = rs.assign_entries(df, points)
@@ -968,16 +1046,26 @@ def read_scenes(out: Path, df: pd.DataFrame, texts: list[str] | None) -> dict:
     areas = areas[areas["osm_key"].map(rs.areas_without_line(areas, runs)).astype(bool)]
     near = rs.nearest_entries(points_of(areas, "osm_key"), points, entry_of)
     points["entry"] = points["osm_key"].map(entry_of)
-    in_order = df.assign(entry=joined["entry"]).sort_values(["name", "osm_key"], key=lambda texts: texts.str.lower())
+    in_order = df.assign(entry=joined["entry"]).sort_values(["name", "osm_key"], key=lambda column: column.str.lower())
     return {
         "resorts": resorts, "others": others, "runs": in_order.groupby("entry")["osm_key"].agg(list).to_dict(),
         "lifts": rs.nearby_lifts(points[points["entry"].isin(resorts.index)], points_of(lifts, "osm_key")),
         "shapes": dict(zip(lines["osm_key"], lines.geometry)), "lift_facts": lift_facts,
-        "areas": areas.assign(entry=areas["osm_key"].map(near)), "nearby": joined["nearby"]}
+        "areas": areas.assign(entry=areas["osm_key"].map(near)), "nearby": joined["nearby"].reindex(every, fill_value=False),
+        "unmeasured": unmeasured, "left_out": left_out}
 
 
 def lay_out_entry(scenes: dict, entry: str, heights: Callable) -> dict:
-    """lay_out for one entry of read_scenes."""
+    """Bring the lines of one resort into metres and measure the ground under them.
+
+    Args:
+        scenes: What read_scenes returned.
+        entry: The entry of the resort.
+        heights: Ground.heights or no_heights.
+
+    Returns:
+        What lay_out returns for the runs and lifts of the resort.
+    """
     return lay_out(*([scenes["shapes"][key] for key in scenes[what][entry]] for what in ("runs", "lifts")), heights)
 
 
@@ -1093,7 +1181,7 @@ def main(argv: list[str] | None = None) -> None:
         shapes, sizes = file_shapes(tmp), {path.name: path.stat().st_size for path in sorted(tmp.glob("*.js"))}
         runs = [shape for shape in shapes if shape["what"] == "runs"]
         counts = share_counts(runs)
-        failures = self_checks(shapes, entries, df, opened, not part, sizes)
+        failures = self_checks(shapes, entries, df[~df["osm_key"].isin(scenes["unmeasured"])], opened, not part, sizes)
         if not part:
             stand_ins = set(df.loc[df["kind"] == "pretend_test", "osm_key"])
             failures += share_problems(counts, stored_counts(oof, stand_ins, metrics if opened or (quick and has_all) else None))
@@ -1107,7 +1195,9 @@ def main(argv: list[str] | None = None) -> None:
         **facts, "page_rules_hash": page_rules_hash(), "quick": quick, "candidates_md5": frozen["candidates_md5"],
         "frozen_at": frozen["frozen_at"], "openings": len(frozen["openings"]), "entries": len(entries), "runs": len(runs),
         "runs_by_kind": dict(Counter(run["kind"] for run in runs)), "runs_nearby": sum(entry["nearby"] for entry in entries),
-        "areas_shown": sum(entry["areas"] for entry in entries), "areas_far": scenes["areas"]["entry"].isna().sum(),
+        "areas_shown": sum(entry["areas"] for entry in entries),
+        "areas_far": None if part else scenes["areas"]["entry"].isna().sum(),       # both are figures of the whole map
+        "lines_without_heights": None if part else scenes["left_out"],
         "coarse_ground": {entry["label"]: entry["step"] for entry in entries if entry["step"] > rs.FINE_STEP_M},
         "match": {name: {evidence: mm.match_shares(own) for evidence, own in by_evidence.items()}
                   for name, by_evidence in counts.items()},

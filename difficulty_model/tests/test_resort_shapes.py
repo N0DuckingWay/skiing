@@ -106,19 +106,52 @@ def test_places_far_away_give_no_name():
     assert rs.name_entries(RUNS, pd.Series(ENTRIES), places[:2]).loc["g1|", "name"] == "Runs near 46.00, -110.80"
 
 
+def test_names_go_by_the_label_of_a_run_and_not_by_its_place_in_the_table():
+    places = pd.DataFrame([("Old Hill", "resort", 46.001, -110.8), ("High Hill", "resort", 43.701, -110.8)],
+                          columns=["name", "kind", "lat", "lon"])          # beside w5 and beside w7
+    entry = pd.Series(ENTRIES)
+    usual, turned = rs.name_entries(RUNS, entry, places), rs.name_entries(RUNS, entry[::-1], places)
+    assert usual.loc["g1|", "name"] == "Old Hill" and usual.loc["g0|", "name"] == "High Hill"
+    pd.testing.assert_frame_equal(turned, usual)
+
+
 def test_labels_are_unique():
     entries = pd.DataFrame({"name": ["Alpha", "Alpha", "Beta", "Alpha"], "region": ["WY", "WY", "WY", "MI"],
-                            "lat": [43.6, 40.0, 43.65, 46.0], "lon": [-110.8] * 4})
+                            "lat": [43.6, 40.0, 43.65, 46.0], "lon": [-110.8] * 4, "named": True})
     assert rs.entry_labels(entries).tolist() == [
         "Alpha, WY (43.60, -110.80)", "Alpha, WY (40.00, -110.80)", "Beta, WY", "Alpha, MI"]
 
 
 def test_labels_are_unique_even_for_neighbours():
-    entries = pd.DataFrame({"name": "Near Bald Peak", "region": "WY", "lat": [43.601, 43.603, 40.0], "lon": -110.8},
-                           index=["g1|", "g2|", "g3|"])
+    entries = pd.DataFrame({"name": "Near Bald Peak", "region": "WY", "lat": [43.601, 43.603, 40.0], "lon": -110.8,
+                            "named": False}, index=["g1|", "g2|", "g3|"])
     assert rs.entry_labels(entries).to_dict() == {
         "g1|": "Near Bald Peak, WY (43.601, -110.800)", "g2|": "Near Bald Peak, WY (43.603, -110.800)",
         "g3|": "Near Bald Peak, WY (40.00, -110.80)"}
+
+
+def test_a_named_resort_keeps_its_plain_label_beside_one_that_borrows_its_name():
+    entries = pd.DataFrame([("Snowbird", "UT", 40.581, -111.657, True), ("Snowbird", "UT", 40.571, -111.646, False),
+                            ("Old Hill", "WY", 46.0, -110.8, False)],      # no resort has the name of the last one
+                           columns=["name", "region", "lat", "lon", "named"])
+    assert rs.entry_labels(entries).tolist() == [
+        "Snowbird, UT", "near Snowbird, UT (40.57, -111.65)", "near Old Hill, WY (46.00, -110.80)"]
+
+
+def test_two_that_borrow_one_name_in_one_place_get_more_decimals():
+    entries = pd.DataFrame({"name": "Snowbird", "region": "UT", "lat": [40.58, 40.571, 40.573], "lon": -111.65,
+                            "named": [True, False, False]})
+    assert rs.entry_labels(entries).tolist() == [
+        "Snowbird, UT", "near Snowbird, UT (40.571, -111.650)", "near Snowbird, UT (40.573, -111.650)"]
+
+
+def test_a_resort_with_no_ski_area_near_it_keeps_its_label():
+    """It gets coordinates only when its label is taken, and a named resort never gives way to it."""
+    entries = pd.DataFrame([("Near Bald Peak", 43.6, False), ("Runs near 46.00, -110.80", 46.0, False),
+                            ("Near Far Peak", 44.0, False), ("Near Far Peak", 45.0, True)],     # the last is called that
+                           columns=["name", "lat", "named"]).assign(region="WY", lon=-110.8)
+    assert rs.entry_labels(entries).tolist() == [
+        "Near Bald Peak, WY", "Runs near 46.00, -110.80, WY", "Near Far Peak, WY (44.00, -110.80)", "Near Far Peak, WY"]
 
 
 def test_region_from_the_outlines_or_the_country():
@@ -156,6 +189,13 @@ def test_kinds_of_runs():
         "dev_unseen", "dev_unseen", "held_back", "held_back", *rest]
     assert rs.run_kinds(df, stand_ins, quick=True, opened=True).tolist() == [
         "dev_unseen", "pretend_test", "held_back", "held_back", *rest]
+
+
+@pytest.mark.parametrize("quick", [False, True])
+def test_a_run_for_the_models_that_is_in_no_split_is_held_back(quick):
+    """It should not exist. If it does, nobody knows whether it is a test run, so its rating is not shown."""
+    df = pd.DataFrame({"status": ["model"], "split": [None], "difficulty_raw": ["easy"]})
+    assert rs.run_kinds(df, pd.Series([""]), quick, opened=True).tolist() == ["held_back"]
 
 
 def test_every_figure_is_in_the_dataset_and_every_code_has_a_text():
@@ -205,6 +245,16 @@ def test_simplify_short_and_closed_lines():
     ring = np.array([[0, 0, 100.0], [50, 0, 95], [100, 0, 90], [100, 100, 80], [0, 100, 70], [0, 0, 60], [0, -100, 50]])
     assert rs.simplify(ring).tolist() == ring[[0, 2, 3, 4, 6]].tolist()
     assert rs.simplify(ring[:-1]).tolist() == ring[[0, 2, 3, 4, 5]].tolist()
+
+
+def test_simplify_refuses_a_line_with_an_unknown_height():
+    """It would keep the first and the last vertex only, without a word."""
+    line = np.column_stack([np.arange(200.0), np.zeros(200), 2000 + np.sin(np.arange(200) / 5) * 20])
+    line[50:80, 2] = np.nan
+    with pytest.raises(ValueError, match="w123: 30 of 200 vertices have no height"):
+        rs.simplify(line, "w123")
+    with pytest.raises(ValueError, match="30 of 200 vertices have no height"):
+        rs.simplify(line)
 
 
 def test_parts_run_downhill_from_the_top():

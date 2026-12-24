@@ -52,6 +52,7 @@ OUTLINE_M = 2               # tolerance when a line is simplified as seen from a
 PROFILE_M = 1               # tolerance when it is simplified as a height profile (see simplify for the heights lost)
 NAME_REACH_M = 1_000        # a resort without a name is called after a mapped ski area this near to one of its runs
 PEAK_REACH_M = 20_000       # or else after the nearest peak within this distance
+NEAR_PEAK, NEAR_PLACE = "Near ", "Runs near "   # how the name of a resort starts that is called after a peak, or its position
 LABEL_DECIMALS = (2, 3, 4, 5)   # decimals of the coordinates that tell equal labels apart, tried in this order
 COUNTRY_NAMES = {"US": "USA", "CA": "Canada"}   # country -> what stands for the region where no outline has the run
 
@@ -259,7 +260,7 @@ def name_entries(df: pd.DataFrame, entry: pd.Series, places: pd.DataFrame) -> pd
 
     Args:
         df: The runs, with lat and lon.
-        entry: The entry of each run, with the index of df.
+        entry: The entry of each run, with the labels of df as its index, in any order.
         places: What the resorts without a name can be called after: name, kind ("resort" for a mapped ski
             area, "peak"), lat and lon. A place may have several rows.
 
@@ -269,14 +270,15 @@ def name_entries(df: pd.DataFrame, entry: pd.Series, places: pd.DataFrame) -> pd
         <peak>" after the nearest peak within PEAK_REACH_M, else "Runs near <lat>, <lon>" with the mean
         position of their runs.
     """
+    entry = entry.reindex(df.index)                             # set_axis below goes by position
     middle = df[["lat", "lon"]].groupby(entry).mean().rename_axis("entry")
     resort = middle.index.to_series().str.partition("|")[2]     # a resort name may hold a "|", a group id does not
     runs = df[["lon", "lat"]].set_axis(entry)
     runs = runs[runs.index.isin(resort.index[resort == ""])]
     ski_area, peak = (nearest(runs, places[places["kind"] == kind].set_index("name"), reach).reindex(middle.index)
                       for kind, reach in (("resort", NAME_REACH_M), ("peak", PEAK_REACH_M)))
-    position = pd.Series([f"Runs near {lat:.2f}, {lon:.2f}" for lat, lon in middle.to_numpy()], index=middle.index)
-    borrowed = ski_area.fillna("Near " + peak).fillna(position)
+    position = pd.Series([f"{NEAR_PLACE}{lat:.2f}, {lon:.2f}" for lat, lon in middle.to_numpy()], index=middle.index)
+    borrowed = ski_area.fillna(NEAR_PEAK + peak).fillna(position)
     return pd.DataFrame({"name": resort.where(resort != "", borrowed), "named": resort != ""})
 
 
@@ -307,16 +309,23 @@ def entry_labels(entries: pd.DataFrame) -> pd.Series:
     """Write the text by which each resort is found in the list of the page.
 
     Args:
-        entries: The resorts, with name, region, lat and lon.
+        entries: The resorts, with name and named (as name_entries gives them), region, lat and lon.
 
     Returns:
-        A text for each, with the index of entries: "Alta Ski Area, UT". Resorts that would have the same
-        text get their coordinates too, " (40.58, -111.63)", with more decimals if they are that close.
+        A text for each, with the index of entries: "Alta Ski Area, UT" for one that has a name. One that
+        only borrowed the name of the ski area next to it is called "near Alta Ski Area, UT (40.58, -111.63)",
+        so that nobody takes it for that resort. One called after a peak or its position keeps its name.
+        Coordinates are also added where texts are the same, with more decimals if the places are that close,
+        but to a resort with a name only when the other one has a name too.
     """
-    plain = label = entries["name"] + ", " + entries["region"]
+    named = entries["named"].astype(bool)
+    borrowed = ~named & ~entries["name"].str.startswith((NEAR_PEAK, NEAR_PLACE))
+    plain = entries["name"] + ", " + entries["region"]
+    plain = label = plain.mask(borrowed, "near " + plain)
     for decimals in LABEL_DECIMALS:
         place = [f" ({lat:.{decimals}f}, {lon:.{decimals}f})" for lat, lon in entries[["lat", "lon"]].to_numpy()]
-        label = label.mask(label.duplicated(keep=False), plain + place)
+        shared = label.duplicated(keep=False).mask(named, label.where(named).duplicated(keep=False))
+        label = label.mask(shared | borrowed & (label == plain), plain + place)
     return label
 
 
@@ -369,7 +378,7 @@ def run_warnings(df: pd.DataFrame, nearby: pd.Series, kind: pd.Series) -> pd.Ser
 
 # ---------------------------------------------------------------- lines
 
-def simplify(xyz: np.ndarray) -> np.ndarray:
+def simplify(xyz: np.ndarray, way: str = "the line") -> np.ndarray:
     """Drop the vertices of a line that neither its outline nor its height profile needs.
 
     shapely simplifies in two dimensions and would leave a straight run with two vertices, whatever its
@@ -379,10 +388,16 @@ def simplify(xyz: np.ndarray) -> np.ndarray:
 
     Args:
         xyz: (n, 3) array of local metres, the last column heights, with at least two rows.
+        way: osm_key of the way, for the error message.
 
     Returns:
         The kept rows of xyz, always with the first and the last.
+
+    Raises:
+        ValueError: A height is NaN. The height profile would then keep the first and the last vertex only.
     """
+    if missing := np.isnan(xyz[:, 2]).sum():
+        raise ValueError(f"{way}: {missing} of {len(xyz)} vertices have no height, so the line can't be simplified")
     numbers = np.arange(len(xyz))
     along = np.r_[0, np.cumsum(np.hypot(*np.diff(xyz[:, :2], axis=0).T))]
     keep = np.isin(numbers, [0, len(xyz) - 1])

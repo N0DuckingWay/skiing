@@ -132,8 +132,9 @@ STAGES = {  # stage of selection_log.csv -> (its name on the page, what it does)
     "power": ("Power", f"out goes what says next to nothing about the rating: a mean information value under {mc.MIN_IV:g} and "
                        f"an accuracy ratio under {mc.MIN_UNIVARIATE_AR:g}."),
     "redundancy": ("Repetition", "of predictors that say nearly the same, the strongest stays. Linear lists also lose what does "
-                                 "not rise or fall all the way, goes against the expected direction, or can be worked out from "
-                                 "the others (VIF)."),
+                                 "not rise or fall all the way or goes against the expected direction, and then one predictor "
+                                 "at a time until none can be worked out from the others (VIF). Where one removal is enough "
+                                 "for that, the weakest predictor that does it goes, so that a stronger one can stay."),
     "block join": ("Tags and local context", "OSM tags (F) and local context (G) are tried as whole blocks, and join only if "
                                              "they lower the RPS by more than one standard error."),
     tm.AGAIN: ("Repetition, once more", "the linear lists are checked again after a block has joined."),
@@ -155,8 +156,9 @@ FAMILY_TEXTS = {  # how each family works, and what it promises about steeper ru
           "guarantee that a steeper run is never rated easier."}
 DIFFERENCE_RULE = ("Under one standard error no difference can be told; from one to two it is slight, and within what chance "
                    "could give.")       # how difference_text words a difference, for the charts and tables of such differences
-AREA_NOTE = ("A group of runs without a resort name goes by the middle of its runs, as latitude and longitude. Its id is new "
-             "with every build of the dataset.")        # below the tables that name resorts (area_names)
+AREA_NOTE = ("Runs without a resort name go by the resort that most other runs of their group carry. A group in which no run has "
+             "one goes by the middle of its runs, as latitude and longitude. The ids of the groups are new with every build of "
+             "the dataset.")        # below the tables that name resorts (area_names)
 MATCH_COLUMNS = [           # the shares of match_rows: (heading, key, format) of their columns
     ("Same rating", "same", "share"), ("Rated harder", "harder", "share"), ("Rated easier", "easier", "share"),
     ("Within 1", "within_one", "share"), ("Within 2", "within_two", "share"), ("Runs", "n", "count")]
@@ -167,10 +169,9 @@ RATING_NOTE = ("The official rating is the rating in OpenStreetMap, in four clas
                "expert.")                   # above the same tables
 DIRECTIONS = {1: "harder", -1: "easier", 0: "none"}     # sign of an effect -> what more of the predictor means for a run
 
-METRICS = {  # metric -> (name, format of its values, whether a higher or lower value is better; "" if neither)
+METRICS = {  # metric, headline ones first -> (name, format of its values, whether higher or lower is better; "" if neither)
     "accuracy": ("Accuracy", "share", "higher"),
     "within_one": ("Within one class", "share", "higher"),
-    "within_two": ("Within two classes", "share", "higher"),
     "ar": ("Accuracy ratio", "number", "higher"),
     "rmse_score": ("RMSE", "number", "lower"),
     "mse_score": ("MSE", "number", "lower"),
@@ -180,6 +181,7 @@ METRICS = {  # metric -> (name, format of its values, whether a higher or lower 
     "balanced_accuracy": ("Balanced accuracy", "share", "higher"),
     "f1_macro": ("F1, mean over classes", "number", "higher"),
     "f1_weighted": ("F1, weighted by runs", "number", "higher"),
+    "within_two": ("Within two classes", "share", "higher"),
     "gross_error": ("More than one class off", "share", "lower"),
     "under_rate": ("Rated easier", "share", ""),
     "over_rate": ("Rated harder", "share", ""),
@@ -215,7 +217,6 @@ BIAS_MIN_RUNS = 5           # resorts with fewer test runs are only in its table
 FORMULAS = {  # metric -> how it is worked out, with the symbols explained above the table of section 14
     "accuracy": "share of runs with h = y",
     "within_one": "share of runs with |h − y| ≤ 1",
-    "within_two": "share of runs with |h − y| ≤ 2",
     "ar": "Somers' D of s given y: of all pairs of runs with different ratings, the share that s puts in the right order less "
           "the share it puts in the wrong one. Between two classes it is 2·AUC − 1",
     "rmse_score": "√ mean (y − s)²",
@@ -226,6 +227,7 @@ FORMULAS = {  # metric -> how it is worked out, with the symbols explained above
     "balanced_accuracy": "mean over the rated classes of the share of their runs with h = y",
     "f1_macro": "mean over the classes of 2·precision·recall / (precision + recall)",
     "f1_weighted": "the same, each class weighted by its number of runs",
+    "within_two": "share of runs with |h − y| ≤ 2",
     "gross_error": "share of runs with |h − y| > 1",
     "under_rate": "share of runs with h < y",
     "over_rate": "share of runs with h > y",
@@ -303,6 +305,8 @@ CHECKS = {  # check of sensitivity.csv -> the runs it is about
 INK, INK_2, MUTED = "#191919", "#666666", "#adadad"         # text, secondary text, marks in the background
 COUNT = "#8f8f8f"                                           # bars that count runs or groups
 SURFACE, GRID, AXIS = "#ffffff", "#e7e7e7", "#c2c2c2"       # card behind a figure, grid lines, axis lines
+DARK_PAGE = "#0b0b0b"                                       # the page behind the cards in the dark theme; also the words on the
+                                                            # grey bar "same", the same in both themes: contrast 4.6
 ACCENT = "#ec4647"                                          # the marks to look at among muted ones
 CLASS_COLORS = ("#008a17", "#257de0", "#191919", "#e24d8b")     # easy, intermediate, advanced, expert, as on trail signs
 GROUND_CLASS_COLORS = ("#008a17", "#2370cd", "#191919", "#c2338a")      # the same on the ground of the 3D page, which is light
@@ -329,7 +333,8 @@ DARK_COLORS = {  # colour in the light theme -> in the dark one
     ACCENT: "#eb6263", "#008a17": "#0aac23", "#257de0": "#338ced", "#e24d8b": "#e24d8b", "#6a4ce2": "#9887ef",
     "#f47230": "#e76624", "#00b894": "#00a888", "#b5b5b5": "#565656", "#8f8f8f": "#767676",
     "#efefef": "#383838", "#ed847d": "#a12528", "#a12528": "#ed847d",       # the middle and the red arm of DIVERGING
-    **{DIFFERENCE_COLORS[key]: DIFFERENCE_COLORS[key] for key in ("easier1", "same", "harder1")}}   # clear on both cards
+    **{DIFFERENCE_COLORS[key]: DIFFERENCE_COLORS[key] for key in ("easier1", "same", "harder1")},   # clear on both cards
+    DARK_PAGE: DARK_PAGE}                   # words on a bar that stays as it is
 
 AXIS_STYLE = {"gridcolor": GRID, "linecolor": AXIS, "zeroline": False, "automargin": True,
               "title": {"standoff": 8}}         # both axes of every chart
@@ -357,7 +362,7 @@ def color_variables(dark: bool) -> str:
     return " ".join(f"--{name}: {DARK_COLORS[color] if dark else color};" for name, color in names.items())
 
 
-DARK_THEME = f"color-scheme: dark; {color_variables(dark=True)} --page: #0b0b0b; --border: rgba(255,255,255,.10);"  # as CSS
+DARK_THEME = f"color-scheme: dark; {color_variables(dark=True)} --page: {DARK_PAGE}; --border: rgba(255,255,255,.10);"  # as CSS
 PAGE_CSS = f"""\
 :root {{ color-scheme: light; {color_variables(dark=False)} --page: #f9f9f9; --border: rgba(11,11,11,.10);
   --good: #0aac23; --critical: #dc3c3d; --warning: #fbb315; }}
@@ -408,10 +413,16 @@ const isDark = (() => {
   const root = document.documentElement, system = matchMedia("(prefers-color-scheme: dark)");
   const dark = () => (root.dataset.theme || (system.matches ? "dark" : "light")) === "dark";
   const changed = () => document.dispatchEvent(new Event("themechange"));
-  try {                                                       // the storage may be blocked for a file opened from disk
-    const stored = localStorage.getItem("theme");
-    if (stored === "light" || stored === "dark") root.dataset.theme = stored;
-  } catch (error) {}
+  const follow = () => {                                      // what the reader chose, on this page or another
+    try {                                                     // the storage may be blocked for a file opened from disk
+      const stored = localStorage.getItem("theme");
+      if (stored === "light" || stored === "dark") root.dataset.theme = stored;
+    } catch (error) {} };
+  follow();
+  addEventListener("pageshow", event => {                     // the browser's "back" can show a page as it was left
+    const before = dark();
+    if (event.persisted) follow();
+    if (dark() !== before) changed(); });
   system.addEventListener("change", () => { if (!root.dataset.theme) changed(); });
   document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("theme").onclick = () => {
@@ -1016,6 +1027,19 @@ def match_rows(art: dict) -> list[dict]:
         for (model, runs), counts in match_counts(art).items()]
 
 
+def counts_of_class(counts: np.ndarray, k: int) -> np.ndarray:
+    """Keep the runs of one official class.
+
+    Args:
+        counts: (4, 4) array of numbers of runs: row = official class, column = the class of the model.
+        k: The official class.
+
+    Returns:
+        The array with the rows of all other classes set to 0, as model_metrics.match_shares wants it.
+    """
+    return np.where(np.arange(len(counts))[:, None] == k, counts, 0)
+
+
 def match_by_class(art: dict) -> list[dict]:
     """Work out the shares of match_rows for the runs of each official class.
 
@@ -1026,9 +1050,8 @@ def match_by_class(art: dict) -> list[dict]:
         One dict per model, set of runs and class: as in match_rows, with class (0 to 3) and without intervals. The shares of
         a class without runs are NaN.
     """
-    classes = np.arange(len(mc.CLASS_NAMES))
-    return [{"model": model, "runs": runs, "class": k} | mm.match_shares(np.where(classes[:, None] == k, counts, 0))
-            for (model, runs), counts in match_counts(art).items() for k in range(len(classes))]
+    return [{"model": model, "runs": runs, "class": k} | mm.match_shares(counts_of_class(counts, k))
+            for (model, runs), counts in match_counts(art).items() for k in range(len(mc.CLASS_NAMES))]
 
 
 def plain_model_cell(art: dict, model: str) -> dict:
@@ -1115,7 +1138,8 @@ def match_chart(art: dict, runs: str) -> go.Figure:
             y=[model_name(art, row["model"]) for row in rows], orientation="h", name=name, width=0.6,
             marker={"color": DIFFERENCE_COLORS[color], "line": {"color": SURFACE, "width": 2}},
             text=[f"{key} {row[key]:.0%}" for row in rows], textposition="inside" if middle else "outside", textangle=0,
-            insidetextanchor="middle", textfont={"color": SURFACE if middle else INK}, cliponaxis=False,
+            insidetextanchor="middle", cliponaxis=False,
+            textfont={"color": DARK_PAGE, "weight": "bold"} if middle else {"color": INK},
             customdata=tidy(row[key] for row in rows), hovertemplate="%{y}: %{customdata:.1%}<extra>" + name + "</extra>"))
     left, right = (max(row["same"] / 2 + row[key] for row in rows) for key in ("easier", "harder"))
     room = 0.22 * (left + right)                                # for the words beside the bars, also when the page is narrow
@@ -1248,7 +1272,8 @@ def match_answer(art: dict) -> dict:
                for row in match_rows(art) if row["runs"] == "out" and row["model"] in ev.CANDIDATES]
     return part(heading, match_table(
         art, "How often the models give the official rating", "Two lines per model, one for each set of test runs. Same, harder "
-        "and easier add up to 100%. Section 8 has the intervals.", tuple(TEST_SETS)),
+        "and easier add up to 100%. Section 8 has the intervals of Same rating and Within 1; the other shares have none.",
+        tuple(TEST_SETS)),
         text=RATING_NOTE, points=answers)
 
 
@@ -1450,20 +1475,36 @@ def splits_part(art: dict) -> dict:
              + (" This section describes the full split; the quick run uses only development runs." if art["quick"] else ""))
 
 
+def group_resorts(runs: pd.DataFrame) -> pd.Series:
+    """Find the resort that most runs of each group carry.
+
+    Args:
+        runs: The runs, with group_id and resort (missing for some).
+
+    Returns:
+        Group id -> resort name. A group in which no run has one is not in it.
+    """
+    names = runs.groupby("group_id")["resort"].value_counts().reset_index("resort")["resort"]      # most frequent first
+    return names[~names.index.duplicated()]
+
+
 def area_names(art: dict) -> dict[str, str]:
-    """Name each group by where it is, for those without a resort name. A group id would say nothing.
+    """Name the runs of each group that have no resort name. The id of their group would say nothing.
 
     Args:
         art: The artifacts (load_artifacts). Uses model_data.
 
     Returns:
-        Group id -> "unnamed area near 47.40, -121.50", the mean latitude and longitude of its modelled runs. Empty without
+        Group id -> "Snow Valley, runs without a resort name" after the resort that most runs of the group carry, or, when none
+        has one, "unnamed area near 47.40, -121.50", the mean latitude and longitude of its modelled runs. Empty without
         model_data.
     """
     if art["model_data"] is None:
         return {}
-    middle = art["model_data"].query("status == 'model'").groupby("group_id")[["lat", "lon"]].mean()
-    return {group: f"unnamed area near {lat:.2f}, {lon:.2f}" for group, lat, lon in middle.itertuples()}
+    runs = art["model_data"].query("status == 'model'")
+    middle, resorts = runs.groupby("group_id")[["lat", "lon"]].mean(), group_resorts(runs)
+    return {group: f"{resorts[group]}, runs without a resort name" if group in resorts.index
+            else f"unnamed area near {lat:.2f}, {lon:.2f}" for group, lat, lon in middle.itertuples()}
 
 
 def group_table(art: dict) -> pd.DataFrame:
@@ -1480,9 +1521,7 @@ def group_table(art: dict) -> pd.DataFrame:
     runs = art["model_data"].query("status == 'model'")
     groups = runs.groupby("group_id").agg(n=("osm_key", "size"), lon=("lon", "mean"), lat=("lat", "mean"),
                                           test=("split", lambda split: (split == "test").any()))
-    names = runs.groupby("group_id")["resort"].value_counts().reset_index("resort")["resort"]      # most frequent first
-    return groups.assign(name=names[~names.index.duplicated()].reindex(groups.index)
-                         .fillna(pd.Series(area_names(art))))
+    return groups.assign(name=group_resorts(runs).reindex(groups.index).fillna(pd.Series(area_names(art))))
 
 
 def group_size_chart(sizes: pd.Series) -> go.Figure:
@@ -2917,8 +2956,8 @@ def section_candidates(art: dict) -> dict:
             items += importance_items(art, model)
         options[model_name(art, model)] = items
     return make_section(7, intro, [part("", *gaps, choice("Candidate", options), text=(
-        "The ordered logit is checked for proportional odds in either case: when it fails the check and the multinomial logit "
-        "beats it by more than one standard error, that one becomes the benchmark instead."))])
+        "The ordered logit is checked for proportional odds in either case: when it fails the check or could not be checked, and "
+        "the multinomial logit beats it by more than one standard error, that one becomes the benchmark instead."))])
 
 
 # ---------------------------------------------------------------- section 8: test results
@@ -3770,8 +3809,8 @@ def segment_table(art: dict, test_set: str) -> dict:
     records = [row | {"who": model_cell(art, row["model"]), "kind": {"text": row["name"], "sort": row["name"]}}
                for row in segment_rows(art, test_set).to_dict("records")]
     return make_table(
-        "Results by kind of run", "One line per kind of run and model. Bias is the score less rating: above 0, the model calls "
-        "these runs harder than they are rated.",
+        "Results by kind of run", "One line per kind of run and model. Bias is the score less rating: above 0, the model rates "
+        "these runs harder than their official rating.",
         [("Kind of run", "kind", "text"), ("Model", "who", "text"), ("Runs", "n", "count"),
          *((title, figure, kind) for figure, (title, kind, _) in SEGMENT_CHARTS.items())],
         records, test_set, note=f"No figures for fewer than {mc.MIN_SEGMENT_RUNS} runs. \"Every group counts the same\" is the "
@@ -4144,10 +4183,11 @@ def misses_part(art: dict) -> dict:
 
 
 def direction_rows(art: dict, test_set: str) -> list[dict]:
-    """Count how often each model calls the runs of a rating easier, right or harder.
+    """Count how often each model rates the runs of an official rating easier, the same or harder.
 
     Args:
-        art: The artifacts, with metrics (confusion).
+        art: The artifacts, with metrics (confusion). They may be the results of other candidates, unlike those of
+            match_by_class.
         test_set: "out" or "in".
 
     Returns:
@@ -4157,11 +4197,11 @@ def direction_rows(art: dict, test_set: str) -> list[dict]:
     rows = []
     for model in tm.MODEL_NAMES:
         counts = np.array(art["metrics"]["confusion"][test_set][model])
-        parts = np.stack([np.tril(counts, -1).sum(axis=1), np.diag(counts), np.triu(counts, 1).sum(axis=1)], axis=1)
-        for k, own in [(-1, parts.sum(axis=0)), *enumerate(parts)]:
-            n = int(own.sum())
-            rows.append({"model": model, "k": k, "n": n} | {
-                name: float(count / n) if n else None for name, count in zip(("easier", "right", "harder"), own)})
+        for k in range(-1, len(counts)):
+            shares = mm.match_shares(counts if k < 0 else counts_of_class(counts, k))
+            rows.append({"model": model, "k": k, "n": shares["n"]} | {
+                name: shares[key] if shares["n"] else None
+                for name, key in (("easier", "easier"), ("right", "same"), ("harder", "harder"))})
     return rows
 
 
@@ -4222,7 +4262,9 @@ def direction_table(art: dict, test_set: str) -> dict:
                       [("Model", "who", "text"), ("Rating", "rated", "text"), ("Runs", "n", "count"),
                        ("Rated easier", "easier", "share"), ("Same rating", "right", "share"),
                        ("Rated harder", "harder", "share"), ("Within 1", "within_one", "share"),
-                       ("Within 2", "within_two", "share")], records, test_set, f"{MATCH_NOTE} {about}")
+                       ("Within 2", "within_two", "share")], records, test_set,
+                      f"{MATCH_NOTE} {about} Section 8 has the intervals of Same rating and Within 1, for all ratings together; "
+                      "Rated easier, Rated harder and Within 2 have none.")
 
 
 def habits_part(art: dict) -> dict:
@@ -4468,7 +4510,7 @@ def limits_part(art: dict) -> dict:
         f"{dropped}: those with fewer than {mc.MIN_SLOPE_SAMPLES} slope samples, abandoned or disused, on heights of two "
         "different zero levels, implausibly steep, mapped twice, or with a label nobody knows. Section 2 counts them.",
         "Predictions for unrated and freeride runs are extrapolation: there is no rating to check them against, and those runs "
-        "differ from the rated ones. How much is in section 13.",
+        "can differ from the rated ones; section 13 says how much.",
         "The local-context predictors use the terrain, but never the ratings, of all runs of a group, including those held out "
         "for the test. A resort must be mapped as a whole before its runs can be compared, and a prediction can change when runs "
         "are added.",

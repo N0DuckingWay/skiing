@@ -227,6 +227,19 @@ def test_checks_name_every_model_that_no_longer_gives_the_stored_predictions(sma
         assert "model_config.py" in failure and "LOGIT_CLIP" in failure
 
 
+@pytest.mark.parametrize("gap, failures", [(9e-6, 1), (2e-6, 1), (5e-7, 0)])
+def test_stored_predictions_may_be_off_by_a_millionth_however_large_they_are(small, gap, failures):
+    """A tolerance that grows with the value would let 9e-6 pass at a probability of 0.9."""
+    frame, _ = small
+    frame = frame.assign(q0=0.9, q1=0.05, q2=0.03, q3=0.02)
+    models = {name: {"model": Fixed(), "temperature": None} for name in MODELS}
+    oof = pd.concat([frame.iloc[[0, 1, 5]][["osm_key"]].assign(model=name, **dict.fromkeys(PROBA, 0.25)) for name in MODELS])
+    stored, all_runs = ev.score_models(models, frame, frame["test_set"]), ev.all_runs_predictions(frame, models, oof)
+    assert ev.all_runs_checks(all_runs, stored, models, frame, changed=False) == []
+    off = stored.assign(p0=stored["p0"].mask(stored["model"] == "candidate_2", stored["p0"] + gap))
+    assert len(ev.all_runs_checks(all_runs, off, models, frame, changed=False)) == failures
+
+
 # ---------------------------------------------------------------- what is worked out from the predictions
 
 @pytest.fixture(scope="module")
@@ -910,7 +923,8 @@ def test_a_refit_that_fails_says_why_and_stops_nothing(model_frame, monkeypatch,
 
 @pytest.mark.parametrize("candidate, params", [
     (0, {"no_such_setting": 1}), (1, {"max_depth": 3.0}), (1, {"max_depth": "deep"}), (2, {"max_depth": 3.0}),
-    (1, {"learning_rate": "fast"}), ("F2", {"C": "typo"}), ("F3", {"max_depth": 3.0})])
+    (1, {"learning_rate": "fast"}), (1, {"max_bin": 2.5}), (2, {"max_bin": 2.5}), ("F2", {"C": "typo"}),
+    ("F3", {"max_depth": 3.0})])
 def test_a_refit_with_a_setting_of_the_wrong_kind_stops(model_frame, candidate, params):
     """That is a mistake in the code and no failed fit. For F4 and F5 XGBoost gives a plain ValueError."""
     dev = model_frame[model_frame["split"] == "dev"]
