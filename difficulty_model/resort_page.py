@@ -29,6 +29,7 @@ LOGIC_JS = r"""
 // candidate.
 const LIFT_M = 4;                               // lines are drawn this far above the ground
 const VERTEX_M = 25;                            // a line gets a vertex at least this often, so that it follows the ground
+const ROUNDING = 1e-9;                          // of a cell: so far outside of the last one a place still counts as on its edge
 const ROOM_M = [5, 15];                         // free height below and above everything: plotly cuts off what reaches out
 const LIGHT = [-0.5, 0.5, Math.SQRT1_2];        // towards the light: from the north-west, 45 degrees high (east, north, up)
 const REACH_PX = 12;                            // a line this close to the pointer is the one meant
@@ -83,12 +84,26 @@ function surfaceAt(resort, x, y) {
   const { z, step } = resort, columns = z[0].length, rows = z.length;
   const i = Math.min(Math.floor(x / step), columns - 2), j = Math.min(Math.floor(y / step), rows - 2);
   const u = x / step - i, v = y / step - j;     // the place inside the cell, from 0 to 1
-  if (i < 0 || j < 0 || u > 1 || v > 1) return null;
+  if (i < 0 || j < 0 || u > 1 + ROUNDING || v > 1 + ROUNDING) return null;
   const [sw, se, nw, ne] = [z[j][i], z[j][i + 1], z[j + 1][i], z[j + 1][i + 1]];
   if (sw === null || se === null || nw === null || ne === null) return null;
   const bilinear = (1 - v) * (sw + u * (se - sw)) + v * (nw + u * (ne - nw));
   const triangle = u + v <= 1 ? sw + u * (se - sw) + v * (nw - sw) : ne + (1 - u) * (nw - ne) + (1 - v) * (se - ne);
   return Math.max(bilinear, triangle);
+}
+
+// The height of a mark that reaches from one x to another, or stands at one place: that of the highest drawn ground below it,
+// looked up every metre. Without any ground there, as is usual at the edges, that of the nearest node that has a height, and of
+// several equally near ones the highest.
+function markHeight(resort, from, to, y) {
+  const under = Array.from({ length: Math.floor(to - from) + 1 }, (_, i) => surfaceAt(resort, from + i, y));
+  const known = under.filter(height => height !== null);
+  if (known.length) return Math.max(...known);
+  let best = null, nearest = Infinity;
+  resort.z.forEach((row, j) => row.forEach((height, i) => {
+    const x = i * resort.step, away = Math.hypot(Math.max(from - x, 0, x - to), j * resort.step - y);
+    if (height !== null && (away < nearest || (away === nearest && height > best))) { best = height; nearest = away; } }));
+  return best;
 }
 
 // ---------- lines: {x, y, z}, with null between two parts and after the last
@@ -416,12 +431,12 @@ function chosenTraces() {                       // the chosen run in its own col
   return Object.entries(styles).map(([name, style], i) => lineTrace(name, raised(line, i + 1), style));
 }
 
-function scaleBar() {                           // on the south edge of the ground: the line, and its length above it
+function scaleBar() {                           // on the south edge of the ground: a level line, and its length above it
   const [width] = groundSize(view), length = barLength(width), start = (width - length) / 2, south = view.step / 2;
-  const low = view.ranges.z[0], line = drape(view, [[start, south, low, start + length, south, low]]);
-  const middle = Math.floor((line.x.length - 1) / 2);
+  const height = markHeight(view, start, start + length, south) + LIFT_M;       // not laid on the ground: it must stay straight
+  const line = { x: [start, start + length], y: [south, south], z: [height, height] };
   return { trace: lineTrace("Scale bar", line, BAR_LINE),
-    text: { x: line.x[middle], y: south, z: line.z[middle], text: length < 1000 ? `${length} m` : `${length / 1000} km` } };
+    text: { x: width / 2, y: south, z: height, text: length < 1000 ? `${length} m` : `${length / 1000} km` } };
 }
 
 function draw(camera) {                         // a promise that fails when plotly does
@@ -443,7 +458,7 @@ function draw(camera) {                         // a promise that fails when plo
     scene: { bgcolor: SCENE.sky, dragmode: "turntable", hovermode: false, camera,
       xaxis: axis(ranges.x), yaxis: axis(ranges.y), zaxis: axis(ranges.z),
       aspectmode: "manual", aspectratio: aspect(ranges, state.x),
-      annotations: [label({ x: middle, y: north, z: surfaceAt(view, middle, north) ?? ranges.z[0], text: "N" }, 18),
+      annotations: [label({ x: middle, y: north, z: markHeight(view, middle, middle, north), text: "N" }, 18),
         label(bar.text, 13)] }
   }, { responsive: true, displayModeBar: false }).then(() => {
     if (!sceneNow()) throw new Error("this browser shows no 3D pictures (WebGL is missing or switched off)"); });

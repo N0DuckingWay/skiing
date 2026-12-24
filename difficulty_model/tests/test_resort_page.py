@@ -110,6 +110,29 @@ def test_the_ground_height_is_never_below_the_drawn_ground(tmp_path):
 
 
 @needs_jsc
+def test_the_ground_reaches_its_last_row_whatever_the_step(tmp_path):
+    """Steps are seldom whole numbers: here the last row, divided by the step, lies a rounding error outside of the last cell."""
+    got = run_js(tmp_path, """const M={step:24.760010770584927,z:Array.from({length:95},(_,j)=>[j,j,j])};
+        const [east,north]=groundSize(M);
+        print(JSON.stringify([north/M.step-93,surfaceAt(M,30,north),surfaceAt(M,east,north),surfaceAt(M,30,north+.01),
+          surfaceAt(M,east+.01,30)]))""")
+    assert got[0] > 1                                            # otherwise this test shows nothing
+    assert got[1:] == [pytest.approx(94), pytest.approx(94), None, None]        # a centimetre further there is no ground
+
+
+@needs_jsc
+def test_marks_stand_on_the_highest_ground_or_at_the_nearest_known_height(tmp_path):
+    """A mark is the scale bar, from one x to another, or the N, at one place."""
+    got = run_js(tmp_path, """const n=null, M={step:10,z:[[n,n,n,n,n],[n,1,7,3,n],[2,2,2,2,n],[2,2,9,2,n]]};
+        const at=(...place)=>markHeight(M,...place);
+        print(JSON.stringify([at(10,30,15),at(12,14,15),at(20,20,30),at(25,40,25),at(10,30,5),at(0,5,5),at(40,40,30),
+          at(0,40,0)]))""")
+    assert got[:3] == [pytest.approx(4.5), pytest.approx(3.9), 9]       # the top between two ends; a short stretch; one place
+    assert got[3] == pytest.approx(5.5)                          # partly over a gap: only the ground that is there counts
+    assert got[4:] == [7, 1, 2, 7]                               # no ground: the nearest node, of equally near ones the highest
+
+
+@needs_jsc
 def test_lines_lie_on_the_ground(tmp_path):
     """A line has a vertex at least every 25 m, 4 m above the ground or its own height, whichever is higher."""
     got = run_js(tmp_path, """const M={step:100,z:[[0,0,0],[0,40,0],[0,0,0]]};
@@ -432,11 +455,11 @@ INDEX = {"built": "2026-12-24T10:00:00+00:00", "snapshot": "2026-11-08T21:21:00Z
                      entry("w1", "Alpha, UT", "w1 w2 w3 w4 w5 w6 w7", 2)]}
 
 
-def visit(tmp_path, story, start="", index=INDEX):
+def visit(tmp_path, story, start="", index=INDEX, files=FILES):
     """Open the page at an address in the stand-in browser and do what the story says; what tell() noted, and the rest."""
     html = html_of()
     setup = {"IDS": re.findall(r'\bid="([^"]+)"', html), "HIDDEN": re.findall(r'\bid="([^"]+)"[^>]* hidden>', html),
-             "HASH": start, "FILES": FILES}
+             "HASH": start, "FILES": files}
     scripts = [f"const {name} = {json.dumps(value)};" for name, value in setup.items()] + [BROWSER]
     scripts += [f"window.RESORT_INDEX = {json.dumps(index)};"] if index else []
     return run_js(tmp_path, STORY % story, "\n".join([*scripts, *re.findall(r"<script>(.*?)</script>", html, re.S)]))
@@ -461,6 +484,26 @@ def test_the_page_opens_the_resort_with_most_development_runs(tmp_path):
     assert len(figure.data) <= 14 and figure.data[0].type == "surface" and figure.layout.scene.aspectmode == "manual"
     assert {trace.type for trace in figure.data[1:]} == {"scatter3d"}
     assert figure.layout.scene.annotations[0].text == "N" and figure.layout.scene.annotations[1].text == "200 m"
+
+
+@needs_jsc
+@pytest.mark.parametrize("south, north, bar, mark", [
+    ({}, {}, 2026.5, 2076),                                      # no gap: the ground is highest at the east end of the bar
+    ({0: range(8, 17)}, {12: range(6, 11)}, 2016.42, 2071),      # a gap below the bar from 175 m on, and one at the N
+    ({0: range(17)}, {12: range(17)}, 2029, 2071),               # no height in the last rows: the next one, at its highest
+    ({0: range(17), 1: range(17)}, {12: range(17), 11: range(17)}, 2034, 2066)])
+def test_the_scale_bar_is_level_and_the_n_is_at_the_ground(tmp_path, south, north, bar, mark):
+    """Also where the ground has gaps, which is usual at its edges: heights are known only near runs and lifts."""
+    resort = made_up_resort("w1", [("w1", "Mine", "dev_unseen", 1, [1, 2, 1], 50)])
+    gaps = {**south, **north}                                    # row -> the columns without a height
+    resort["terrain"]["z"] = [[None if i in gaps.get(j, ()) else 50 * j + 20 * i for i in range(17)] for j in range(13)]
+    [seen] = visit(tmp_path, """
+        tell({ bar: DRAWN[0].data.find(trace => trace.name === "Scale bar"), marks: DRAWN[0].layout.scene.annotations,
+               low: DRAWN[0].layout.scene.zaxis.range[0] });""", files={"w1": resort})
+    line, (letter, length) = seen["bar"], seen["marks"]
+    assert line["x"] == [100, 300] and line["y"] == [12.5, 12.5] and length["text"] == "200 m"         # as long as it says
+    assert line["z"] == [pytest.approx(bar + 4)] * 2 and (length["x"], length["y"], length["z"]) == (200, 12.5, line["z"][0])
+    assert (letter["text"], letter["x"], letter["y"]) == ("N", 200, 300) and letter["z"] == pytest.approx(mark) != seen["low"]
 
 
 @needs_jsc
