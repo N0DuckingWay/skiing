@@ -22,6 +22,7 @@ import model_dashboard as md  # noqa: E402
 import model_metrics as mm  # noqa: E402
 import resort_page as rp  # noqa: E402
 import resort_shapes as rs  # noqa: E402
+from test_model_dashboard import contrast  # noqa: E402
 
 JSC = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"     # the JavaScript engine of macOS
 needs_jsc = pytest.mark.skipif(not Path(JSC).exists(), reason="needs the JavaScript engine of macOS")
@@ -423,6 +424,28 @@ def test_the_camera_turns_to_a_run(tmp_path):
     assert sum(part ** 2 for part in near) ** 0.5 == pytest.approx(0.25)        # a tiny run still has some ground around it
 
 
+@needs_jsc
+def test_a_camera_on_its_own_centre_or_below_it_is_turned_to_the_side_of_home(tmp_path):
+    """The wheel can zoom until the eye sits on the centre. Its direction then means nothing: it once was straight up."""
+    got = run_js(tmp_path, """const G={x:[0,4000],y:[0,4000],z:[0,1000]}, run={x:[1000,1000],y:[1000,3000],z:[0,400]};
+        const C={x:.5,y:-.25,z:.125}, TO={x:-1,y:1,z:.5}, camera=(...by)=>({up:{x:0,y:0,z:1},center:C,
+          eye:{x:C.x+by[0],y:C.y+by[1],z:C.z+by[2]}});
+        const about=({eye,center})=>{ const by=["x","y","z"].map(axis=>eye[axis]-center[axis]), far=Math.hypot(...by);
+          return {far,from:far?by.map(part=>part/far):by,center}; };
+        print(JSON.stringify([about(home()),MIN_LOOK,[[0,0,-.008],[0,0,0],[0,.01,.01],[1,0,-1],[0,-.03,.04],[2,0,0],[0,0,1]]
+          .map(by=>[moved(camera(...by),TO),closeUp(camera(...by),run,G,1)].map(about))]))""")
+    home, least, cameras = got
+    below, on, near, under, close, level, above = cameras
+    assert 0.008 < least < 0.25 and home["from"][2] > 0.5       # 0.25: as near as the page itself goes to a run
+    for shift, go_there in (below, on, near, under):
+        assert shift["from"] == pytest.approx(home["from"]) and go_there["from"] == pytest.approx(home["from"])
+    for own, (shift, go_there) in (([0, -0.6, 0.8], close), ([1, 0, 0], level), ([0, 0, 1], above)):
+        assert shift["from"] == pytest.approx(own) and go_there["from"] == pytest.approx(own)       # any other one keeps its side
+    assert [shift["far"] for shift, _ in cameras] == pytest.approx([least, least, least, 2 ** 0.5, 0.05, 2, 1])
+    assert all(go_there["far"] == pytest.approx(1.6) for _, go_there in cameras)        # the run fills the view as ever
+    assert all(shift["center"] == {"x": -1, "y": 1, "z": 0.5} for shift, _ in cameras)
+
+
 PICK_JS = """
 const flat={step:1,z:[[0,0,0],[0,0,0],[0,0,0]]}, box={left:0,top:0,width:200,height:200}, eye={x:1,y:1,z:50};
 const matrix=screenMatrix({projection:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],view:[1,0,0,0,0,1,0,0,0,0,1,0,-1,-1,0,1],
@@ -522,6 +545,17 @@ def test_a_run_id_works_for_a_run_of_any_resort(tmp_path):
 
 
 @needs_jsc
+def test_of_several_runs_the_first_of_the_list_is_meant(tmp_path):
+    """But an id means its own run, and a text without a letter or a digit, for which the list has every run, means none."""
+    got = run_js(tmp_path, """const K=new Map([["w9",0]]), L=[["w1","Gold Dust"],["w2","Dusty Descent"],["w31","Dust"],
+          ["w3","Angel Dust"]].map(([key,name])=>({key,label:`${name}, easy [${key}]`,words:`${name} ${key}`}));
+        print(JSON.stringify([["dust","DUST ","gold","3","31","9","nowhere","","  ","--"].map(text=>runMeant(text,L,K)),
+          matches("dust",L).map(e=>e.key),matches("--",L).length]))""")
+    assert got[1] == ["w2", "w31", "w1", "w3"] and got[2] == 4
+    assert got[0] == ["w2", "w2", "w1", "w3", "w31", "w9", None, None, None, None]
+
+
+@needs_jsc
 def test_what_moving_over_a_run_shows(tmp_path):
     got = run_js(tmp_path, """const C=["easy","intermediate","advanced","expert"], T="Candidate 2 (F5)";
         const run=(n,kind,y,c)=>aboutRun({n,kind,y,c},C,1,T);
@@ -603,8 +637,20 @@ def test_the_page_has_the_panel_and_its_notes():
 def test_the_style_of_the_panel_and_the_view():
     html = html_of()
     assert "#panel th { position: static; }" in html            # else the strips slide over the heading of their column
-    assert re.search(r'<div id="plot" tabindex="0"', html) and re.search(r"#plot:focus-visible { outline: [^}]+}", html)
-    assert "click the view first, then scroll to zoom" in re.sub(r"\s+", " ", html)
+    assert "click the view first, then scroll to zoom. Esc clears the choice.</p>" in re.sub(r"\s+", " ", html)
+
+
+def test_the_focus_ring_of_the_view_shows_on_every_side_in_both_themes():
+    """Above and beside the view is the page, below it the legend, which is light in both themes, and inside is the sky."""
+    html = html_of()
+    [rule] = re.findall(r"#plot:focus-visible {([^}]+)}", html)
+    outline, offset, shadow = (re.search(pattern, rule) for pattern in (
+        r"outline: (\d+)px solid (#\w{6});", r"outline-offset: (\d+)px;", r"box-shadow: 0 0 0 (\d+)px (#\w{6});"))
+    assert '<div id="plot" tabindex="0"' in html and int(offset[1]) == int(shadow[1]) >= 2 <= int(outline[1])
+    pages = [re.search(r"--page: (#\w{6})", css)[1] for css in (md.PAGE_CSS, md.DARK_THEME)]          # light and dark
+    for ground in (*pages, rp.SCENE["lit"], rp.SCENE["sky"]):
+        assert max(contrast(color, ground) for color in (outline[2], shadow[2])) >= 4.5, ground
+    assert contrast(shadow[2], rp.SCENE["sky"]) >= 4.5          # the inner one also where only the sky is beside it
 
 
 def test_the_parts_of_the_page_fit_together():
@@ -853,6 +899,45 @@ def test_the_keys_of_the_boxes(tmp_path):
 
 
 @needs_jsc
+def test_return_in_the_run_field_takes_the_first_row(tmp_path):
+    """Unless the arrow keys marked another one, or the text finds nothing."""
+    seen = visit(tmp_path, """
+        const look = () => tell({ rows: TAGS["run-list"].children.map(tag => tag.text), hidden: TAGS["run-list"].hidden });
+        const write = text => { TAGS.run.focus(); TAGS.run.value = text; TAGS.run.fire("input"); };
+        const key = async key => { TAGS.run.fire("keydown", { key }); await wait(); };
+        write("mine"); look(); await key("Enter"); look(); write("mine"); await key("ArrowUp"); await key("Enter"); look();
+        write("nowhere"); await key("Enter"); look();
+        TAGS.run.blur(); await press("Escape"); TAGS.run.focus(); await key("Enter"); look();""")
+    typed, first, last, nothing, empty = seen
+    assert typed["rows"] == ["Mine, 280 m, top 2,070 m, easy [w3]", "Mine, 280 m, top 2,070 m, intermediate [w1]"]
+    assert typed["hash"] == "#resort=w1&model=2"                # typing alone chooses nothing
+    assert first["hash"] == "#resort=w1&run=w3&model=2" and first["run"] == typed["rows"][0] and first["hidden"] is True
+    assert last["hash"] == "#resort=w1&run=w1&model=2" and last["run"] == typed["rows"][1]
+    assert nothing["hash"] == last["hash"] and nothing["rows"] == ["Nothing matches"] and nothing["hidden"] is False
+    assert empty["hash"] == "#resort=w1&model=2" and len(empty["rows"]) == 7 and empty["hidden"] is False
+
+
+@needs_jsc
+def test_emptying_the_run_field_clears_the_choice(tmp_path):
+    """At once, and the list stays open for the next search. An empty Resort field changes nothing: there is always a resort."""
+    seen = visit(tmp_path, """
+        const write = async (id, text) => { TAGS[id].focus(); TAGS[id].value = text; TAGS[id].fire("input"); await wait(); };
+        const look = () => tell({ rows: TAGS["run-list"].children.length, hidden: TAGS["run-list"].hidden, drawn: DRAWN.length,
+          panel: TAGS["panel-run"].text, focus: document.activeElement.name, saved: SAVED[SAVED.length - 1][0] });
+        await write("run", "shaf"); look(); await write("run", ""); look(); await write("run", " "); look();
+        TAGS.run.fire("keydown", { key: "Escape" }); look(); await type("run", "shaft"); await write("resort", ""); look();
+        TAGS.resort.blur(); look();""", "#run=w2")
+    typed, emptied, still, left, resort, back = seen
+    assert typed["hash"] == "#resort=w1&run=w2&model=2" and typed["panel"].startswith("Shaft")
+    assert emptied["hash"] == "#resort=w1&model=2" and emptied["panel"].startswith("No run is chosen")
+    assert emptied["saved"] == "push" and emptied["camera"] == typed["camera"]          # Back brings the run back; the view stays
+    assert (emptied["rows"], emptied["hidden"], emptied["focus"]) == (7, False, "run")
+    assert still["drawn"] == emptied["drawn"] == typed["drawn"] + 1                     # once
+    assert left["hash"] == emptied["hash"] and left["run"] == "" and left["hidden"] is True
+    assert resort["hash"] == "#resort=w1&run=w2&model=2" == back["hash"] and back["resort"] == "Alpha, UT"
+
+
+@needs_jsc
 def test_what_goes_wrong_is_said_and_the_view_stays(tmp_path):
     seen = visit(tmp_path, """
         tell(); await type("resort", "broken"); tell({ list: TAGS["resort-list"].hidden }); await type("run", "xyz"); tell();
@@ -890,14 +975,15 @@ def test_without_the_index_the_page_says_so(tmp_path):
 
 
 @needs_jsc
-def test_a_click_selects_and_a_click_on_the_ground_clears(tmp_path):
+def test_a_click_selects_and_a_click_on_the_ground_changes_nothing(tmp_path):
     """The picture is 800 pixels wide for 400 m of ground: the run 100 m from the west edge is at 200 pixels."""
     seen = visit(tmp_path, """
-        tell(); await click(203, 300); tell(); TAGS.plot.fire("mousemove", { clientX: 301, clientY: 300 });
-        tell({ tip: TAGS.tip.text, hidden: TAGS.tip.hidden }); await click(550, 300); tell();
+        tell(); await click(203, 300); tell({ drawn: DRAWN.length }); TAGS.plot.fire("mousemove", { clientX: 301, clientY: 300 });
+        tell({ tip: TAGS.tip.text, hidden: TAGS.tip.hidden }); await click(550, 300);
+        tell({ drawn: DRAWN.length, panel: TAGS["panel-run"].text });
         TAGS.plot.fire("mousemove", { clientX: 550, clientY: 300 }); tell({ hidden: TAGS.tip.hidden });
-        TAGS.plot.fire("mousedown", { clientX: 203, clientY: 300 }); page.fire("mouseup", { clientX: 203, clientY: 306 });
-        await wait(); tell(); await click(703, 550); tell();""")
+        TAGS.plot.fire("mousedown", { clientX: 301, clientY: 300 }); page.fire("mouseup", { clientX: 301, clientY: 306 });
+        await wait(); tell(); await click(703, 550); tell(); await click(550, 300); tell(); await press("Escape"); tell();""")
     assert seen[1]["hash"] == "#resort=w1&run=w2&model=2" and seen[1]["run"] == "Shaft, expert [w2]"
     before, after = (view["camera"] for view in seen[:2])
     assert after["center"] != before["center"] and seen[1]["revision"] != seen[0]["revision"]
@@ -905,10 +991,12 @@ def test_a_click_selects_and_a_click_on_the_ground_clears(tmp_path):
         assert after["eye"][axis] - after["center"][axis] == pytest.approx(before["eye"][axis] - before["center"][axis])
     assert "Mine" in seen[2]["tip"] and "Official rating: easy" in seen[2]["tip"] and seen[2]["hidden"] is False
     assert "Candidate 2 (F2): easy" in seen[2]["tip"]
-    assert seen[3]["hash"] == "#resort=w1&model=2" and seen[3]["run"] == "" and seen[3]["camera"] == after
+    assert seen[3]["hash"] == seen[1]["hash"] and seen[3]["run"] == "Shaft, expert [w2]" and seen[3]["camera"] == after
+    assert seen[3]["panel"].startswith("Shaft") and seen[3]["drawn"] == seen[1]["drawn"]
     assert seen[4]["hidden"] is True
     assert seen[5]["hash"] == seen[3]["hash"]                   # the button came up elsewhere: the view was turned
-    assert seen[6]["run"] == "Bowl, mapped as an area [w7]"
+    assert seen[6]["run"] == seen[7]["run"] == "Bowl, mapped as an area [w7]"
+    assert seen[8]["hash"] == "#resort=w1&model=2" and seen[8]["run"] == ""             # Esc is what clears the choice
 
 
 @needs_jsc
@@ -929,6 +1017,17 @@ def test_the_wheel_zooms_only_after_a_click_into_the_view(tmp_path):
     assert [view["stopped"] for view in seen[4:7]] == [True, True, False]       # turning it, or letting go beside it, is none
     assert not any(view["prevented"] for view in seen[:7])                      # or the page would not scroll
     assert seen[7]["how"]["capture"] is True                                    # before plotly, whose canvas lies deeper
+
+
+@needs_jsc
+def test_the_click_that_gives_the_view_the_wheel_keeps_the_chosen_run(tmp_path):
+    """Choose a run by name, click beside it, zoom: what the note under the view says to do."""
+    [chosen, zoomed] = visit(tmp_path, """
+        await type("run", "shaft"); tell(); await click(550, 300); let stopped = false;
+        TAGS.plot.fire("wheel", { deltaY: 100, stopPropagation() { stopped = true; } });
+        tell({ stopped, panel: TAGS["panel-run"].text });""")
+    assert zoomed["stopped"] is False and zoomed["panel"].startswith("Shaft")
+    assert zoomed["hash"] == chosen["hash"] == "#resort=w1&run=w2&model=2" and zoomed["camera"] == chosen["camera"]
 
 
 @needs_jsc
@@ -969,6 +1068,22 @@ def test_heights_and_the_way_back_to_the_whole_resort(tmp_path):
         run["camera"]["eye"]["z"] - run["camera"]["center"]["z"])
     assert turned["camera"]["eye"] == {"x": 9, "y": 9, "z": 9} and turned["revision"] == high["revision"]
     assert again["camera"] == whole["camera"] and again["revision"] != turned["revision"] and again["run"] == ""
+
+
+@needs_jsc
+def test_after_a_far_zoom_the_next_run_is_seen_from_above(tmp_path):
+    """However the next run is chosen, by a key or by a click, and also when only the heights change."""
+    seen = visit(tmp_path, """
+        const zoom = () => { const { center } = TAGS.plot.layout.scene.camera;
+          TAGS.plot.layout.scene.camera = { center, eye: { ...center, z: center.z - .008 }, up: { x: 0, y: 0, z: 1 } }; };
+        tell(); await type("run", "shaft"); zoom(); await press("n"); tell(); zoom(); await click(301, 300); tell();
+        zoom(); await set("exaggeration", { value: "2" }); tell();""")
+    sides = []
+    for view in seen:
+        by = np.array([view["camera"]["eye"][axis] - view["camera"]["center"][axis] for axis in "xyz"])
+        sides.append((by / np.linalg.norm(by)).tolist())
+    assert [view["run"][:4] for view in seen] == ["", "Mine", "Mine", "Mine"] and seen[1]["hash"] != seen[2]["hash"]
+    assert all(side == pytest.approx(sides[0]) for side in sides[1:]) and sides[0][2] > 0.5
 
 
 # ---------------------------------------------------------------- the page: panel, profile, shares and disagreements

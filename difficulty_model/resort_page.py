@@ -34,6 +34,7 @@ const ROOM_M = [5, 15];                         // free height below and above e
 const LIGHT = [-0.5, 0.5, Math.SQRT1_2];        // towards the light: from the north-west, 45 degrees high (east, north, up)
 const REACH_PX = 12;                            // a line this close to the pointer is the one meant
 const CLOSE = 1.6, CLOSEST = 0.25;              // distance of the camera from a run: times its size, and at least this
+const MIN_LOOK = 0.02;                          // nearer to its centre the camera has no direction; the wheel can bring it there
 const BARS_M = [200, 500, 1000, 2000];          // lengths of the scale bar
 const AT_FIRST = { resort: null, run: null, model: null, mode: "diff", only: 0, cls: null, x: 1 };     // without an address
 const CHOICES = { model: [1, 2, 3], mode: ["diff", "official", "model"], only: [0, 1], cls: [0, 1, 2, 3],
@@ -457,8 +458,20 @@ function pointAt(place, ranges, factor) {       // the way back: a place in plot
   return everyAxis(axis => ranges[axis][0] + (place[axis] / side[axis] + 0.5) * (ranges[axis][1] - ranges[axis][0]));
 }
 
-const moved = (camera, centre) => ({ up: camera.up, center: centre,       // looks at another place in the same way
-  eye: everyAxis(axis => camera.eye[axis] - camera.center[axis] + centre[axis]) });
+const home = () => ({ eye: { x: 0.2, y: -1.5, z: 1.3 }, center: { x: 0, y: 0, z: 0 }, up: { x: 0, y: 0, z: 1 } });
+                                                // the camera for a whole resort: from the south, and from above
+const lengthOf = by => Math.hypot(by.x, by.y, by.z);
+const asLong = (by, length) => everyAxis(axis => by[axis] * length / lengthOf(by));     // the same direction, another length
+
+// The way from the centre of a camera to its eye. Of one that sits on its centre, or looks up from below it, only the distance
+// counts, and at least MIN_LOOK: its direction is that of home(). Otherwise the next run would be seen from under the ground.
+function lookFrom(camera) {
+  const way = own => everyAxis(axis => own.eye[axis] - own.center[axis]), now = way(camera), far = lengthOf(now);
+  return far >= MIN_LOOK && now.z >= 0 ? now : asLong(way(home()), Math.max(far, MIN_LOOK));
+}
+
+const setAt = (camera, centre, away) => ({ up: camera.up, center: centre, eye: everyAxis(axis => centre[axis] + away[axis]) });
+const moved = (camera, centre) => setAt(camera, centre, lookFrom(camera));      // looks at another place in the same way
 
 function lineBox(line) {                        // the middle of a line and its corners, in metres
   const ends = everyAxis(axis => { const values = line[axis].filter(value => value !== null);
@@ -471,8 +484,7 @@ function closeUp(camera, line, ranges, factor) {        // looks at a line from 
   const box = lineBox(line), centre = centreOn(box.middle, ranges, factor);
   const low = centreOn(box.low, ranges, factor), high = centreOn(box.high, ranges, factor);
   const distance = Math.max(CLOSEST, CLOSE * Math.max(high.x - low.x, high.y - low.y, high.z - low.z));
-  const away = everyAxis(axis => camera.eye[axis] - camera.center[axis]), now = Math.hypot(away.x, away.y, away.z);
-  return { up: camera.up, center: centre, eye: everyAxis(axis => centre[axis] + away[axis] * distance / now) };
+  return setAt(camera, centre, asLong(lookFrom(camera), distance));
 }
 
 const exaggerationNote = factor => `Heights ${factor}x: ${factor === 1 ? "true to scale" : "slopes look steeper than they are"}`;
@@ -549,8 +561,9 @@ function pick(text, items) {
     || only(items.filter(item => plain(item.label) === plain(typed))) || only(matches(text, items));
 }
 
-function runMeant(text, items, known) {         // the key of a run: an id of any resort (known.has), else a run of this resort
-  const typed = text.trim().toLowerCase(), item = pick(text, items);
+// The key of a run: an id of any resort (known.has), else a run of this resort, of several the first in the list.
+function runMeant(text, items, known) {
+  const typed = text.trim().toLowerCase(), item = pick(text, items) || (wordsOf(text).length ? matches(text, items)[0] : null);
   return [typed, "w" + typed, "r" + typed].find(key => known.has(key)) || (item ? item.key : null);
 }
 
@@ -607,8 +620,6 @@ const writeHash = state => "#" + Object.keys(AT_FIRST).filter(name => state[name
 PAGE_JS = r"""
 const byId = name => document.getElementById(name);
 const INDEX = window.RESORT_INDEX, plotBox = byId("plot"), tip = byId("tip");
-const home = () => ({ eye: { x: 0.2, y: -1.5, z: 1.3 }, center: { x: 0, y: 0, z: 0 }, up: { x: 0, y: 0, z: 1 } });
-                                                // the camera for a whole resort: from the south, and from above
 const NAMES = { easier2: "Rated easier by two or more", easier1: "Rated easier by one", same: "Same rating",
   harder1: "Rated harder by one", harder2: "Rated harder by two or more" };     // of the groups of the mode "diff"
 const NO_GROUP = { diff: "Nothing to compare", official: "No official rating shown", model: "No prediction" };
@@ -1056,9 +1067,10 @@ function readAddress() {                        // Back, Forward and a new addre
   show(readHash(location.hash), "", true);
 }
 
-// ---------- a text field with a list of its own. items(): what the list holds; meant(text): the key that Enter chooses, or null
+// ---------- a text field with a list of its own. items(): what the list holds; meant(text): the key that Enter chooses, or null;
+// emptied(): what to do when the reader takes the text out
 
-function combobox(name, items, meant, choose) {
+function combobox(name, items, meant, choose, emptied = () => {}) {
   const input = byId(name), list = byId(`${name}-list`);
   let found = [], tags = [], active = -1, label = "", fresh = false;    // active: the option the arrow keys are on
   const point = to => {
@@ -1086,7 +1098,7 @@ function combobox(name, items, meant, choose) {
     if (list.hidden) { fresh = true; unfold(""); }
     if (fresh) input.select();
     fresh = false; });
-  input.addEventListener("input", () => { fresh = false; unfold(input.value); });
+  input.addEventListener("input", () => { fresh = false; unfold(input.value); if (!input.value.trim()) emptied(); });
   input.addEventListener("blur", leave);
   input.addEventListener("keydown", event => {
     const step = { ArrowDown: 1, ArrowUp: -1 }[event.key], count = found.length;
@@ -1115,7 +1127,8 @@ const resortBox = combobox("resort", () => resorts, text => keyOf(pick(text, res
   key => show({ ...wanted, resort: key, run: null }));
 const runBox = combobox("run", runItems, text => runMeant(text, runItems(), holders), key => {
   plotBox.focus({ preventScroll: true });       // in the field, n and p would be letters
-  show({ ...wanted, run: key }, "close"); });
+  show({ ...wanted, run: key }, "close"); },
+  () => { if (wanted && wanted.run !== null) show({ ...wanted, run: null }); });
 
 // ---------- the pointer. Plotly's own events are not used: the ground takes many of them.
 
@@ -1147,8 +1160,8 @@ function watchPointer() {
     if (!still) return;
     zooms = plotBox.contains(event.target);
     if (!view) return;
-    const key = wayAt(event.clientX, event.clientY);
-    if (key !== wanted.run) show({ ...wanted, run: key }, "shift"); }, true);
+    const key = wayAt(event.clientX, event.clientY);            // null on the ground: that click only gives the view the wheel
+    if (key !== null && key !== wanted.run) show({ ...wanted, run: key }, "shift"); }, true);
   plotBox.addEventListener("mousemove", event => {      // at most once per picture of the screen
     const first = !waiting;
     waiting = event;
@@ -1221,7 +1234,7 @@ main { max-width: 1640px; margin: 0 auto; padding: 20px 24px 60px; }
 .problem { color: var(--critical); font-weight: 600; }
 .view { position: relative; height: clamp(420px, 68vh, 900px); background: {{ scene.sky }}; border-radius: 8px 8px 0 0; }
 #plot { width: 100%; height: 100%; overflow: hidden; border-radius: inherit; }
-#plot:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+#plot:focus-visible { outline: 3px solid {{ scene.lit }}; outline-offset: 3px; box-shadow: 0 0 0 3px {{ scene.ink }}; }
 #exaggeration-note, #tip { position: absolute; z-index: 5; padding: 4px 9px; border-radius: 6px; font-size: 13px;
   pointer-events: none; }
 #exaggeration-note { top: 10px; left: 10px; color: {{ scene.ink }}; background: {{ scene.lit }}; }
@@ -1321,7 +1334,7 @@ footer { margin-top: 28px; padding-top: 12px; border-top: 1px solid var(--grid);
 <div id="exaggeration-note"></div><div id="tip" hidden></div></div>
 <div id="legend"></div>
 <p class="small under"><span id="ground-note"></span> Drag to turn the view, drag with the right button to move it; click the
- view first, then scroll to zoom.</p>
+ view first, then scroll to zoom. Esc clears the choice.</p>
 </section>
 <section id="panel" class="box" aria-label="The chosen run">
 <div id="panel-run"></div>
