@@ -880,6 +880,12 @@ def folds_label(records: dict, repeats: tuple[int, ...] | None = None) -> str:
     return md.folds_text({"quick": bool(records.get("quick"))}, repeats)
 
 
+def together_label(records: dict) -> str:
+    """The runs on which train_models.calibrate works out its errors, once over all of them and not as a mean over folds."""
+    repeat = md.scored_repeats({"quick": bool(records.get("quick"))})[0]
+    return pt.WORDS["held_out_together"].format(repeat=repeat)
+
+
 def score(value: float | None, form: str = "score") -> str | None:
     """A figure of the training in one of md.FORMATS, or None when it is missing."""
     return None if value is None or math.isnan(value) else md.FORMATS[form](value)
@@ -970,7 +976,8 @@ def models_tables(step: pt.Step, records: dict) -> Markup:
 def tuning_tables(step: pt.Step, records: dict) -> Markup:
     """The stages of the training, how often each model was fitted, and which of two settings is the simpler one."""
     second = md.scored_repeats({"quick": bool(records.get("quick"))})[:1]
-    folds = {"first": folds_label(records, (1,)), "final": folds_label(records), "second": folds_label(records, second)}
+    folds = {"first": folds_label(records, (1,)), "final": folds_label(records), "second": folds_label(records, second),
+             "together": together_label(records)}
     stages = [(int(number), fill(text, step, records), said(f"folds:{number}", **folds))
               for number, text in words_for("train").items()]
     fits, counts = records.get(FITS), []
@@ -1028,7 +1035,7 @@ def candidates_tables(step: pt.Step, records: dict) -> Markup:
                       result))
     return (table("candidates_title", [("col_candidate", "text"), ("col_params", "text"), ("col_trees", "number"),
                                        ("col_temperature", "number"), ("col_reason", "text"), ("col_recommended", "text")],
-                  chosen)
+                  chosen, said("candidates_note", folds=folds_label(records)))
             + recommendation_table(records)
             + table("gates_title", [("col_candidate", "text"), ("col_gate", "text"), ("col_means", "text"),
                                     ("col_value", "number"), ("col_limit", "number"), ("col_result", "text")], gates,
@@ -1044,12 +1051,11 @@ def calibration_tables(step: pt.Step, records: dict) -> Markup:
             temperatures.append((own["title"], score(found["temperature"], "number"), found["used"]))
             errors += [(own["title"], md.METRICS[name][0], score(before), score(found["after"][name]))
                        for name, before in found["before"].items()]
-    second = md.scored_repeats({"quick": bool(records.get("quick"))})[:1]
     return (table("temperatures_title", [("col_candidate", "text"), ("col_temperature", "number"), ("col_corrected", "text")],
                   temperatures)
             + table("errors_title", [("col_candidate", "text"), ("col_measure", "text"), ("col_error_before", "number"),
                                      ("col_error_after", "number")], errors,
-                    said("errors_note", folds=folds_label(records, second))))
+                    said("errors_note", together=together_label(records), folds=folds_label(records))))
 
 
 TABLES: dict[str, Callable[[pt.Step, dict], Markup]] = {  # step -> the tables of its page beyond the parts that every page has

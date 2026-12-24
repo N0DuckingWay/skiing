@@ -730,9 +730,13 @@ STEPS: tuple[Step, ...] = (
              "kinds they are drawn at random from the ranges in the table, but always the same ones. A setting that is drawn "
              "twice is tried once, so there can be fewer than planned. A quick run draws only a share of "
              "{model_config.QUICK_SEARCH_SHARE} of the planned number, also for F2."),
-            ("Steeper is never easier", "Only F5 guarantees this: when one steepness predictor grows and all others stay the "
-             "same, the run is never rated easier. The other kinds usually learn it from the runs, but nothing holds them to "
-             "it."),
+            ("What F5 guarantees on steeper runs", "When one steepness predictor of a run grows and all others stay the same, "
+             "the probability that it is harder than a class never falls, whichever class that is. So the expected difficulty "
+             "never falls either: that is the mean of the classes, each counted by its probability. Both hold before a "
+             "temperature corrects the probabilities, and not always after it. The most probable class can still change to an "
+             "easier one. When a run becomes less likely to be easy and more likely to be intermediate, for example, "
+             "intermediate can overtake advanced. The other kinds usually learn from the runs that steeper is harder, but "
+             "nothing holds them to it."),
             ("No class is impossible", "Some models can give a class a probability of exactly zero, for example a class that no "
              "tree has seen. If a run then turns out to be of that class, the model counts as infinitely wrong. So B1, B2, F1, "
              "F3 and F5 add {model_config.PROB_FLOOR} to the probability of every class and scale the sum back to one. The most "
@@ -1266,7 +1270,9 @@ WORDS: dict[str, str] = {
     "smaller": "{name}: smaller is simpler",
     "larger": "{name}: larger is simpler",
     "nothing_to_tune": "nothing to tune",
+    "held_out_together": "all held-out runs of repeat {repeat} together",
     "candidates_title": "The candidates",
+    "candidates_note": "The RPS in a reason is that of held-out development runs, {folds}. Lower is better.",
     "recommended_title": "Why one is recommended",
     "recommended_note": "The simplest comes first. RPS on held-out development runs, {folds}. The recommended candidate is the "
                         "first that is at most one standard error worse than the best.",
@@ -1276,8 +1282,9 @@ WORDS: dict[str, str] = {
     "failed_because": "failed: {message}",
     "temperatures_title": "The temperatures",
     "errors_title": "The errors before and after a correction",
-    "errors_note": "Out-of-fold predictions of the development runs, {folds}. After means after the correction, also where it "
-                   "was not used in the end because it did not help or was not needed.",
+    "errors_note": "Out-of-fold predictions of the development runs: {together}. So the RPS can differ slightly from that on the "
+                   "page about the candidates, which is a {folds}. After means after the correction, also where it was not used "
+                   "in the end because it did not help or was not needed.",
     # the blocks of predictors
     "block:A": "What the elevation step says about the whole run.",
     "block:B": "How much of the run is how steep, once for the ground and once along the run.",
@@ -1382,7 +1389,7 @@ WORDS: dict[str, str] = {
     "folds:6": "{first}",
     "folds:7": "{final}",
     "folds:8": "all development runs",
-    "folds:9": "the scores from which the settings were chosen; for the correction out-of-fold predictions, {second}",
+    "folds:9": "the scores from which the settings were chosen; for the correction out-of-fold predictions, {together}",
     "folds:10": "{second}",
     "folds:11": "folds of whole trails; for the comparison also the runs without a rating, but only their terrain",
     "folds:12": "all development runs",

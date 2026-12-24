@@ -16,6 +16,7 @@ import sys
 from html import unescape
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -27,6 +28,7 @@ import clean_dataset as cd  # noqa: E402
 import model_config as mc  # noqa: E402
 import model_dashboard as md  # noqa: E402
 import model_metrics as mm  # noqa: E402
+import ordinal_models as om  # noqa: E402
 import process_pages as pp  # noqa: E402
 import process_text as pt  # noqa: E402
 import train_models as tm  # noqa: E402
@@ -852,6 +854,30 @@ def test_model_pages_show_what_the_code_and_the_run_say(quick_model_dir):
     assert "Settings changed since the candidates were frozen" not in html
 
 
+class Threshold:
+    """Stands in for the fitted model of one threshold of F5: gives a run the probability that its predictors hold for it."""
+
+    def __init__(self, k):
+        self.k = k
+
+    def predict_proba(self, X):
+        return np.column_stack([1 - X[:, self.k], X[:, self.k]])
+
+
+def test_models_page_promises_no_more_about_steeper_runs_than_f5_keeps(quick_model_dir):
+    model = om.CumulativeOrdinalClassifier(None)
+    model.estimators_ = [Threshold(k) for k in range(3)]
+    gentle, steep = model.predict_proba(np.array([[0.7, 0.36, 0], [0.9, 0.36, 0]]))      # only "harder than easy" has risen
+    assert (mm.exceedance(steep[None]) >= mm.exceedance(gentle[None]) - 1e-12).all()
+    assert steep @ np.arange(4) > gentle @ np.arange(4)
+    assert (gentle.argmax(), steep.argmax()) == (2, 1)                                   # advanced becomes intermediate
+    text = words_of(text_of(process(quick_model_dir), "models"))
+    assert "What F5 guarantees on steeper runs" in text and "the probability that it is harder than a class never falls" in text
+    assert "the expected difficulty never falls either" in text and "before a temperature" in text
+    assert "The most probable class can still change to an easier one" in text
+    assert "never rated easier" not in text and "Steeper is never easier" not in text
+
+
 def test_every_family_and_stage_and_gate_has_its_words(quick_model_dir):
     assert list(pp.words_for("family")) == [*tm.BASELINES, *mc.FAMILY_LISTS]
     assert list(pp.words_for("block")) == list(mc.BLOCKS)
@@ -868,6 +894,8 @@ def test_tuning_page_shows_the_stages_the_fits_and_what_is_simpler(quick_model_d
     stages = [row for row in rows if len(row) == 3 and row[0].isdigit()]
     assert [row[0] for row in stages] == [str(i + 1) for i in range(len(pp.words_for("train")))]
     assert "4 folds, repeat 1" in stages[5][2] and "{" not in html
+    assert "out-of-fold predictions, all held-out runs of repeat 1 together" in stages[8][2]
+    assert "folds" not in stages[8][2]                                                       # calibrate takes no mean over them
     lines = {row[0]: row[2:] for row in rows if len(row) == 5}
     for family, own in fits.groupby("family"):
         numbers = [(own["stage"] == "tune").sum(), (own["stage"] == "final").sum(), int(own["not_converged"].sum())]
@@ -879,7 +907,10 @@ def test_tuning_page_shows_the_stages_the_fits_and_what_is_simpler(quick_model_d
 def test_candidates_page_shows_settings_gates_and_the_recommended_one(copy_of_quick):
     folder, rebuilt = copy_of_quick
     frozen, development = (json.loads((folder / name).read_text()) for name in ("candidates.json", "development.json"))
-    rows = rows_of(text_of(process(folder.parents[1]), "candidates"))
+    before = text_of(process(folder.parents[1]), "candidates")
+    rows = rows_of(before)
+    assert ("The candidates The RPS in a reason is that of held-out development runs, mean of 4 folds, repeat 1."
+            in words_of(before))
     name = {c["slot"]: f"{c['slot']}: {c['family']} {md.FAMILIES[c['family']]}" for c in frozen["candidates"]}
     chosen = [row for row in rows if len(row) == 6 and row[0] in name.values() and row[1] not in pp.words_for("gate")]
     assert [row[0] for row in chosen] == list(name.values())
@@ -918,12 +949,21 @@ def test_calibration_page_shows_the_errors_before_and_after(quick_model_dir):
     calibration = json.loads((folder / "development.json").read_text())["calibration"]
     frozen, html = json.loads((folder / "candidates.json").read_text()), text_of(process(quick_model_dir), "calibration")
     rows = rows_of(html)
-    assert "Out-of-fold" in words_of(html) and "4 folds, repeat 1" in words_of(html)
+    assert "Out-of-fold predictions of the development runs: all held-out runs of repeat 1 together" in words_of(html)
+    assert "differ slightly from that on the page about the candidates, which is a mean of 4 folds, repeat 1" in words_of(html)
+    assert words_of(html).count("4 folds") == 1                                              # only the figure of the other page
     for c in frozen["candidates"]:
         name, found = f"{c['slot']}: {c['family']} {md.FAMILIES[c['family']]}", calibration[f"candidate_{c['slot']}"]
         assert [name, f"{found['temperature']:.3f}", "yes" if found["used"] else "no"] in rows
         for measure, before in found["before"].items():
             assert [name, md.METRICS[measure][0], f"{before:.4f}", f"{found['after'][measure]:.4f}"] in rows
+
+
+def test_calibration_figures_of_a_full_run_name_the_first_final_repeat(quick_model_dir):
+    records = pp.load_records(quick_model_dir, quick=True) | {"quick": False}
+    label = f"all held-out runs of repeat {mc.FINAL_REPEATS[0]} together"
+    assert label in words_of(pp.step_html(STEP["calibration"], records))
+    assert label in words_of(pp.step_html(STEP["tuning"], records))
 
 
 def test_times_of_files_without_their_own_come_from_the_training(copy_of_quick):
