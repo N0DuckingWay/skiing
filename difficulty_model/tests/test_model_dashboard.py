@@ -3,12 +3,14 @@
     python -m pytest difficulty_model/tests/test_model_dashboard.py
 """
 
+import ast
 import copy
 import json
 import re
 import shutil
 import subprocess
 import sys
+from html.parser import HTMLParser
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +20,8 @@ import pytest
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE_DIR))
 
+import clean_dataset  # noqa: E402
+import evaluate_models as ev  # noqa: E402
 import model_config as mc  # noqa: E402
 import model_dashboard as md  # noqa: E402
 import model_metrics as mm  # noqa: E402
@@ -55,6 +59,16 @@ def art(quick_model_dir):
 def changed(art, name, **changes):
     """The artifacts with some keys of one of them replaced."""
     return art | {name: copy.deepcopy(art[name]) | changes}
+
+
+def of_others(art):
+    """The artifacts of a run whose metrics.json belongs to other candidates, as load_artifacts gives them."""
+    return md.drop_other_candidates(changed(art, "metrics", candidates_md5="other"))
+
+
+def of_another_training(art, **frozen):
+    """The same when development.json is that of another training; frozen are changes of candidates.json."""
+    return md.drop_other_candidates(changed(changed(art, "candidates", **frozen), "development", candidates_md5="other"))
 
 
 def section(art, name):
@@ -100,6 +114,12 @@ def pick(rows, **wanted):
     """The one row (a dict) with these values."""
     [found] = [row for row in rows if all(row[key] == value for key, value in wanted.items())]
     return found
+
+
+def gaps(section):
+    """The text of every gap of a section."""
+    return [item["gap"] for part in section["parts"] for item in md.all_items(part["items"])
+            if isinstance(item, dict) and "gap" in item]
 
 
 def prose(art):
@@ -153,7 +173,7 @@ def test_figures_stay_small_and_valid(quick_model_dir):
     art = md.load_artifacts(quick_model_dir / "model" / "quick")
     for name in SECTIONS:
         for fig in getattr(md, f"section_{name}")(art)["figures"]:
-            assert not re.search(r"\b(NaN|Infinity)\b", fig.to_json())
+            assert not md.has_nan(fig)
             assert all(len(t.x) <= 5000 for t in fig.data if getattr(t, "x", None) is not None)
 
 
@@ -377,8 +397,8 @@ def test_the_date_of_the_freeze_stands_once_at_the_top(art):
 
 
 def test_results_of_other_candidates_are_named_in_one_sentence(art):
-    other = passing(changed(art, "candidates", candidates_md5="another"))
-    problem = md.results_problem(other["candidates"], other["metrics"])
+    metrics = art["metrics"] | {"candidates_md5": "another"}
+    problem, other = md.results_problem(art["candidates"], metrics), md.drop_other_candidates(passing(art) | {"metrics": metrics})
     assert problem == ("The test numbers come from an earlier freeze: metrics.json was made for other candidates than those now "
                        "in candidates.json.")
     assert md.banners(other)[0]["text"].startswith(problem + " Run ")
@@ -436,14 +456,24 @@ def test_pages_say_when_the_3d_page_shows_other_models(quick_model_dir, tmp_path
 
 def test_only_two_records_can_show_that_the_3d_page_is_of_other_models(art):
     frozen, other = {"candidates_md5": "now"}, {"candidates_md5": "then"}
-    assert md.viewer_problem(frozen, other) == ("The 3D page shows other models than this page. Run "
-                                                "difficulty_model/resort_viewer.py again.")
-    assert [md.viewer_problem(*pair) for pair in ((frozen, frozen), (None, other), (frozen, None), (None, None))] == [""] * 4
+    assert md.viewer_problem(frozen, other, None, False) == ("The 3D page shows other models than this page. Run "
+                                                             "difficulty_model/resort_viewer.py again.")
+    assert [md.viewer_problem(*pair, None, False)
+            for pair in ((frozen, frozen), (None, other), (frozen, None), (None, None))] == [""] * 4
     good = passing(art)
     assert good["viewer"] is None and md.banners(good) == []                                    # no 3D page yet: nothing to say
-    assert md.banners(good | {"viewer": other}) == [{"title": "A 3D page of other models",
-                                                     "text": md.viewer_problem(frozen, other)}]
-    assert md.banners(art | {"viewer": other})[-1]["title"] == "A 3D page of other models"      # what is about the numbers first
+    assert md.banners(good | {"viewer": other}) == [{"title": md.BANNER_TITLES["viewer"],
+                                                     "text": md.viewer_problem(frozen, other, None, False)}]
+    assert md.banners(art | {"viewer": other})[-1]["title"] == md.BANNER_TITLES["viewer"]       # what is about the numbers first
+    # A page from before the final test holds the test runs back, while the list of the largest misses links to them.
+    done = opened(good)
+    early, late = ({"candidates_md5": done["candidates"]["candidates_md5"], "opened": known} for known in (False, True))
+    [banner] = md.banners(done | {"viewer": early})
+    assert banner == {"title": md.BANNER_TITLES["viewer"], "text": "The 3D page was built before the final test and still holds "
+                      "back the test runs. Run difficulty_model/resort_viewer.py again."}
+    assert md.banners(done | {"viewer": late}) == []
+    for closed in (passing(art), done | {"metrics": None}, of_others(done), done | {"quick": True}):    # nothing it could show
+        assert banner not in md.banners(closed | {"viewer": early})
 
 
 def test_a_new_3d_page_builds_the_dashboard_again_but_is_no_result(built):
@@ -664,8 +694,7 @@ def test_every_hint_to_run_the_test_says_that_it_opens_the_test_sets(art, capsys
     for name in SECTIONS:
         for text in re.findall(r"[^.]*--final-test[^.]*", shown(full, name)):
             assert "opens the test sets" in text, name
-    earlier = passing(changed(art, "candidates", candidates_md5="another"))
-    assert "opens the test sets" in md.banners(earlier)[0]["text"]
+    assert "opens the test sets" in md.banners(of_others(passing(art)))[0]["text"]
     md.print_summary(full)
     [line] = [line for line in capsys.readouterr().out.splitlines() if line.startswith("not available: metrics.json")]
     assert "--final-test" in line and "opens the test sets" in line
@@ -684,8 +713,16 @@ def test_a_quick_run_opens_nothing(art):
 # ---------------------------------------------------------------- the code behind the page, and figures without a title
 
 def test_an_edit_of_any_module_the_page_uses_builds_it_again(art):
-    assert set(md.rules(art)["code_md5"]) == {"model_dashboard.py", "model_config.py", "model_metrics.py", "train_models.py",
-                                              "evaluate_models.py", "clean_dataset.py", "build_dataset.py"}
+    tree = ast.parse(Path(md.__file__).read_text(encoding="utf-8"))
+    imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    own = {f"{name}.py" for name in imported if (PACKAGE_DIR / f"{name}.py").exists()}
+    assert "evaluate_models.py" in own and set(md.rules(art)["code_md5"]) == own | {"model_dashboard.py"}
+
+
+def test_another_version_of_plotly_builds_the_page_again(art, monkeypatch):
+    before = md.rules_hash(art)
+    monkeypatch.setattr(md.plotly, "__version__", "0.0.1")
+    assert md.rules_hash(art) != before
 
 
 @pytest.mark.parametrize("meta", [None, {"test_set": "out"}])
@@ -755,13 +792,16 @@ OPENING = {"candidates_md5": "a", "opened_at": "2026-12-23T00:00:00+00:00", "com
     ("candidates", {"openings": [OPENING, OPENING]}, "2 times"),
     ("candidates", {"refreezes": [{"refrozen_at": "2026-12-23T00:00:00+00:00", "replaced_md5": "a", "replaced_frozen_at": "b"}]},
      "trained again"),
-    ("candidates", {"candidates_md5": "another"}, "earlier freeze"),
+    ("metrics", {"candidates_md5": "another"}, "earlier freeze"),
+    ("development", {"candidates_md5": "another"}, "do not belong together"),
+    ("candidates", {"config_hash": "another"}, process_text.WORDS["settings_changed"]),
 ])
 def test_banners_warn_about_the_test(art, name, change, words):
     good = passing(art)
     assert md.banners(good) == [] and md.banners(changed(good, "candidates", openings=[OPENING])) == []
-    [banner] = md.banners(changed(good, name, **change))
-    assert words in banner["text"] and words in shown(changed(good, name, **change), "summary")
+    bad = md.drop_other_candidates(changed(good, name, **change))
+    [banner] = md.banners(bad)
+    assert words in banner["text"] and words in md.html.unescape(shown(bad, "summary"))
 
 
 def test_banner_names_the_candidate_that_failed_a_gate(art):
@@ -775,6 +815,265 @@ def test_banner_names_the_candidate_that_failed_a_gate(art):
 def test_only_a_quick_run_is_called_a_smoke_test(art):
     assert "smoke test, not results" in shown(art, "summary")
     assert "smoke test" not in shown(passing(art), "summary")
+
+
+# ---------------------------------------------------------------- results that do not belong together
+
+RESULT_SECTIONS = ("summary", *SECTIONS[6:13])          # the sections that show results of the test sets
+
+
+def test_results_of_other_candidates_are_no_results(art, capsys):
+    """Sections 1 and 7 to 13 are those of a run without an evaluation, and each gap says why and what to run."""
+    art = passing(art)
+    old, never = of_others(art), art | dict.fromkeys(md.EVALUATION_FILES)
+    run = md.command(old, "evaluate_models.py")
+    assert all(old[name] is None for name in md.EVALUATION_FILES) and set(old["other_candidates"]) == set(md.EVALUATION_FILES)
+    for name in RESULT_SECTIONS:
+        found, empty = section(old, name), section(never, name)
+        assert [t["title"] for t in found["tables"]] == [t["title"] for t in empty["tables"]], name
+        assert len(found["figures"]) == len(empty["figures"]), name
+        assert not [t for t in found["tables"] if t["test_set"]]
+        assert not [f for f in found["figures"] if f.layout.meta.get("test_set")]
+        assert len(gaps(found)) == len(gaps(empty)) > 0, name
+        for text in gaps(found):
+            assert "made for other candidates" in text and run in text, name
+    assert not any("temperature" in t["title"] and "after" in t["title"] for t in section(old, "calibration")["tables"])
+    for card in section(old, "summary")["cards"]:
+        assert card["rows"] == [] and "belong to other candidates" in card["empty"] and run in card["empty"]
+    assert "On resorts it never saw" not in shown(old, "summary")
+    md.print_summary(old)
+    printed = capsys.readouterr().out
+    assert "made for other candidates" in printed and run in printed and "%" not in printed.partition("WARNING")[2]
+
+
+def test_files_of_other_candidates_are_set_aside_when_they_are_read(built):
+    data_dir, path = built
+    for name, aside in (("metrics.json", md.EVALUATION_FILES), ("development.json", md.WITH_CANDIDATES)):
+        file = path.with_name(name)
+        before = file.read_text()
+        file.write_text(json.dumps(json.loads(before) | {"candidates_md5": "other"}))
+        art = md.load_artifacts(path.parent)
+        assert {name for name in md.ARTIFACTS if art[name] is None} == set(aside) == set(art["other_candidates"])
+        assert art["found"] == sorted(md.ARTIFACTS.values())                # they are there, so a new one builds the page again
+        build(data_dir)
+        assert md.BANNER_TITLES["results" if name == "metrics.json" else "training"] in visible(path.read_text(encoding="utf-8"))
+        file.write_text(before)
+    assert md.load_artifacts(path.parent)["other_candidates"] == {}
+    assert md.drop_other_candidates(art) == art                                 # what was set aside stays so
+
+
+def test_development_figures_of_another_training_stand_beside_no_candidate(art):
+    """The new leaderboard may lack what the old candidates need, so what needs both says so instead of an error."""
+    board = [row | {"valid": False, "rps": None} for row in art["development"]["leaderboard"]]
+    mixed = of_another_training(changed(passing(art), "development", leaderboard=board, pair_diff=[], quick=False))
+    [banner] = md.banners(mixed)
+    assert banner["title"] == md.BANNER_TITLES["training"]
+    for name in ("variables", "development", "candidates", "calibration", "stability", "provenance"):
+        found = [text for text in gaps(section(mixed, name)) if "do not belong together" in text]
+        assert found and all("run difficulty_model/train_models.py again" in text for text in found), name
+    assert all(section(mixed, name) for name in SECTIONS)
+    assert "Leaderboard" not in [t["title"] for t in section(mixed, "development")["tables"]]
+    assert "do not belong together" in section(mixed, "development")["parts"][-1]["items"][0]["gap"]    # out-of-fold shares
+    tested = of_another_training(passing(art), openings=[OPENING])["other_candidates"]["development"]
+    assert "restore what was there at the freeze" in tested and "--refreeze" in tested
+
+
+def test_a_quick_run_is_trained_again_with_quick(art):
+    assert "run difficulty_model/train_models.py --quick again" in of_another_training(art)["other_candidates"]["development"]
+
+
+def test_settings_that_changed_since_the_freeze_are_announced(art):
+    """The page describes folds, search spaces and limits with the settings of today."""
+    good = passing(art)
+    facts = table(section(good, "provenance"), "Facts of this run")
+    assert dict(zip(texts(facts, "What"), texts(facts, "Value")))["Settings of the test results (hash)"] == mc.config_hash()
+    note = "worked out with other settings than those of the freeze"
+    assert note not in shown(good, "provenance")
+    assert note in step(section(changed(good, "metrics", config_hash="later"), "provenance"), "Where the numbers")["text"]
+    [banner] = md.banners(changed(good, "candidates", config_hash="then"))
+    assert banner["text"].startswith(process_text.WORDS["settings_changed"])
+    assert "config_hash" in md.NEEDED_KEYS[""]
+
+
+def test_a_dataset_that_changed_after_the_results_is_announced(built):
+    """Every build of the dataset numbers the groups anew, so the names of today's groups are not those of the results."""
+    data_dir, path = built
+    before, file = md.load_artifacts(path.parent), data_dir / "model" / "difficulty_model_data.csv"
+    title = md.BANNER_TITLES["data"]
+    assert title not in [banner["title"] for banner in md.banners(before)]
+    data = pd.read_csv(file, dtype=str, keep_default_na=False)
+    data["group_id"] = data["group_id"].map(dict(zip(sorted(data["group_id"].unique()), sorted(data["group_id"].unique())[::-1])))
+    data.to_csv(file, index=False)
+    build(data_dir)
+    assert title in visible(path.read_text(encoding="utf-8"))
+    after = md.load_artifacts(path.parent)
+    [banner] = [banner for banner in md.banners(after) if banner["title"] == title]
+    assert "difficulty_model_data.csv" in banner["text"] and "train_models.py --quick" in banner["text"]
+    group = after["metrics"]["largest_group_effect"]["group_id"]
+    assert f"is {group}, with" in table(section(after, "stability"), "Results with and without")["how"]
+    assert f"({group}), with" in table(section(before, "stability"), "Results with and without")["how"]
+    resorts = section(with_resorts(after, {"Peak": 0.5, group: 0.6}), "stability")
+    assert texts(table(resorts, "Accuracy of each resort", "out"), "Resort") == sorted(["Peak", group])
+    named = with_resorts(with_resorts(after, {group: 0.5}), {group: 0.5}, "in")
+    for name in SECTIONS:                                                       # nowhere on the page is a group given a name
+        html = shown(named, name)
+        assert "runs without a resort name" not in html.lower(), name
+        assert "unnamed area near" not in html, name
+    assert not set(texts(table(section(after, "data"), "Largest groups"), "Resort")) - {md.DASH}
+    metrics = after["metrics"]["inputs"]["difficulty_model_data"]
+    size, changed_at = after["signatures"]["difficulty_model_data.csv"]
+    evaluated = changed(after, "metrics", inputs={"difficulty_model_data": metrics | {"size": size, "mtime_ns": changed_at}})
+    assert title not in [banner["title"] for banner in md.banners(evaluated)]   # the evaluation has read the file as it is now
+    assert title in [banner["title"] for banner in md.banners(evaluated | {"metrics": None})]
+
+
+# ---------------------------------------------------------------- the script of the page
+
+class PageReader(HTMLParser):
+    """Reads a page into its elements, as [name, attributes, children] with texts among the children, and its scripts."""
+
+    def __init__(self, html):
+        super().__init__()
+        self.scripts, self.open = [], [["page", {}, []]]
+        self.feed(html)
+        assert len(self.open) == 1                              # every element was closed
+
+    def handle_starttag(self, name, attributes):
+        element = [name, {key: value or "" for key, value in attributes}, []]
+        self.open[-1][2].append(element)
+        if name not in ("meta", "br", "input"):                 # these have no end tag
+            self.open.append(element)
+
+    def handle_endtag(self, name):
+        assert self.open.pop()[0] == name
+
+    def handle_data(self, data):
+        (self.scripts if self.open[-1][0] == "script" else self.open[-1][2]).append(data)
+
+
+ELEMENTS = """
+class Element extends Tag {             // one element of the page, with what the script of the dashboard asks of it
+  constructor([name, attributes, children], parent) {
+    super(attributes.id || name, name);
+    Object.assign(this, { id: attributes.id, parentElement: parent, attributes, className: attributes.class || "",
+      hidden: "hidden" in attributes, checked: "checked" in attributes, value: attributes.value || "" });
+    for (const [key, value] of Object.entries(attributes)) if (key.startsWith("data-"))
+      this.dataset[key.slice(5).replace(/-./g, two => two[1].toUpperCase())] = value;
+    this.textContent = children.filter(child => typeof child === "string").join("");
+    this.children = children.filter(Array.isArray).map(child => new Element(child, this)); }
+  getAttribute(name) { return name in this.attributes ? this.attributes[name] : null; }
+  get hash() { return this.attributes.href; }
+  get offsetParent() {                  // null for an element that is hidden, or lies in one that is
+    if (this.hidden || !this.parentElement) return this.hidden ? null : this;
+    return this.parentElement.offsetParent && this.parentElement; }
+  get within() { return this.children.flatMap(child => [child, ...child.within]); }
+  is(part) {                            // whether one part of a selector is about this element: names, classes and attributes
+    const bits = part.match(/[a-z]+|\\.[-\\w]+|\\[[^\\]]+\\]/g) || [];
+    if (bits.join("") !== part) throw new Error("the stand-in does not know the selector " + part);
+    return bits.every(bit => {
+      if (bit[0] === ".") return this.className.split(" ").includes(bit.slice(1));
+      if (bit[0] !== "[") return this.tagName === bit.toUpperCase();
+      const [name, value] = bit.slice(1, -1).split("=");
+      return name in this.attributes && (value === undefined || this.attributes[name] === JSON.parse(value)); }); }
+  querySelectorAll(selector) {
+    if (selector.startsWith(":scope > ")) return this.children.filter(child => child.is(selector.slice(9)));
+    const parts = selector.split(" "), last = parts.pop();
+    return this.within.filter(found => found.is(last) && parts.reduceRight((at, part) => {
+      do at = at && at.parentElement; while (at && !at.is(part));
+      return at; }, found)); }
+  closest(selector) { return this.is(selector) ? this : this.parentElement && this.parentElement.closest(selector); }
+}
+const TREE = new Element(HTML, null), WATCHERS = [], ACTS = [];
+document.getElementById = id => TREE.within.find(found => found.id === id) || null;
+document.querySelectorAll = selector => TREE.querySelectorAll(selector);
+globalThis.IntersectionObserver = class {
+  constructor(tell) { Object.assign(this, { tell, watched: new Set() }); WATCHERS.push(this); }
+  observe(found) { this.watched.add(found); } };
+globalThis.ResizeObserver = class { observe() {} };
+globalThis.Plotly = {                   // notes what plotly was told to do
+  react(id) { ACTS.push("draw " + id); document.getElementById(id).className += " js-plotly-plot"; },
+  newPlot(id) { ACTS.push("draw at once " + id); }, Plots: { resize: figure => ACTS.push("resize " + figure.id) } };
+"""         # goes between the stand-in browser of test_resort_page.py and the scripts of the page; needs HTML
+VISIT = """
+const comes = (id, isIntersecting = true) => {       // the browser reports an element that comes near the screen or goes
+  const target = document.getElementById(id);
+  for (const { tell, watched } of WATCHERS) if (watched.has(target)) tell([{ target, isIntersecting }]); };
+const acts = () => ACTS.splice(0);                  // what plotly was told since the last time
+const inside = (id, selector) => document.getElementById(id).querySelectorAll(selector);
+const seen = (id, selector, name) => inside(id, selector).filter(found => !found.hidden).map(found => found.dataset[name]);
+const choose = (tag, value) => {                    // the reader picks a button or a line of a list
+  Object.assign(tag, { checked: true, value });
+  for (let at = tag; at; at = at.parentElement) if (at.onchange) at.onchange({ target: tag }); };
+const sets = () => ["section-8", "section-9"].map(id => seen(id, "[data-test-set]", "testSet").join(" "));
+const folds = () => ["section-8", "section-9"].map(id => {
+  const button = document.getElementById(id + "-fold");
+  return [button.getAttribute("aria-expanded"), button.textContent, document.getElementById(id + "-body").hidden].join(" "); });
+"""
+
+
+@pytest.fixture
+def visit(tmp_path):
+    """What a visit to a made-up page of two sections notes: a function of the visit, a script that ends with a list."""
+    browser = pytest.importorskip("test_resort_page")           # it uses this module, so it can't be asked for at the top
+    if not Path(browser.JSC).exists():
+        pytest.skip("needs the JavaScript engine of macOS")
+
+    def drawing(name, test_set=None):
+        return md.describe(md.go.Figure(md.go.Scatter(x=[1], y=[1])), name, "x", 300, test_set)
+
+    def small(name, test_set=None):
+        return md.make_table(name, "x", [("Run", "run", "text")], [{"run": "Lower Bowl"}], test_set)
+
+    of_sets = [build(name, name) for build in (drawing, small) for name in ("out", "in")]
+    few = md.choice("Metric", {name: [drawing(name)] for name in "abc"})
+    many = md.choice("Predictor", {f"p{i}": [small(f"p{i}")] for i in range(md.MAX_TABS + 1)})
+    html = md.render([md.make_section(8, "x", [md.part("Sets", *of_sets), md.part("Choices", few, many)]),
+                      md.make_section(9, "x", [md.part("Sets", *[small(name, name) for name in ("out", "in")])])],
+                     {"rules_hash": "x", "title": "Made up", "subtitle": "x", "freeze": "x"})
+    read = PageReader(html)
+    [library] = [script for script in read.scripts if len(script) > 1e6]        # plotly.js, for which there is a stand-in
+    scripts = [script for script in read.scripts if script is not library]
+
+    def run(code):
+        before = "\n".join([
+            "const IDS=[],HIDDEN=[],HASH='',FILES={};", browser.BROWSER, f"const HTML={json.dumps(read.open[0])};", ELEMENTS,
+            *scripts, "told_all.fire('DOMContentLoaded');", VISIT])
+        return browser.run_js(tmp_path, f"print(JSON.stringify({code}));", before)
+
+    return run
+
+
+def test_a_figure_is_drawn_when_it_comes_near_the_screen(visit):
+    got = visit("""[acts(),(comes("figure-1",false),acts()),(comes("figure-1"),acts()),(comes("figure-1"),acts()),
+                    (comes("figure-2"),acts()),(document.getElementById("theme").onclick(),acts())]""")
+    assert got == [[], [], ["draw figure-1"], [], ["draw figure-2"], ["draw figure-1", "draw figure-2"]]
+
+
+def test_the_switch_shows_the_blocks_of_its_test_set(visit):
+    got = visit("""[sets(),(comes("figure-1"),acts()),
+                    (choose(inside("section-8",".switch input")[1],"in"),sets()),(comes("figure-2"),acts()),
+                    (choose(inside("section-8",".switch input")[0],"out"),sets()),acts(),
+                    (choose(inside("section-9",".switch input")[1],"in"),sets())]""")
+    assert got == [["out out", "out"], ["draw figure-1"], ["in in", "out"], ["draw figure-2"],
+                   ["out out", "out"], ["resize figure-1"],         # it was hidden, and the window may have changed since
+                   ["out out", "in"]]
+
+
+def test_a_choice_shows_one_option(visit):
+    got = visit("""["fieldset input","select"].map(kind=>{
+        const tag=inside("section-8",kind).filter(found=>found.closest(".chooser"))[kind==="select"?0:2];
+        const all=()=>inside("section-8",".choice").map(box=>box.children.filter(found=>found.dataset.option&&!found.hidden)
+          .map(found=>found.dataset.option).join(" "));
+        return [all(),(choose(tag,"2"),all())]; })""")
+    assert got == [[["0", "0"], ["2", "0"]], [["2", "0"], ["2", "2"]]]      # the buttons, then the list to pick from
+
+
+def test_a_section_unfolds_when_it_is_picked_from_the_list(visit):
+    got = visit("""[folds(),(document.getElementById("section-9-fold").onclick(),folds()),
+                    (document.querySelectorAll("nav a").filter(link=>link.hash==="#section-9")[0].onclick(),folds()),
+                    (document.querySelectorAll("nav a").filter(link=>link.hash==="#section-8")[0].onclick(),folds())]""")
+    as_built = ["true Collapse false"] * 2
+    assert got == [as_built, ["true Collapse false", "false Expand true"], as_built, as_built]
 
 
 # ---------------------------------------------------------------- data and target
@@ -827,10 +1126,38 @@ def test_texts_on_target_and_groups_are_true(art):
     dev = art["model_data"].query("status == 'model' and split == 'dev' and y == 0")
     medians = dev.groupby("y6")["slope_p90_deg"].median()
     target = step(section(art, "data"), "The target")["text"]
-    assert "as steep as easy" not in target and "gentler" in target
+    assert "gentler" in target and "within the range" not in target
     assert all(f"{median:.1f}" in target for median in medians)
-    assert "gentler" in step(section(art | {"model_data": None}, "data"), "The target")["text"]
+    unknown = step(section(art | {"model_data": None}, "data"), "The target")["text"]
+    assert "Novice runs join the easy ones." in unknown and "gentler" not in unknown
     assert "but for the in-resort test" in step(section(art, "data"), "Groups of runs")["text"]
+
+
+@pytest.mark.parametrize("factor, words", [(1, "gentler"), (None, "about as steep"), (3, "steeper")])
+def test_novice_runs_are_called_what_their_steepness_shows(art, factor, words):
+    data = art["model_data"].copy()
+    novice, easy = (data["y6"] == level for level in (0, 1))
+    if factor is None:                              # the same steepness for both, up to what the page prints
+        data.loc[novice | easy, "slope_p90_deg"] = 12.3
+        data.loc[novice, "slope_p90_deg"] = 12.31
+    else:
+        data.loc[novice, "slope_p90_deg"] *= factor
+    target = step(section(art | {"model_data": data}, "data"), "The target")["text"]
+    assert [word for word in ("gentler", "about as steep", "steeper") if word in target] == [words]
+    alone = step(section(art | {"model_data": data[~novice]}, "data"), "The target")["text"]
+    assert "Novice runs join the easy ones." in alone and "degrees" not in alone            # nothing to compare
+
+
+def test_distances_and_counts_come_from_the_settings(art, monkeypatch):
+    for name, value in (("GROUP_LINK_M", 3500), ("NAME_LINK_M", 41_000), ("TOP_SETTINGS", 17)):
+        monkeypatch.setattr(mc, name, value)
+    groups = step(section(art, "data"), "Groups of runs")["text"]
+    assert "within 3.5 km of each other" in groups and "within 41 km" in groups
+    development = section(art, "development")
+    assert "for the 17 best of a family" in table(development, "Settings tried")["how"]
+    assert "The 17 with the lowest RPS" in step(development, "The choice")["points"][0]
+    assert "the last choice among 17 settings" in step(development, "Leaderboard")["text"]
+    assert "folds of repeat 1" in table(development, "Settings tried")["how"]
 
 
 def test_raw_labels_lead_to_their_class(art):
@@ -1013,7 +1340,7 @@ def test_a_class_without_test_runs_leaves_its_row_empty(art):
     confusion = copy.deepcopy(art["metrics"]["confusion"])
     confusion["out"]["candidate_1"][3] = [0, 0, 0, 0]
     results = section(changed(art, "metrics", confusion=confusion), "test_results")
-    assert all(not re.search(r"\b(NaN|Infinity)\b", fig.to_json()) for fig in results["figures"])
+    assert not any(md.has_nan(fig) for fig in results["figures"])
 
 
 def test_score_distributions_are_shares_of_each_class(art):
@@ -1080,24 +1407,11 @@ def test_before_the_final_test_only_development_shares_are_shown(art):
 
 
 def test_results_of_other_candidates_are_not_counted(art):
-    old = changed(art, "metrics", candidates_md5="other")
-    problem = md.results_problem(old["candidates"], old["metrics"])
-    assert problem and problem in shown(old, "summary") and problem in shown(old, "test_results")
+    old = of_others(art)
+    problem = old["other_candidates"]["metrics"]
+    assert problem in shown(old, "summary") and problem in shown(old, "test_results")
     assert {r["runs"] for r in md.match_rows(old)} == {"dev"} and md.results_problem(art["candidates"], art["metrics"]) == ""
     assert md.results_problem(None, art["metrics"]) == md.results_problem(art["candidates"], None) == ""
-
-
-def test_other_candidates_leave_a_gap_where_the_shares_would_be(art):
-    old = changed(art, "metrics", candidates_md5="other")
-    gaps = {name: [item["gap"] for part in section(old, name)["parts"] for item in part["items"]
-                   if isinstance(item, dict) and "gap" in item] for name in ("summary", "test_results")}
-    problem = md.results_problem(old["candidates"], old["metrics"])
-    assert gaps == {"summary": [problem], "test_results": [problem]}
-    assert "On resorts it never saw" not in shown(old, "summary")
-    for test_set in ("out", "in"):
-        direction = table(section(old, "errors"), "Rated easier or harder", test_set)
-        assert set(texts(direction, "Within 1") + texts(direction, "Within 2")) == {md.DASH}
-        assert problem in direction["note"] and "%" not in direction["note"]
 
 
 def test_shares_by_class_respect_the_ends_of_the_scale(art):
@@ -1335,7 +1649,8 @@ def test_a_difference_is_worded_by_its_standard_error(diff, words):
 
 def test_no_text_calls_a_difference_measurable(art):
     texts = prose(art)
-    assert "measurable" not in texts and texts.count(md.DIFFERENCE_RULE) == 2       # beside the table and the chart of the trials
+    assert "measurable" not in texts
+    assert texts.count(md.DIFFERENCE_RULE) == 4     # the table and the chart of the trials, the simple rules on both test sets
 
 
 @pytest.mark.parametrize("diff, words", [(0.0001, "no difference that can be told"), (0.01, "less accurate without"),
@@ -1448,6 +1763,28 @@ def test_ablation_shows_what_each_block_is_worth(art):
     worth = step(variables, "What each block")
     text = " ".join([worth["text"], *worth["points"]])
     assert "recognise" in text and "whole resort" in text and f"{mc.MIN_GROUP_RUNS} runs" in text       # rulings on block G
+
+
+def test_the_lists_say_whether_the_local_context_is_part_of_the_advantage(art):
+    """The predictors that are the same for a whole resort help at known resorts only if a candidate has them."""
+    lists = {name: entry | {"columns": [c for c in entry["columns"] if c not in md.GROUP_CONSTANTS]}
+             for name, entry in art["feature_spec"].items() if name in md.LIST_NAMES}
+
+    def said(spec):
+        """The point about these predictors, with these lists."""
+        [point] = [text for text in step(section(art | {"feature_spec": spec}, "variables"), "What each block")["points"]
+                   if "recognise" in text]
+        return point
+
+    without_any = said(art["feature_spec"] | lists)
+    assert "No candidate uses them" in without_any and "advantage" not in without_any
+    lists["tree"]["columns"] = [*lists["tree"]["columns"], "grp_vertical_m"]
+    with_one = said(art["feature_spec"] | lists)
+    assert "part of the advantage" in with_one and "section 11" in with_one and "No candidate" not in with_one
+    for model, family in md.candidate_families(art).items():
+        assert (md.model_name(art, model) in with_one) == (mc.FAMILY_LISTS[family] == "tree")
+    unknown = said(None)
+    assert "No candidate" not in unknown and "advantage" not in unknown
 
 
 def test_stability_says_which_lists_it_is_about(art):
@@ -1563,11 +1900,20 @@ def test_f5_promises_no_more_than_it_keeps(art):
 
 
 def test_the_predictors_of_f5_say_which_of_them_the_rule_covers(art):
+    entry = art["feature_spec"]["tree"]
+    entry = entry | {"columns": [*(c for c in entry["columns"] if c != "grooming_cat"), "grooming_cat"],
+                     "categorical": ["grooming_cat"]}
+    art = art | {"feature_spec": art["feature_spec"] | {"tree": entry}}
     listed = md.predictors_table(art, {"slot": 3, "family": "F5"})
     forms = dict(zip(texts(listed, "Predictor"), texts(listed, "Enters as")))
-    covered = art["feature_spec"]["tree"]["monotone"]
-    assert forms == {name: "as it is, held to the rule of F5" if name in covered else "as it is" for name in forms}
+    numbered = {"grooming_cat": "one column, its values numbered in alphabetical order"}
+    covered = entry["monotone"]
+    assert forms == {name: "as it is, held to the rule of F5" if name in covered else "as it is" for name in forms} | numbered
     assert set(covered) < set(forms)
+    for family in ("F3", "F4"):
+        assert texts(md.predictors_table(art, {"slot": 2, "family": family}), "Enters as")[-1] == numbered["grooming_cat"]
+    assert texts(md.predictors_table(art, {"slot": 2, "family": "F6"}), "Enters as")[-1] == "one column per value"
+    assert "numbered in alphabetical order" in step(section(art, "transforms"), "What is done")["text"]
 
 
 # ---------------------------------------------------------------- calibration
@@ -1677,6 +2023,8 @@ def test_resorts_are_drawn_once_some_have_enough_runs(art):
     drawn = figure(stability, "Accuracy by resort", "out")
     assert all(sum(trace.y) == 3 for trace in drawn.data) and len(drawn.data) == 3
     assert texts(table(stability, "Accuracy of each resort", "out"), "Resort") == ["Peak 0", "Peak 1", "Peak 2"]
+    for axis in drawn.select_xaxes():               # a label at an end would run into that of the chart beside it
+        assert axis.range == (0, 1) and len(axis.tickvals) > 2 and 0.1 < min(axis.tickvals) and max(axis.tickvals) < 0.9
 
 
 def with_resorts(art, accuracies, test_set="out"):
@@ -1742,6 +2090,43 @@ def test_note_on_resorts_names_only_what_a_candidate_uses(art):
     note = md.resort_note(art | {"feature_spec": art["feature_spec"] | lists})
     first, second = re.search(r"Candidate 1 \(F1\) uses ([^;]+); ([^.]+)\.", note).groups()
     assert first == "grp_n_runs" and "grp_vertical_m" in second and "grp_n_runs" not in second
+
+
+# ---------------------------------------------------------------- the candidates against the simple rules
+
+def test_each_candidate_is_set_against_the_simple_rules(art):
+    comparison, stored = section(art, "comparison"), art["metrics"]["vs_baselines"]
+    for test_set in ("out", "in"):
+        rules_of = table(comparison, "Each candidate less a simple rule", test_set)
+        rows = sorted(stored[test_set], key=lambda row: row["metric"] != "rps")
+        assert len(rows) == len(CANDIDATES) * len(ev.SIMPLE_RULES) * len(mm.HEADLINE_METRICS)
+        assert [cell["model"] for cell in column(rules_of, "Model")] == [row["a"] for row in rows]
+        assert [cell["model"] for cell in column(rules_of, "Compared with")] == [row["b"] for row in rows]
+        assert texts(rules_of, "Metric") == [md.METRICS[row["metric"]][0] for row in rows]
+        for cell, row in zip(column(rules_of, "Difference"), rows):
+            kind = "points" if md.METRICS[row["metric"]][1] == "share" else "change"
+            assert cell["sort"] == row["mean_diff"]
+            assert cell["detail"] == f"{md.cell(row['low'], kind)['text']} to {md.cell(row['high'], kind)['text']}"
+        assert rules_of["note"] == art["metrics"]["notes"]["vs_baselines"]
+    assert "vs_baselines" in md.NEEDED_KEYS["notes"]
+
+
+@pytest.mark.parametrize("metric, diff, low, high, words", [
+    ("rps", -0.02, -0.03, -0.01, "the candidate is better"), ("rps", 0.02, 0.01, 0.03, "the candidate is worse"),
+    ("accuracy", 0.02, 0.01, 0.03, "the candidate is better"), ("accuracy", -0.02, -0.03, -0.01, "the candidate is worse"),
+    ("rps", -0.01, -0.025, 0.005, "the candidate is slightly better, within what chance could give"),
+    ("rps", -0.001, -0.02, 0.018, "there is no difference that can be told"), ("ar", None, None, None, md.DASH)])
+def test_a_candidate_against_a_simple_rule_is_worded_by_its_interval(art, metric, diff, low, high, words):
+    row = {"a": "candidate_1", "b": "B1", "metric": metric, "mean_diff": diff, "low": low, "high": high}
+    art = changed(art, "metrics", vs_baselines={"out": [row], "in": [row]})
+    assert texts(table(section(art, "comparison"), "Each candidate less a simple rule", "out"), "What it says") == [words]
+
+
+def test_the_runs_that_stop_the_boosting_are_counted_among_those_fitted_on(art):
+    development = section(art, "development")
+    note = f"For F4 and F5 the runs fitted on include the {mc.EARLY_STOP_SHARE:.0%} of the groups that only decide when"
+    for title in ("Learning curves in numbers", "Gates before the test"):
+        assert note in table(development, title)["note"], title
 
 
 # ---------------------------------------------------------------- groups without a resort name
@@ -1823,17 +2208,24 @@ def test_largest_group_is_shown_with_and_without(art):
 
 
 def test_every_refit_is_listed_with_both_test_sets(art):
-    stability, stored = section(art, "stability"), art["sensitivity"].query("fit == 'refit'")
+    stability, stored = section(art, "stability"), art["sensitivity"]
     checks = stored[stored["check"] != "leave_band_out"]
     refits = table(stability, "Refits, RPS")
     assert len(refits["rows"]) == 3 + len(checks) // 2                      # the frozen candidates first, for comparison
-    first = checks[(checks["model"] == "candidate_1") & (checks["check"] == "fine_dem_only")].set_index("test_set")
-    [row] = [row["cells"] for row in refits["rows"] if row["cells"][0]["sort"] == "fine_dem_only"
-             and row["cells"][1]["model"] == "candidate_1"]
-    assert [row[4]["sort"], row[6]["sort"]] == [first.loc["out", "rps"], first.loc["in", "rps"]]
+    own = checks[(checks["model"] == "candidate_1") & (checks["check"] == "fine_dem_only")].set_index(["fit", "test_set"])
+    rows = [row["cells"] for row in refits["rows"] if row["cells"][0]["sort"] == "fine_dem_only"
+            and row["cells"][1]["model"] == "candidate_1"]
+    assert [row[2]["text"] for row in rows] == ["as frozen", "again, on such runs only"]        # side by side, on the same runs
+    for row, fit in zip(rows, ("frozen", "refit")):
+        assert [row[5]["sort"], row[7]["sort"]] == [own.loc[(fit, "out"), "rps"], own.loc[(fit, "in"), "rps"]]
+        assert [row[4]["sort"], row[6]["sort"]] == [own.loc[(fit, "out"), "n_test"], own.loc[(fit, "in"), "n_test"]]
     assert "another scale" in refits["note"]
+    assert "\"As frozen, all runs\" is mostly the kind of run" in refits["note"]
+    assert "the effect of fitting without the others" in refits["note"]
     bands = table(stability, "Leaving out one longitude band")
     assert len(bands["rows"]) == (stored["check"] == "leave_band_out").sum()
+    assert set(texts(bands, "Fitted")) == {"as frozen", "again, without this band"} and "out of fold" in bands["note"]
+    assert "fit" in md.NEEDED_COLUMNS["sensitivity"]
 
 
 def test_failed_refits_say_why_and_a_file_without_rows_too(art):
@@ -1958,6 +2350,12 @@ def test_provenance_names_what_the_results_rest_on(art):
     assert "None" not in shown(changed(art, "candidates", git_commit=None), "provenance")
 
 
+def test_the_limits_name_every_reason_to_drop_a_run(art):
+    [point] = [text for text in step(section(art, "provenance"), "What the numbers do not show")["points"] if "dropped" in text]
+    reasons = [text for action, text in clean_dataset.RULES.values() if action == "drop"]
+    assert len(reasons) > 3 and all(text in point for text in reasons)
+
+
 # ---------------------------------------------------------------- building the page
 
 @pytest.fixture
@@ -2024,6 +2422,31 @@ def test_self_check_finds_long_traces_and_gaps(art):
     unexplained = md.go.Figure(md.go.Scatter(x=[1]), layout={"meta": {"title": "Bare"}})
     fails = md.page_problems("<html></html>", [{"title": "T", "intro": "", "figures": [long, unexplained], "tables": []}])
     assert len(fails) == 2 and "Long" in fails[0] and "Bare" in fails[1]
+
+
+NAN = float("nan")
+
+
+@pytest.mark.parametrize("trace, wrong", [
+    ({"y": [1, NAN]}, True), ({"y": np.array([1, NAN])}, True), ({"y": np.array([1, np.inf], dtype="f4")}, True),
+    ({"text": ["easier 20%", f"easier {NAN:.0%}"]}, True), ({"text": f"{NAN:+.1f} points"}, True),
+    ({"hovertemplate": f"RPS {-np.inf:.4f}<extra></extra>"}, True), ({"customdata": [["Peak", NAN]]}, True),
+    ({"error_x": {"array": [NAN]}}, True), ({"y": [1, None], "text": ["Infinity Bowl", "NaN Ridge"]}, False),
+    ({"y": np.array([1.0, 2.0]), "customdata": [["Nan Tucket", None], ["Information", 3]]}, False),
+    ({"name": "Banana", "text": "infant slope, Nankai"}, False)])
+def test_self_check_finds_values_that_are_no_numbers(trace, wrong):
+    """In a JSON text a NaN is null and an array is packed, so the check has to look at the values."""
+    fig = md.go.Figure(md.go.Scatter(x=[1, 2], **trace), layout={"meta": {"title": "Shares", "how": "x"}})
+    fails = md.page_problems("<html></html>", [{"title": "T", "intro": "", "figures": [fig], "tables": []}])
+    assert fails == (["T, Shares: a value is not a number"] if wrong else [])
+
+
+def test_self_check_reads_a_heatmap_and_the_texts_around_a_figure():
+    grid = md.go.Figure(md.go.Heatmap(z=np.array([[1, 2], [3, NAN]])), layout={"meta": {"title": "Grid", "how": "x"}})
+    label = md.go.Figure(md.go.Scatter(x=[1]), layout={"meta": {"title": "Label", "how": f"{NAN:.1f} runs"}})
+    axis = md.go.Figure(md.go.Scatter(x=[1]), layout={"meta": {"title": "Axis", "how": "x"}, "xaxis": {"range": [0, NAN]}})
+    fails = md.page_problems("<html></html>", [{"title": "T", "intro": "", "figures": [grid, label, axis], "tables": []}])
+    assert [fail.partition(":")[0] for fail in fails] == ["T, Grid", "T, Label", "T, Axis"]
 
 
 def test_without_a_trained_model_there_is_no_page(tmp_path):

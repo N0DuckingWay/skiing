@@ -583,9 +583,10 @@ def test_the_banners_have_the_titles_of_the_dashboard(quick_model_dir):
     html = pp.render(records | {pp.VIEWER: of_others, "results_problem": "The test numbers are those of others."})
     here = [unescape(title) for title in re.findall(r'<div class="banner" role="note"><p><strong>&#9888; (.*?)\.</strong>', html)]
     art = md.load_artifacts(quick_model_dir / "model" / "quick")
-    there = [banner["title"] for banner in md.banners(art | {"metrics": art["metrics"] | of_others, "viewer": of_others})]
+    mixed = md.drop_other_candidates(art | {"metrics": art["metrics"] | of_others, "viewer": of_others})
+    there = [banner["title"] for banner in md.banners(mixed)]
     assert len(here) == 3 and here == [title for title in there if title in here]
-    assert here == list(md.BANNER_TITLES.values())
+    assert here == [title for title in md.BANNER_TITLES.values() if title in here]
 
 
 def test_conventions(tmp_path):
@@ -1397,8 +1398,11 @@ def test_the_pages_say_how_far_the_final_test_is(quick_model_dir, tmp_path, open
     (model / "metrics.json").unlink()
     if md5_of:
         (model / "metrics.json").write_text(json.dumps(metrics | ({"candidates_md5": "other"} if md5_of == "other" else {})))
+    (model / "resorts").mkdir()                                 # a 3D page of these candidates, from before the test
+    (model / "resorts" / "manifest.json").write_text(json.dumps({"candidates_md5": frozen["candidates_md5"], "opened": False}))
     pp.main(["--data-dir", str(tmp_path)])
     html, tested = page_of(tmp_path), md5_of == "frozen"
+    assert ("built before the final test and still holds back" in html[:html.index("<section")]) == tested
     assert all(state in text_of(html, key) for key in ("test", "analyses", "match")) and state in html[:html.index("<section")]
     assert (f"{100 * metrics['overall']['out']['candidate_1']['accuracy']:.1f}%" in text_of(html, "match")) == tested
     assert html.count("No record of this step was found (model/metrics.json)") == (3 if md5_of is None else 0)

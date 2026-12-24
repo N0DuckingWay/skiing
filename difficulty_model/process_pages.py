@@ -1627,7 +1627,7 @@ def render(records: dict) -> str:
     banners = [(pt.WORDS["quick_title"], pt.WORDS["quick_text"])] if quick else []
     if records.get("results_problem"):
         banners.append((pt.WORDS["other_title"], records["results_problem"]))
-    viewer_problem = md.viewer_problem(frozen, records.get(VIEWER))
+    viewer_problem = md.viewer_problem(frozen, records.get(VIEWER), metrics, bool(quick))
     if viewer_problem:
         banners.append((pt.WORDS["viewer_title"], viewer_problem))
     return PAGE.render(

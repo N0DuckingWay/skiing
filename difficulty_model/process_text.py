@@ -1125,7 +1125,8 @@ STEPS: tuple[Step, ...] = (
                ("model/difficulty_cleaning.json", "the record of the cleaning, for the dashboard"),
                ("model/*.json", "the records and lists of the training, for the dashboard"),
                ("model/*.csv", "the other tables of the training and the test, for the dashboard"),
-               ("model/resorts/manifest.json", "the record of the 3D map, to see whether it shows the same models")),
+               ("model/resorts/manifest.json", "the record of the 3D map, to see whether it shows the same models and their "
+                "test")),
         writes=(("model/difficulty_model_dashboard.html", "the dashboard: all results on one page"),),
         manifest="model/metrics.json", compared="model/metrics.json",
         checks=("The dashboard is not written when it would have more than {model_dashboard.MAX_PAGE_MB} MB, when a line of a "
@@ -1505,7 +1506,7 @@ WORDS: dict[str, str] = {
     "skipped": "skipped in quick mode",
     "nan": "no data",
     "from_hash": "the code, whose settings have not changed since",
-    "settings_changed": "Settings changed since the candidates were frozen; the values below are today's.",
+    "settings_changed": md.SETTINGS_CHANGED,
     "settings_changed_data": "Settings changed since this data was made; the values below are today's.",
     "settings_changed_results": "Settings changed since these results were worked out; the values below are today's.",
     "opening_unknown": "How far the final test is, is not recorded.",
@@ -2075,10 +2076,10 @@ CHECKED: dict[str, str] = {
     "train_models.py": "c8ca96f59d6aacb60bcf66e56a1f1e3f",
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
     "evaluate_models.py": "81c72bcb8aafb7126a91ed1bea149dee",
-    "model_dashboard.py": "b33f443bf880657af9194ad1875f0dc1",
+    "model_dashboard.py": "62fdec1f87787cfe5f060b849e0c2591",
     "resort_viewer.py": "45310784c21b7ce85b78813288b4d33a",
     "resort_shapes.py": "97efd5ff8e7850a483c9eeca858d1ddc",
     "resort_page.py": "522e268e477e764eda9124384406e985",
     "model_config.py": "a375e60d8d07abdc895876edb788edcd",
-    "process_pages.py": "e36485a15e9a83e67e5cd96f019e75a8",
+    "process_pages.py": "ebc7b1602df7f1dfac8da49d7c70a591",
 }
