@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
@@ -20,10 +21,14 @@ import model_config as mc  # noqa: E402
 import model_dashboard as md  # noqa: E402
 import model_metrics as mm  # noqa: E402
 
-SECTIONS = ("summary", "data", "development", "test_results")   # the sections built so far, as in section_<name>
+SECTIONS = ("summary", "data", "bands", "variables", "transforms", "development", "candidates", "test_results", "calibration",
+            "comparison", "stability", "errors", "unrated", "provenance")   # all sections in page order, as in section_<name>
 MODELS = ["candidate_1", "candidate_2", "candidate_3", "B0", "B1", "B2"]    # the models of every test result
+CANDIDATES = MODELS[:3]                                                     # those that are no baseline
 DATASET_FILES = ["difficulty_cleaning.json", "difficulty_dataset.json", "difficulty_model_data.csv"]    # shared by all runs
-RESULT_FILES = ["candidates.json", "development.json", "cv_results.csv", "metrics.json", "test_predictions.csv"]    # of one run
+RESULT_FILES = ["candidates.json", "development.json", "cv_results.csv", "metrics.json", "test_predictions.csv",
+                "variable_analysis.csv", "binning.json", "binning_base.json", "correlation.csv", "selection_log.csv",
+                "feature_spec.json", "segments.csv", "sensitivity.csv", "difficulty_model_errors.csv"]    # of one run
 
 
 def page(quick_model_dir):
@@ -73,6 +78,23 @@ def column(table, label):
     return [row["cells"][at] for row in table["rows"]]
 
 
+def texts(table, label):
+    """The texts of one column."""
+    return [cell["text"] for cell in column(table, label)]
+
+
+def step(section, heading):
+    """The one part of a section whose heading starts like this."""
+    [found] = [part for part in section["parts"] if part["heading"].startswith(heading)]
+    return found
+
+
+def pick(rows, **wanted):
+    """The one row (a dict) with these values."""
+    [found] = [row for row in rows if all(row[key] == value for key, value in wanted.items())]
+    return found
+
+
 # ---------------------------------------------------------------- the page
 
 def test_dashboard_is_self_contained(quick_model_dir):
@@ -93,9 +115,26 @@ def test_headline_sections_and_statistics_are_present(quick_model_dir):
     assert html.count('class="candidate-card"') == 3 and "smoke test" in html
 
 
+def test_every_section_and_named_statistic_is_present(quick_model_dir):
+    html = visible(page(quick_model_dir))
+    assert len(md.SECTION_TITLES) == 14 and all(t in html for t in md.SECTION_TITLES)
+    for word in ("Calibration", "PSI", "Information value"):
+        assert word in html
+    assert 'href="https://www.openstreetmap.org/way/' in html
+    assert "not available" not in html      # the quick dir is complete; quick-only gaps say "skipped in quick mode"
+
+
+def test_sections_survive_missing_optional_artifacts(quick_model_dir, tmp_path):
+    shutil.copytree(quick_model_dir, tmp_path / "copy")
+    (tmp_path / "copy" / "model" / "quick" / "sensitivity.csv").unlink()
+    md.main(["--data-dir", str(tmp_path / "copy"), "--quick"])       # the removed input changes the rules hash, so it rebuilds
+    out = (tmp_path / "copy" / "model" / "quick" / "difficulty_model_dashboard.html").read_text(encoding="utf-8")
+    assert "not available" in visible(out)
+
+
 def test_figures_stay_small_and_valid(quick_model_dir):
     art = md.load_artifacts(quick_model_dir / "model" / "quick")
-    for name in ("summary", "data", "development", "test_results"):
+    for name in SECTIONS:
         for fig in getattr(md, f"section_{name}")(art)["figures"]:
             assert not re.search(r"\b(NaN|Infinity)\b", fig.to_json())
             assert all(len(t.x) <= 5000 for t in fig.data if getattr(t, "x", None) is not None)
@@ -108,7 +147,8 @@ def test_the_quick_page_has_no_gaps(quick_model_dir):
 
 def test_section_titles_are_in_page_order(art):
     assert len(md.SECTION_TITLES) == len(set(md.SECTION_TITLES)) == 14
-    assert [section(art, name)["title"] for name in SECTIONS] == [md.SECTION_TITLES[i] for i in (0, 1, 5, 7)]
+    assert [section(art, name)["title"] for name in SECTIONS] == md.SECTION_TITLES
+    assert [build.__name__ for build in md.SECTIONS] == [f"section_{name}" for name in SECTIONS]
 
 
 @pytest.mark.parametrize("name", SECTIONS)
@@ -141,6 +181,12 @@ def test_every_colour_of_a_figure_changes_with_the_theme(art):
     used = {color.lower() for name in SECTIONS for fig in section(art, name)["figures"]
             for color in re.findall(r"#[0-9a-fA-F]{6}\b", fig.to_json())}
     assert used and used <= set(md.DARK_COLORS)
+
+
+def test_no_figure_is_explained_by_how_dark_a_colour_is(art):
+    """A strong colour is dark in the light theme and light in the dark one."""
+    explained = [fig.layout.meta["how"] for name in SECTIONS for fig in section(art, name)["figures"]]
+    assert explained and not [how for how in explained if re.search(r"\b(dark|light)(er|est)?\b", how, re.IGNORECASE)]
 
 
 # ---------------------------------------------------------------- figures and cells
@@ -183,8 +229,8 @@ def test_a_quick_page_never_shows_the_results_of_a_full_run(quick_model_dir, tmp
     if folder_exists:
         (folder / "quick").mkdir()
     art = md.load_artifacts(folder / "quick")
-    assert art["found"] == DATASET_FILES and all(art[name] is None for name in ("candidates", "development", "cv_results",
-                                                                                "metrics", "test_predictions"))
+    assert art["found"] == DATASET_FILES
+    assert all((art[name] is None) == (file not in DATASET_FILES) for name, file in md.ARTIFACTS.items())
     with pytest.raises(SystemExit, match="train_models.py --quick"):
         build(tmp_path)
     assert not list(tmp_path.rglob(md.OUTPUT_NAME))
@@ -215,6 +261,83 @@ def test_a_part_that_quick_mode_leaves_out_says_so(art):
     assert "skipped in quick mode" not in html and "not available" in html
 
 
+# ---------------------------------------------------------------- choosing one of several, links and marks
+
+def test_a_choice_shows_one_option_at_a_time(art):
+    figure = section(art, "test_results")["figures"][0]
+    one, two = (md.make_table(name, "x", [("A", "a", "text")], [{"a": name}]) for name in ("One", "Two"))
+    part = md.make_section(7, "", [md.part("", md.choice("Candidate", {"First": [one, figure], "Second": [two]}))])
+    assert part["tables"] == [one, two] and part["figures"] == [figure]     # found inside the choice too
+    html = visible(md.render([part], md.page_meta(art)))
+    assert html.count("data-option=") == 2 and len(re.findall(r'data-option="1" hidden', html)) == 1
+    assert 'data-option="0" hidden' not in html and html.count('class="pills switch"') == 1     # its figure needs the switch
+    assert re.findall(r'type="radio" name="([^"]+)" value="0" checked>First', html)
+
+
+def test_many_options_become_a_list(art):
+    options = {f"variable {i}": [md.make_table(str(i), "x", [("A", "a", "text")], [])] for i in range(md.MAX_TABS + 1)}
+    html = visible(md.render([md.make_section(4, "", [md.part("", md.choice("Predictor", options))])], md.page_meta(art)))
+    assert html.count("<option") == md.MAX_TABS + 1 and 'type="radio"' not in html
+
+
+def test_cells_can_link_and_warn(art):
+    cells = [{"text": "Run <1>", "sort": 1, "href": "https://www.openstreetmap.org/way/1"},
+             {"text": "0.2", "sort": 0.2, "status": "warning"},
+             {"text": "2", "sort": 2, "links": [{"text": "w1", "href": "https://www.openstreetmap.org/way/1"},
+                                                {"text": "w2", "href": "https://www.openstreetmap.org/way/2"}]}]
+    one = md.make_table("T", "x", [(name, name, "text") for name in "abc"], [dict(zip("abc", cells))])
+    html = visible(md.render([md.make_section(12, "", [md.part("", one)])], md.page_meta(art)))
+    assert '<a href="https://www.openstreetmap.org/way/1" target="_blank" rel="noopener">Run &lt;1&gt;</a>' in html
+    assert '<span class="warning">0.2</span>' in html
+    assert re.search(r'way/1"[^>]*>w1</a>\s*<a href="https://www.openstreetmap.org/way/2"', html)
+
+
+# ---------------------------------------------------------------- the hint to open the test sets
+
+def opened(art):
+    """A full run whose test sets were opened for the frozen candidates."""
+    openings = [OPENING | {"candidates_md5": art["candidates"]["candidates_md5"]}]
+    return changed(art, "candidates", openings=openings) | {"quick": False}
+
+
+def test_every_hint_to_run_the_test_says_that_it_opens_the_test_sets(art, capsys):
+    full = art | {"quick": False, "metrics": None}
+    for name in SECTIONS:
+        for text in re.findall(r"[^.]*--final-test[^.]*", shown(full, name)):
+            assert "opens the test sets" in text, name
+    earlier = passing(changed(art, "candidates", candidates_md5="another"))
+    assert "opens the test sets" in md.banners(earlier)[0]["text"]
+    md.print_summary(full)
+    [line] = [line for line in capsys.readouterr().out.splitlines() if line.startswith("not available: metrics.json")]
+    assert "--final-test" in line and "opens the test sets" in line
+
+
+def test_after_the_test_the_same_command_opens_nothing_more(art):
+    html = shown(opened(art) | {"segments": None}, "stability")
+    assert "--final-test" in html and "opens the test sets" not in html and "stored predictions" in html
+
+
+def test_a_quick_run_opens_nothing(art):
+    html = shown(art | {"metrics": None}, "test_results")
+    assert "evaluate_models.py --quick" in html and "opens the test sets" not in html
+
+
+# ---------------------------------------------------------------- the code behind the page, and figures without a title
+
+def test_an_edit_of_any_module_the_page_uses_builds_it_again(art):
+    assert set(md.rules(art)["code_md5"]) == {"model_dashboard.py", "model_config.py", "model_metrics.py", "train_models.py",
+                                              "evaluate_models.py", "clean_dataset.py", "build_dataset.py"}
+
+
+@pytest.mark.parametrize("meta", [None, {"test_set": "out"}])
+def test_a_figure_without_a_title_is_reported_and_not_an_error(art, meta):
+    bare = md.go.Figure(md.go.Scatter(x=[1]), layout={"meta": meta})
+    sections = [{"title": "Extra", "intro": "", "figures": [bare], "tables": []}]
+    assert "Extra" in visible(md.render(sections, md.page_meta(art)))
+    [fail] = md.page_problems("<html></html>", sections)
+    assert "Extra" in fail and "describe" in fail
+
+
 # ---------------------------------------------------------------- the summary
 
 def test_cards_show_the_results_of_both_test_sets(art):
@@ -238,6 +361,12 @@ def test_cards_name_family_and_number_of_predictors(art):
     board = {row["family"]: row for row in art["development"]["leaderboard"]}
     for card, candidate in zip(section(art, "summary")["cards"], art["candidates"]["candidates"]):
         assert candidate["family"] in card["family"] and card["n_predictors"] == board[candidate["family"]]["n_predictors"]
+
+
+@pytest.mark.parametrize("quick, words", [(True, "mean of 4 folds, repeat 1"), (False, "mean of 10 folds, repeats 2 and 3")])
+def test_recommendation_names_the_basis_of_its_figures(art, quick, words):
+    text = section(art | {"quick": quick}, "summary")["recommendation"]
+    assert words in text and "slightly optimistic" in text
 
 
 def test_recommendation_says_which_and_why(art):
@@ -301,6 +430,32 @@ def test_dropped_runs_are_drawn_by_rule(art):
     funnel[6] |= {"n": 40, "n_by_class": {"easy": 40}}
     titles = [fig.layout.meta["title"] for fig in section(changed(art, "cleaning", funnel=funnel), "data")["figures"]]
     assert any(title.startswith("Runs set aside") for title in titles)
+
+
+def test_chart_of_the_rules_has_short_labels_and_the_rule_in_the_hover(art):
+    funnel = copy.deepcopy(art["cleaning"]["funnel"])
+    funnel[10] |= {"n": 40, "n_by_class": {"easy": 40}}
+    chart = figure(section(changed(art, "cleaning", funnel=funnel), "data"), "Runs set aside")
+    [bars] = chart.data
+    assert "R11" in bars.y and all(re.fullmatch(r"R\d\d", label) for label in bars.y)
+    assert funnel[10]["what"] in str(bars.customdata[list(bars.y).index("R11")])
+
+
+def test_runs_with_an_unknown_rating_are_counted(art):
+    funnel = copy.deepcopy(art["cleaning"]["funnel"])
+    funnel[3] |= {"n": 7, "n_by_class": {"unknown": 7}}
+    rules = table(section(changed(art, "cleaning", funnel=funnel), "data"), "Cleaning rules")
+    assert texts(rules, "Unknown")[3] == "7" and texts(rules, "Unknown")[2] == "0"
+
+
+def test_texts_on_target_and_groups_are_true(art):
+    dev = art["model_data"].query("status == 'model' and split == 'dev' and y == 0")
+    medians = dev.groupby("y6")["slope_p90_deg"].median()
+    target = step(section(art, "data"), "The target")["text"]
+    assert "as steep as easy" not in target and "gentler" in target
+    assert all(f"{median:.1f}" in target for median in medians)
+    assert "gentler" in step(section(art | {"model_data": None}, "data"), "The target")["text"]
+    assert "but for the in-resort test" in step(section(art, "data"), "Groups of runs")["text"]
 
 
 def test_raw_labels_lead_to_their_class(art):
@@ -381,6 +536,24 @@ def test_the_chosen_setting_of_each_family_is_marked(art):
     assert len(tried["rows"]) == art["cv_results"].query("stage == 'tune'")["setting_id"].nunique()
 
 
+def test_tables_of_the_choice_show_what_was_saved(art):
+    development, stored = section(art, "development"), art["candidates"]["candidates"]
+    chosen = table(development, "How each candidate met")
+    assert texts(chosen, "Why") == [c["reason"] for c in stored]
+    assert texts(chosen, "Settings") == [md.params_text(c["params"]) for c in stored]
+    assert [bool(row["mark"]) for row in chosen["rows"]] == [c["slot"] == art["candidates"]["recommended"] for c in stored]
+    gates, checks = table(development, "Gates before"), art["development"]["gates"]["checks"]
+    assert [c["sort"] for c in column(gates, "Value")] == [check["value"] for check in checks]
+    assert [c["sort"] for c in column(gates, "Limit")] == [check["limit"] for check in checks]
+    assert texts(gates, "Result") == ["passed" if check["passed"] else "failed" for check in checks]
+    assert [c["status"] for c in column(gates, "Result")] == ["good" if check["passed"] else "critical" for check in checks]
+
+
+def test_leaderboard_points_to_the_sections_with_other_figures(art):
+    text = step(section(art | {"quick": False}, "development"), "Leaderboard")["text"]
+    assert "section 9" in text and "section 11" in text and "whole trails" in text
+
+
 def test_every_pair_of_families_is_compared_once(art):
     pairs = table(section(art, "development"), "Paired differences")
     n = len(art["development"]["leaderboard"])
@@ -434,6 +607,33 @@ def test_confusion_shares_add_up_to_one_per_rated_class(art):
         assert np.allclose(np.array(trace.z, dtype=float)[order], counts / counts.sum(axis=1, keepdims=True), atol=1e-3)
 
 
+def test_confusion_of_the_in_resort_test_is_its_own(art):
+    results, stored = section(art, "test_results"), art["metrics"]["confusion"]
+    assert stored["in"] != stored["out"]
+    cells = [trace for trace in figure(results, "Confusion", "in").data if trace.type == "heatmap"]
+    for trace, model in zip(cells, MODELS):
+        assert np.array(trace.customdata).tolist() == stored["in"][model]
+    for test_set in ("out", "in"):
+        runs = table(results, "Confusion", test_set)
+        rows = [[cell["sort"] for cell in row["cells"][2:]] for row in runs["rows"]]
+        assert rows == [counts for model in MODELS for counts in stored[test_set][model]]
+
+
+@pytest.mark.parametrize("test_set", ["out", "in"])
+def test_tables_of_curves_classes_and_tenths_show_what_was_saved(art, test_set):
+    results, metrics = section(art, "test_results"), art["metrics"]
+    curves = table(results, "Accuracy ratio and KS", test_set)
+    for label, key in (("Accuracy ratio, harder than advanced", "ar_threshold_2"), ("KS, harder than easy", "ks_0")):
+        assert [c["sort"] for c in column(curves, label)] == [metrics["overall"][test_set][m][key] for m in MODELS]
+    classes, stored = table(results, "Precision", test_set), metrics["per_class"][test_set]
+    for label, key in (("Precision", "precision"), ("Recall", "recall"), ("F1", "f1"), ("Runs", "support")):
+        assert [c["sort"] for c in column(classes, label)] == [row[key] for m in MODELS for row in stored[m]]
+    tenths, stored = table(results, "Score deciles", test_set), metrics["deciles"][test_set]
+    for label, key in (("Mean score", "mean_score"), ("Mean rated class", "mean_true_class"), ("Rated expert", "share_3")):
+        assert [c["sort"] for c in column(tenths, label)] == [row[key] for m in MODELS for row in stored[m]["rows"]]
+    assert all((md.model_name(art, m) in tenths["note"]) == stored[m]["monotone"] for m in MODELS)
+
+
 def test_a_class_without_test_runs_leaves_its_row_empty(art):
     confusion = copy.deepcopy(art["metrics"]["confusion"])
     confusion["out"]["candidate_1"][3] = [0, 0, 0, 0]
@@ -459,6 +659,460 @@ def test_side_by_side_table_is_in_less_out(art):
 
 def test_notes_of_the_results_are_shown(art):
     assert "scores slightly under 0" in shown(art, "test_results")
+
+
+# ---------------------------------------------------------------- steepness bands
+
+def test_bands_describe_the_development_runs_only(art):
+    dev = art["model_data"].query("status == 'model' and split == 'dev'")
+    bands = section(art, "bands")
+    numbers = table(bands, "Steepness bands in numbers")
+    assert len(numbers["rows"]) == 16 * len(mc.CLASS_NAMES)
+    rows = [row["cells"] for row in numbers["rows"]]
+    assert {(row[0]["text"], row[1]["text"]) for row in rows} == {
+        (measured, band) for measured in ("Slope of the ground", "Slope along the run")
+        for band in ("10-20", "20-30", "30-40", "40-50", "50-90", "over 20", "over 30", "over 40")}
+    [found] = [row for row in rows if [c["text"] for c in row[:3]] == ["Slope along the run", "over 20", "Advanced"]]
+    own = dev[dev["y"] == 2]["along_over_20_pct"]
+    assert found[3]["sort"] == len(own) and found[4]["sort"] == pytest.approx(own.mean())
+    drawn = figure(bands, "Steepness bands by rating")
+    assert len(drawn.data) == 2 * len(mc.CLASS_NAMES) and "development runs" in drawn.layout.meta["how"]
+    hidden = art["model_data"].assign(y=art["model_data"]["y"].where(art["model_data"]["split"] == "dev", 0))
+    assert figure(section(art | {"model_data": hidden}, "bands"), "Steepness bands by rating").to_json() == drawn.to_json()
+
+
+@pytest.mark.parametrize("diff, words", [(0.0001, "no measurable difference"), (0.01, "less accurate without"),
+                                         (-0.01, "more accurate without")])
+def test_what_the_bands_add_is_worded_by_the_ablation(art, diff, words):
+    rows = [row | ({"diff": diff, "se": 0.001} if row["block"] == "B" else {}) for row in art["development"]["block_ablation"]]
+    added = step(section(changed(art, "development", block_ablation=rows), "bands"), "What the bands add")
+    assert words in added["text"] and "describe" in added["text"]
+    left = next(row["n_columns"] for row in rows if row["block"] == "B")        # the trial starts before the tree list is pruned
+    assert f"before pruning, which held {left} of the {len(mc.BLOCKS['B'])} band predictors" in added["text"]
+    tried = next(t for t in added["items"] if isinstance(t, dict) and t["title"].startswith("With and without"))
+    assert [c["sort"] for c in column(tried, "Change in RPS")] == [
+        row["diff"] for row in rows if row["block"] in ("B", "B_alone")]
+
+
+def test_each_band_is_shown_with_what_it_says_alone_and_what_it_repeats(art):
+    alone = table(section(art, "bands"), "The sixteen columns one by one")
+    stored = art["variable_analysis"].set_index("variable")
+    assert [c["sort"] for c in column(alone, "Accuracy ratio")] == [
+        stored.loc[f"{kind}_{band}_pct", "ar"] for kind in ("slope", "along")
+        for band in ("10_20", "20_30", "30_40", "40_50", "50_90", "over_20", "over_30", "over_40")]
+    first = art["correlation"].set_index("Unnamed: 0").loc["slope_10_20_pct", mc.BLOCKS["A"]]
+    assert column(alone, "Correlation with it")[0]["sort"] == pytest.approx(first[first.abs().idxmax()])
+    assert texts(alone, "Closest slope summary")[0] == first.abs().idxmax()
+
+
+# ---------------------------------------------------------------- variable analysis
+
+def test_funnel_ends_with_the_finished_lists(art):
+    stages = table(section(art, "variables"), "Predictors left after each stage")
+    last = stages["rows"][-1]["cells"]
+    assert last[0]["text"] == "Finished lists"
+    assert [c["sort"] for c in last[1:]] == [
+        len(art["feature_spec"][name]["columns"]) for name in ("linear", "linear_full", "tree")]
+    counts = [[c["sort"] for c in row["cells"][1:]] for row in stages["rows"]]
+    assert counts[-2] == counts[-1]                                         # the log explains every step to them
+
+
+def test_a_block_that_joined_adds_to_the_funnel(art):
+    log = art["selection_log"].copy()
+    log.loc[(log["stage"] == "block join") & log["variable"].isin(mc.BLOCKS["F"]), "decision"] = "kept"
+    [before] = [row["cells"] for row in table(section(art, "variables"), "Predictors left")["rows"]
+                if row["cells"][0]["text"].startswith("Tags and local context")]
+    [after] = [row["cells"] for row in table(section(art | {"selection_log": log}, "variables"), "Predictors left")["rows"]
+               if row["cells"][0]["text"].startswith("Tags and local context")]
+    assert after[3]["sort"] == before[3]["sort"] + len(mc.BLOCKS["F"])
+
+
+def test_master_table_has_every_candidate_predictor(art):
+    master, stored = table(section(art, "variables"), "All candidate predictors"), art["variable_analysis"]
+    assert texts(master, "Predictor") == stored["variable"].tolist()
+    assert [c["sort"] for c in column(master, "Information value, mean")] == stored["iv_mean"].tolist()
+    dropped = stored.index[stored["decision_linear"] == "dropped"][0]
+    assert stored.loc[dropped, "reason_linear"] in texts(master, "List for F1")[dropped]
+    assert {"Missing", "Accuracy ratio", "Monotone", "Direction", "Expected direction", "VIF"} <= {
+        c["label"] for c in master["columns"]}
+
+
+def test_drill_down_draws_the_fine_bins_beside_the_pooled_ones(art):
+    variables = section(art, "variables")
+    one = figure(variables, "slope_p95_deg:")
+    base, pooled = art["binning_base"]["slope_p95_deg"], art["binning"]["slope_p95_deg"]
+    bars = [trace for trace in one.data if trace.type == "bar"]
+    assert [trace.name for trace in bars] == ["Easy", "Intermediate", "Advanced", "Expert"]
+    assert list(bars[3].x) == [row["bin"] for row in base]
+    assert list(bars[3].y) == pytest.approx([row["share_3"] for row in base], abs=1e-4)
+    rows = table(variables, "slope_p95_deg:")
+    assert texts(rows, "Pooled range") == [row["bin"] for row in pooled]
+    assert [c["sort"] for c in column(rows, "Mean rated class")] == [row["mean_y"] for row in pooled]
+    drawn = [fig for fig in variables["figures"] if "mean rated class" in fig.layout.meta["title"]]
+    assert len(drawn) == sum(bool(rows) for rows in art["binning_base"].values())
+
+
+def test_drill_down_falls_back_to_the_pooled_bins(art):
+    without = art | {"binning_base": None}
+    one = figure(section(without, "variables"), "slope_p95_deg:")
+    assert list(one.data[0].x) == [row["bin"] for row in art["binning"]["slope_p95_deg"]]
+    html = shown(without, "variables")
+    assert "binning_base.json is missing" in html and "difficulty_model/train_models.py" in html
+
+
+def test_heatmap_puts_predictors_that_go_together_side_by_side(art):
+    heat = figure(section(art, "variables"), "Correlation between")
+    [cells] = heat.data
+    names = list(cells.x)
+    assert names == list(cells.y) and sorted(names) == sorted(art["correlation"]["Unnamed: 0"])
+    stored = art["correlation"].set_index("Unnamed: 0")
+    i, j = names.index("slope_p95_deg"), names.index("slope_p99_deg")
+    assert cells.z[i][j] == pytest.approx(stored.loc["slope_p95_deg", "slope_p99_deg"], abs=0.01) and abs(i - j) < 12
+    assert (cells.zmin, cells.zmid, cells.zmax) == (-1, None, 1) or (cells.zmin, cells.zmax) == (-1, 1)
+
+
+def test_ablation_shows_what_each_block_is_worth(art):
+    variables, stored = section(art, "variables"), art["development"]["block_ablation"]
+    blocks = table(variables, "Blocks of predictors")
+    assert [c["sort"] for c in column(blocks, "Gain in RPS")] == [
+        row["diff"] if row["change"] == "removed" else -row["diff"] for row in stored]
+    drawn = figure(variables, "What each block")
+    assert sum(len(trace.x) for trace in drawn.data) == len(stored)
+    worth = step(variables, "What each block")
+    text = " ".join([worth["text"], *worth["points"]])
+    assert "recognise" in text and "whole resort" in text and f"{mc.MIN_GROUP_RUNS} runs" in text       # rulings on block G
+
+
+def test_stability_says_which_lists_it_is_about(art):
+    part = step(section(art, "variables"), "Would other runs")
+    assert "before" in part["text"] and "tree pruning" in part["text"] and "backward elimination" in part["text"]
+    survival = table(section(art, "variables"), "How often each predictor")
+    stored = {row["variable"]: row for row in art["development"]["selection_stability"]}
+    for name, cell in zip(texts(survival, "Predictor"), column(survival, "Tree list, folds")):
+        assert cell["sort"] == stored[name]["tree_folds"]
+    signs = table(section(art, "variables"), "Coefficients of F1 fold by fold")
+    assert len(signs["rows"]) == len(art["development"]["coefficient_stability"])
+
+
+# ---------------------------------------------------------------- transformation
+
+def test_transforms_show_steps_caps_and_reasons(art):
+    part = section(art, "transforms")
+    stored = [row for row in art["development"]["transforms"] if row["list"] == "linear_full"]
+    steps = table(part, "Preparation of the full list")
+    assert texts(steps, "Steps") == [row["steps"] for row in stored]
+    assert [c["sort"] for c in column(steps, "Lowest value kept")] == [row["lower_cap"] for row in stored]
+    reasons = dict(zip(texts(steps, "Predictor"), texts(steps, "Why")))
+    assert "above 0" in reasons["rock_inside_pct"] and "skewed" in reasons["dem_coarse"]
+    text = " ".join(part["parts"][0]["points"] + [part["parts"][0]["text"], part["intro"]])
+    assert "raw values" in text and "development runs" in text
+
+
+# ---------------------------------------------------------------- the candidates
+
+PO_ROW = {"variable": "x", "column": "x", "slope_0": 1.0, "slope_1": 1.1, "slope_2": 1.2, "se_0": 0.1, "se_1": 0.1, "se_2": 0.1,
+          "max_gap_se": 1.0, "estimable": True, "violates": False, "predictor_violates": False}
+
+
+def test_each_candidate_has_a_tab(art):
+    part = section(art, "candidates")
+    [tabs] = [item for step in part["parts"] for item in step["items"] if "options" in item]
+    assert [option["name"] for option in tabs["options"]] == [md.model_name(art, model) for model in CANDIDATES]
+    for model in CANDIDATES:
+        name = md.model_name(art, model)
+        ranked = table(part, f"Importance of the predictors in numbers, {name}")
+        stored = art["metrics"]["interpretation"]["importance"][model]
+        assert [c["sort"] for c in column(ranked, "Rise of the RPS")] == [row["importance"] for row in stored]
+        curves = figure(part, f"Effect of the main predictors, {name}")
+        assert len(curves.data) == len(art["metrics"]["interpretation"]["partial_dependence"][model])
+    boosted = [model for model, family in md.candidate_families(art).items() if family in ("F4", "F5")]
+    assert [f.layout.meta["title"] for f in part["figures"] if "Contributions" in f.layout.meta["title"]] == [
+        f"Contributions to the prediction, {md.model_name(art, model)}" for model in boosted] != []
+
+
+def test_coefficients_come_with_odds_ratios(art):
+    rows = table(section(art, "candidates"), "Coefficients of the ordered logit")
+    stored = art["metrics"]["interpretation"]["coefficients"]["rows"]
+    assert [c["sort"] for c in column(rows, "Odds ratio")] == [row["odds_ratio"] for row in stored]
+    assert [c["sort"] for c in column(rows, "Standard error")] == [row["se_cluster"] for row in stored]
+
+
+def test_a_slope_that_could_not_be_estimated_never_passes(art):
+    rows = [PO_ROW, PO_ROW | {"column": "x_sp_1", "se_1": None, "slope_1": None, "max_gap_se": None, "estimable": False,
+                              "violates": None, "predictor_violates": True},
+            PO_ROW | {"column": "x_sp_2", "max_gap_se": 3.0, "violates": True, "predictor_violates": True}]
+    checks = table(section(changed(art, "development", proportional_odds=rows), "candidates"), "Proportional odds")
+    assert texts(checks, "This column") == ["passes", "not estimable", "fails"]
+    assert texts(checks, "The whole predictor") == ["passes", "fails", "fails"]
+    old = [{key: value for key, value in row.items() if key not in ("estimable", "predictor_violates")} for row in rows[:2]]
+    checks = table(section(changed(art, "development", proportional_odds=old), "candidates"), "Proportional odds")
+    assert texts(checks, "This column") == ["passes", "not estimable"] and "belong together" in checks["how"]
+
+
+def with_benchmark_f2(art):
+    """The artifacts of a run whose first candidate is the multinomial logit."""
+    candidates = [c | ({"family": "F2", "params": {"C": 0.1}} if c["slot"] == 1 else {}) for c in art["candidates"]["candidates"]]
+    row = {"column": "slope_p95_deg", "variable": "slope_p95_deg", "coef_0": -1.0, "coef_1": -0.2, "coef_2": 0.3, "coef_3": 0.9,
+           "mean_effect": 0.41}
+    interpretation = art["metrics"]["interpretation"] | {
+        "coefficients": {"family": "F2", "rows": [row], "intercepts": [0, 0, 0, 0]}}
+    return changed(changed(art, "candidates", candidates=candidates), "metrics", interpretation=interpretation)
+
+
+def test_a_multinomial_benchmark_is_read_by_its_mean_effects(art):
+    part = section(with_benchmark_f2(art), "candidates")
+    rows = table(part, "Coefficients of the multinomial logit")
+    assert [c["sort"] for c in column(rows, "Average effect on the expected class")] == [0.41]
+    assert "Odds ratio" not in [c["label"] for c in rows["columns"]] and "no standard errors" in rows["how"] + rows["note"]
+    assert "None" not in shown(with_benchmark_f2(art), *SECTIONS)
+
+
+@pytest.mark.parametrize("family, promise", [("F5", True), ("F4", False), ("F2", False)])
+def test_only_f5_promises_that_steeper_is_never_easier(family, promise):
+    assert ("never rated easier" in md.FAMILY_TEXTS[family]) and ("no guarantee" in md.FAMILY_TEXTS[family]) != promise
+
+
+# ---------------------------------------------------------------- calibration
+
+@pytest.mark.parametrize("test_set", ["out", "in"])
+def test_reliability_and_class_shares_are_those_saved(art, test_set):
+    calibration, stored = section(art, "calibration"), art["metrics"]["calibration"][test_set]
+    curves = figure(calibration, "Reliability", test_set)
+    own = [trace for trace in curves.data if trace.name == md.model_name(art, "candidate_2")]
+    assert len(own) == 3
+    assert list(own[1].y) == pytest.approx([p["observed"] for p in stored["candidate_2"]["scaled"]["thresholds"][1]["points"]],
+                                           abs=1e-4)
+    numbers = table(calibration, "Calibration in numbers", test_set)
+    for label, key in (("Calibration error", "ece"), ("Slope", "slope"), ("Intercept", "intercept")):
+        assert [c["sort"] for c in column(numbers, label)] == [
+            row[key] for m in MODELS for row in stored[m]["scaled"]["thresholds"]]
+    shares = table(calibration, "Class shares in numbers", test_set)
+    assert [c["sort"] for c in column(shares, "Easy")] == [stored["B0"]["scaled"]["class_shares"]["observed"][0]] + [
+        stored[m]["scaled"]["class_shares"]["predicted"][0] for m in MODELS]
+
+
+def test_temperature_is_shown_before_and_after(art):
+    calibration = section(art, "calibration")
+    scaled = [c for c in art["candidates"]["candidates"] if c["temperature"] is not None]
+    assert len(scaled) == 1
+    tests, model = table(calibration, "Calibration error before and after", "out"), f"candidate_{scaled[0]['slot']}"
+    stored = art["metrics"]["calibration"]["out"][model]
+    assert [c["sort"] for c in column(tests, "Harder than easy")] == [
+        stored[k]["thresholds"][0]["ece"] for k in ("raw", "scaled")]
+    development = table(calibration, "Temperature scaling on the development runs")
+    assert texts(development, "Used") == ["yes" if art["development"]["calibration"][m]["used"] else "no" for m in CANDIDATES]
+    assert "all held-out runs of repeat 1 together" in development["how"]
+    none = [c | {"temperature": None} for c in art["candidates"]["candidates"]]
+    html = shown(changed(art, "candidates", candidates=none), "calibration")
+    assert "No candidate uses a temperature" in html and "Calibration error before and after" not in html
+
+
+# ---------------------------------------------------------------- comparison
+
+@pytest.mark.parametrize("test_set", ["out", "in"])
+def test_paired_table_marks_the_comparisons_that_count(art, test_set):
+    comparison, stored = section(art, "comparison"), art["metrics"]["paired"][test_set]
+    pairs = table(comparison, "Paired differences", test_set)
+    assert len(pairs["rows"]) == len(stored)
+    marked = [row for row in pairs["rows"] if row["mark"]]
+    assert len(marked) == 3 and all(row["cells"][2]["text"] == "RPS" for row in marked)
+    assert marked == pairs["rows"][:3]
+    by_key = {(row["a"], row["b"], row["metric"]): row for row in stored}
+    names = {md.model_name(art, m): m for m in MODELS}
+    for row in pairs["rows"]:
+        a, b, metric, diff, p_value, p_holm, clear = row["cells"]
+        found = by_key[names[a["text"]], names[b["text"]], next(k for k, v in md.METRICS.items() if v[0] == metric["text"])]
+        assert (diff["sort"], p_holm["sort"], clear["text"]) == (
+            found["mean_diff"], found["p_holm"], "yes" if found["distinguishable"] else "no")
+    assert "are the ones that count" in pairs["note"]
+
+
+@pytest.mark.parametrize("test_set", ["out", "in"])
+def test_agreement_and_mcnemar_are_those_saved(art, test_set):
+    comparison = section(art, "comparison")
+    [cells] = [trace for trace in figure(comparison, "Agreement", test_set).data if trace.type == "heatmap"]
+    stored = art["metrics"]["agreement"][test_set]
+    assert np.allclose(np.array(cells.z, dtype=float), [[stored[a][b] for b in CANDIDATES] for a in CANDIDATES], atol=1e-3)
+    tests = table(comparison, "Runs that only one", test_set)
+    assert [c["sort"] for c in column(tests, "Only the first right")] == [
+        row["only_a_right"] for row in art["metrics"]["mcnemar"][test_set]]
+    assert "independent" in tests["note"]
+
+
+def test_gaps_name_the_figures_on_runs_fitted_on_as_no_performance(art):
+    part = step(section(art, "comparison"), "From the runs fitted on")
+    assert "not a measure of how good" in part["text"]
+    rows = table(section(art, "comparison"), "From the runs fitted on to the test runs")
+    first = art["metrics"]["stability"]["candidate_1"]["accuracy"]
+    assert [c["sort"] for c in rows["rows"][0]["cells"][2:6]] == [first[k] for k in ("train", "oof", "out", "in")]
+
+
+# ---------------------------------------------------------------- stability and segments
+
+@pytest.mark.parametrize("test_set", ["out", "in"])
+def test_segment_heatmap_has_a_row_per_kind_of_run(art, test_set):
+    stability, stored = section(art, "stability"), art["segments"]
+    kinds = stored[(stored["test_set"] == test_set) & (stored["segment"] != "resort")]
+    heat = figure(stability, "Accuracy by kind of run", test_set)
+    cells = next(trace for trace in heat.data if trace.type == "heatmap")
+    assert len(cells.y) == len(kinds.drop_duplicates(["segment", "value"])) and list(cells.x) == [
+        md.model_name(art, m) for m in MODELS]
+    first = kinds[kinds["value"] == "every run counts the same"].set_index("model")["accuracy"]
+    assert list(cells.z[0]) == pytest.approx([first[m] for m in MODELS], abs=1e-3)
+    numbers = table(stability, "Results by kind of run", test_set)
+    assert len(numbers["rows"]) == len(kinds)
+    assert "score less rating" in numbers["how"] + numbers["note"]
+
+
+def test_resorts_are_drawn_once_some_have_enough_runs(art):
+    empty = shown(art, "stability")
+    assert f"No resort has {mc.MIN_RESORT_RUNS} test runs" in empty
+    rows = [{"test_set": "out", "segment": "resort", "value": f"Peak {i}", "model": m, "n": 30, "accuracy": 0.5 + i / 10,
+             "ar": 0.5, "rps": 0.1, "rmse_score": 0.5, "bias": 0.0} for i in range(3) for m in MODELS]
+    with_resorts = art | {"segments": pd.concat([art["segments"], pd.DataFrame(rows)], ignore_index=True)}
+    stability = section(with_resorts, "stability")
+    drawn = figure(stability, "Accuracy by resort", "out")
+    assert all(sum(trace.y) == 3 for trace in drawn.data) and len(drawn.data) == 3
+    assert texts(table(stability, "Accuracy of each resort", "out"), "Resort") == ["Peak 0", "Peak 1", "Peak 2"]
+
+
+@pytest.mark.parametrize("psi, status, word", [(0.05, "good", "stable"), (0.1, "warning", "some shift"),
+                                               (0.25, "warning", "some shift"), (0.3, "critical", "shifted")])
+def test_psi_marks(psi, status, word):
+    cell = md.psi_cell(psi)
+    assert cell["status"] == status and cell["sort"] == psi and word in cell["detail"]
+
+
+def test_psi_tables_hold_what_was_saved(art):
+    stability, stored = section(art, "stability"), art["metrics"]["psi"]
+    scores = table(stability, "PSI of the expected score")
+    assert [c["sort"] for c in column(scores, "Out-of-resort test")] == [stored["scores"][m]["out"] for m in CANDIDATES]
+    predictors = table(stability, "PSI of the predictors")
+    assert sorted(c["sort"] for c in column(predictors, "PSI")) == sorted(row["psi"] for row in stored["predictors"])
+
+
+def test_in_resort_gap_stands_beside_what_explains_it(art):
+    part = step(section(art, "stability"), "Resorts a model knows")
+    gap = next(t for t in part["items"] if t["title"].startswith("In-resort gap"))
+    row = gap["rows"][0]["cells"]
+    cv = art["development"]["in_resort_cv"]["candidate_1"]["accuracy"]
+    test = art["metrics"]["in_vs_out"]["candidate_1"]["accuracy"]
+    assert [c["sort"] for c in row[2:]] == [cv["grouped"], cv["in_resort"], cv["gap"], test["out"], test["in"], test["diff"]]
+    assert "same for every run of a resort" in part["text"]                 # block G lets a model recognise a resort
+    assert "same for every run of a resort" in shown(art, "test_results")   # and the same beside the in-resort results
+    baseline = [row["cells"] for row in gap["rows"]
+                if row["cells"][0]["text"].startswith("B0") and "ratio" in row["cells"][1]["text"]]
+    assert baseline and baseline[0][2]["text"] == md.DASH                   # B0 ranks nothing
+
+
+def test_largest_group_is_shown_with_and_without(art):
+    rows = table(section(art, "stability"), "Results with and without the largest group")
+    stored = art["metrics"]["largest_group_effect"]
+    assert rows["rows"][0]["cells"][2]["sort"] == stored["candidate_1"]["with"]["accuracy"]
+    assert rows["rows"][0]["cells"][3]["sort"] == stored["candidate_1"]["without"]["accuracy"]
+
+
+def test_every_refit_is_listed_with_both_test_sets(art):
+    stability, stored = section(art, "stability"), art["sensitivity"]
+    checks = stored[stored["check"] != "leave_band_out"]
+    refits = table(stability, "Refits, RPS")
+    assert len(refits["rows"]) == 3 + len(checks) // 2                      # the frozen candidates first, for comparison
+    first = checks[(checks["model"] == "candidate_1") & (checks["check"] == "fine_dem_only")].set_index("test_set")
+    [row] = [row["cells"] for row in refits["rows"] if row["cells"][0]["sort"] == "fine_dem_only"
+             and row["cells"][1]["model"] == "candidate_1"]
+    assert [row[4]["sort"], row[6]["sort"]] == [first.loc["out", "rps"], first.loc["in", "rps"]]
+    assert "another scale" in refits["note"]
+    bands = table(stability, "Leaving out one longitude band")
+    assert len(bands["rows"]) == (stored["check"] == "leave_band_out").sum()
+
+
+def test_failed_refits_say_why_and_a_file_without_rows_too(art):
+    failed = art["sensitivity"].copy()
+    failed["note"] = failed["note"].astype(object)
+    failed.loc[0, "note"] = "it did not converge"
+    assert "it did not converge" in shown(art | {"sensitivity": failed}, "stability")
+    notes = art["metrics"]["notes"] | {"sensitivity": "The refits are left out."}
+    html = shown(changed(art, "metrics", notes=notes) | {"sensitivity": art["sensitivity"].iloc[:0]}, "stability")
+    assert "The refits are left out." in html and "Leaving out one longitude band" not in html
+
+
+# ---------------------------------------------------------------- errors
+
+def test_largest_misses_link_to_the_map(art):
+    misses, stored = table(section(art, "errors"), "The 50 largest"), art["difficulty_model_errors"]
+    assert len(misses["rows"]) == 50
+    assert [c["sort"] for c in column(misses, "Rating less score")] == stored["error"].head(50).tolist()
+    links = column(misses, "On the map")
+    assert [c["href"] for c in column(misses, "Run")] == stored["osm_link"].head(50).tolist()
+    assert all(cell["links"][0]["href"] == url for cell, url in zip(links, stored["map_link"]))
+    several = stored["member_links"].head(50).str.split().str.len().fillna(0)
+    assert [len(c.get("links", [])) for c in column(misses, "Merged from")] == several.astype(int).tolist()
+    assert "difficulty_model_errors.csv" in shown(art, "errors") and str(art["folder"]) in shown(art, "errors")
+
+
+def test_bias_of_resorts_is_the_rating_less_the_score(art):
+    errors, name = section(art, "errors"), md.model_name(art, f"candidate_{art['candidates']['recommended']}")
+    stored = art["metrics"]["group_bias"][f"candidate_{art['candidates']['recommended']}"]
+    [bars] = figure(errors, "Resorts that rate").data
+    assert sorted(bars.x) == pytest.approx(sorted(row["mean_residual"] for row in stored["rows"]), abs=1e-4)
+    assert name in figure(errors, "Resorts that rate").layout.meta["title"]
+    habits = step(errors, "Habits of the resorts")
+    assert "opposite sign" in habits["text"]
+    spread = next(t for t in habits["items"] if isinstance(t, dict) and t["title"].startswith("Share of the misses"))
+    assert [c["sort"] for c in column(spread, "Intraclass correlation")] == [
+        art["metrics"]["group_bias"][m]["icc"] for m in CANDIDATES]
+
+
+@pytest.mark.parametrize("test_set", ["out", "in"])
+def test_direction_of_the_misses_and_conflicting_labels(art, test_set):
+    errors = section(art, "errors")
+    direction = table(errors, "Called easier or harder", test_set)
+    whole = [row["cells"] for row in direction["rows"] if row["cells"][1]["text"] == "All ratings"]
+    overall = art["metrics"]["overall"][test_set]
+    assert [[c["sort"] for c in cells[3:]] for cells in whole] == [
+        pytest.approx([overall[m]["under_rate"], overall[m]["accuracy"], overall[m]["over_rate"]]) for m in MODELS]
+    conflict = table(errors, "Runs whose pieces disagree", test_set)
+    stored = art["segments"].query("test_set == @test_set and segment == 'label_conflict'")
+    assert [c["sort"] for c in column(conflict, "Runs")] == stored["n"].tolist()
+
+
+# ---------------------------------------------------------------- runs without a rating
+
+@pytest.mark.parametrize("auc, warned", [(0.565, False), (0.7, False), (0.71, True)])
+def test_shift_above_the_limit_is_a_warning(art, auc, warned):
+    metrics = changed(art, "metrics", score_only=art["metrics"]["score_only"] | {"covariate_shift_auc": auc})
+    unrated = section(changed(metrics, "development", covariate_shift_auc=auc), "unrated")
+    [cell] = column(table(unrated, "Can these runs be told"), "Area under the curve")
+    assert cell["sort"] == auc and (cell["status"] == "warning") == warned
+    assert ("are extrapolation" in unrated["parts"][0]["text"]) == warned
+
+
+def test_predicted_classes_of_unrated_runs(art):
+    unrated, stored = section(art, "unrated"), art["metrics"]["score_only"]
+    shares = table(unrated, "Predicted classes in numbers")
+    assert len(shares["rows"]) == 9
+    second = shares["rows"][1]["cells"]
+    assert second[1]["text"] == "Unlabelled" and second[2]["sort"] == stored["n"]["unlabelled"]
+    assert [c["sort"] for c in second[3:7]] == stored["candidates"]["candidate_1"]["unlabelled"]["class_shares"]
+
+
+# ---------------------------------------------------------------- definitions and provenance
+
+def test_every_metric_has_a_formula(art):
+    assert set(md.FORMULAS) == set(mm.METRIC_KEYS) == set(md.METRICS)
+    formulas = table(section(art, "provenance"), "Metrics")
+    assert texts(formulas, "Metric") == [name for name, _, _ in md.METRICS.values()] and all(texts(formulas, "Formula"))
+
+
+def test_provenance_names_what_the_results_rest_on(art):
+    html = shown(art, "provenance")
+    for text in (art["candidates"]["config_hash"], art["candidates"]["git_commit"] or md.DASH, art["dataset"]["input_snapshot"],
+                 art["development"]["versions"]["xgboost"], art["candidates"]["candidates_md5"], str(mc.SEED)):
+        assert text in html
+    for words in ("own convention", "run areas", f"fewer than {mc.MIN_SLOPE_SAMPLES} slope samples", "never the ratings",
+                  "ratings of the development runs"):
+        assert words in html.lower()
+    assert "None" not in shown(changed(art, "candidates", git_commit=None), "provenance")
 
 
 # ---------------------------------------------------------------- building the page

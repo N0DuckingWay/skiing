@@ -14,6 +14,8 @@ returns a dict:
 
 A figure or table that exists once per test set says for which ("out" or "in", as in metrics.json). The
 page then has a switch at the top of the section that shows those of one test set and hides the others.
+Where there is one set of figures per candidate, metric or predictor, a choice (choice) shows one of them
+at a time.
 
 Figures are drawn in the colours of the light theme. DARK_COLORS holds the dark twin of every colour, and
 the page swaps them when the theme changes, so a figure may use no colour that is not in it.
@@ -46,6 +48,8 @@ from jinja2 import Environment
 from markupsafe import Markup
 from plotly.offline import get_plotlyjs
 from plotly.subplots import make_subplots
+from scipy.cluster.hierarchy import leaves_list, linkage
+from scipy.spatial.distance import squareform
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "osm_data"))
 
@@ -68,16 +72,24 @@ from common import (  # noqa: E402
 OUTPUT_NAME = "difficulty_model_dashboard.html"     # the page, in the folder of the results it shows
 MAX_PAGE_MB = 12            # a page bigger than this is not written; the plotly library alone is about 5 MB
 MAX_POINTS = 5000           # most points one trace of a figure may have
+MAX_TABS = 8                # a choice with more options than this is a list to pick from, not a row of buttons
+TOP_MISSES = 50             # largest errors listed on the page; the file has more
+TOP_PAIRS = 50              # pairs of predictors listed with the heatmap, the most alike ones
 DASH = "–"                  # shown where there is no value
 
-ARTIFACTS = {  # name in the sections -> file, in the folder of the results
+TRAINING_FILES = {  # name in the sections -> file that train_models.py writes
     "candidates": "candidates.json", "development": "development.json", "cv_results": "cv_results.csv",
-    "metrics": "metrics.json", "test_predictions": ev.PREDICTIONS_NAME,
-    "model_data": tm.DATA_NAME, "cleaning": tm.CLEANING_NAME, "dataset": "difficulty_dataset.json"}
+    "feature_spec": "feature_spec.json", "variable_analysis": "variable_analysis.csv", "binning": "binning.json",
+    "binning_base": "binning_base.json", "correlation": "correlation.csv", "selection_log": "selection_log.csv"}
+EVALUATION_FILES = {  # the same for evaluate_models.py
+    "metrics": "metrics.json", "test_predictions": ev.PREDICTIONS_NAME, "segments": "segments.csv",
+    "sensitivity": "sensitivity.csv", "difficulty_model_errors": f"{ev.ERRORS_NAME}.csv"}
+ARTIFACTS = {  # name in the sections -> file, in the folder of the results
+    **TRAINING_FILES, **EVALUATION_FILES, "model_data": tm.DATA_NAME, "cleaning": tm.CLEANING_NAME,
+    "dataset": "difficulty_dataset.json"}
 DATASET_FILES = ("model_data", "cleaning", "dataset")   # those made before any training; a quick run has none of its own
 MADE_BY = {  # the script that writes each of them
-    "candidates": "train_models.py", "development": "train_models.py", "cv_results": "train_models.py",
-    "metrics": "evaluate_models.py", "test_predictions": "evaluate_models.py",
+    **dict.fromkeys(TRAINING_FILES, "train_models.py"), **dict.fromkeys(EVALUATION_FILES, "evaluate_models.py"),
     "model_data": "clean_dataset.py", "cleaning": "clean_dataset.py", "dataset": "build_dataset.py"}
 REVIEW_NAME = "difficulty_cleaning_review.html"     # the list of cleaned runs, beside the dataset files
 
@@ -96,6 +108,47 @@ BASELINE_TEXTS = {  # what each baseline does, for its card
     "B0": "the same for every run: the share of each class", "B1": "an ordered logit on the steepness of a run alone",
     "B2": "an ordered logit on how steep a run is beside its neighbours"}
 THRESHOLDS = [f"Harder than {name}" for name in mc.CLASS_NAMES[:-1]]    # the yes/no question at each threshold
+
+LIST_NAMES = {  # list of feature_spec.json -> its name on the page
+    "linear": "short list for linear models", "linear_full": "full list for linear models", "tree": "list for tree models"}
+BLOCK_NAMES = {  # block of predictors (model_config.BLOCKS) -> what is in it; B_alone is a trial of its own
+    "A": "slope summary", "B": "steepness bands", "C": "figures from the per-metre samples", "D": "size and shape",
+    "E": "surroundings", "F": "OSM tags", "G": "local context", "H": "measurement quality", "I": "aspect", "X1": "geography",
+    "X2": "words in the name", "B_alone": "steepness bands, beside the slope summary alone"}
+GROUP_CONSTANTS = ("grp_n_runs", "grp_vertical_m", "grp_slope_p90_median", "grp_slope_p90_iqr")     # block G: one value per group
+BAND_COLUMNS = {  # column of a steepness band -> (what the slope is that of, the band in degrees), in the order of the page
+    f"{kind}_{band.replace(' ', '_').replace('-', '_')}_pct": (measured, band)
+    for kind, measured in (("slope", "Slope of the ground"), ("along", "Slope along the run"))
+    for band in ("10-20", "20-30", "30-40", "40-50", "50-90", "over 20", "over 30", "over 40")}
+STAGES = {  # stage of selection_log.csv -> (its name on the page, what it does), in the order they are done
+    "allowlist": ("Candidates", "every figure about the terrain and the measurement; never the rating or anything made from it."),
+    "quality": ("Quality", f"out goes what is missing for more than {mc.MAX_MISSING_SHARE:.0%} of the runs or the same for more "
+                           f"than {mc.MAX_ONE_VALUE_SHARE:.0%} of them."),
+    "power": ("Power", f"out goes what says next to nothing about the rating: a mean information value under {mc.MIN_IV:g} and "
+                       f"an accuracy ratio under {mc.MIN_UNIVARIATE_AR:g}."),
+    "redundancy": ("Repetition", "of predictors that say nearly the same, the strongest stays. Linear lists also lose what does "
+                                 "not rise or fall all the way, goes against the expected direction, or can be worked out from "
+                                 "the others (VIF)."),
+    "block join": ("Tags and local context", "OSM tags (F) and local context (G) are tried as whole blocks, and join only if "
+                                             "they lower the RPS by more than one standard error."),
+    tm.AGAIN: ("Repetition, once more", "the linear lists are checked again after a block has joined."),
+    "pruning": ("Tree pruning", "the list for tree models loses what tells XGBoost no more than random numbers do."),
+    tm.BACKWARD: ("Backward elimination", "the list of the ordered logit (F1) loses one predictor at a time, as long as that "
+                                          f"hardly costs accuracy, down to {mc.MAX_LINEAR_PREDICTORS} at most.")}
+FAMILY_TEXTS = {  # how each family works, and what it promises about steeper runs
+    "F1": "One weighted sum of the predictors says how hard a run is, and three cuts on that scale separate the classes. Each "
+          "weight can be read off, but the sum has to work equally at all three cuts.",
+    "F2": "A weighted sum of the predictors for each class; the largest wins most of the probability. It does not know that the "
+          "classes have an order, so there is no guarantee that a steeper run is never rated easier.",
+    "F3": "The mean of many decision trees, each grown on a random part of the runs and predictors. There is no guarantee that a "
+          "steeper run is never rated easier.",
+    "F4": "Many small decision trees, each correcting those before it. They find curves and combinations by themselves, but "
+          "there is no guarantee that a steeper run is never rated easier.",
+    "F5": "Three XGBoost models, one for each question \"harder than ..?\". They are held to one rule: when one steepness "
+          "predictor grows and all others stay the same, the run is never rated easier.",
+    "F6": "A small neural network: layers of weighted sums with a bend in between. It can follow any curve, but there is no "
+          "guarantee that a steeper run is never rated easier."}
+DIRECTIONS = {1: "harder", -1: "easier", 0: "none"}     # sign of an effect -> what more of the predictor means for a run
 
 METRICS = {  # metric -> (name, format of its values, whether a higher or lower value is better; "" if neither)
     "accuracy": ("Accuracy", "share", "higher"),
@@ -138,6 +191,89 @@ CHART_METRICS = ("accuracy", "ar", "rmse_score", "rps")     # headline metrics d
 SCORE_BINS = np.linspace(0, len(mc.CLASS_NAMES) - 1, 31)    # edges of the bars of the expected score
 SCORE_QUANTILES = {"5%": 0.05, "25%": 0.25, "Median": 0.5, "75%": 0.75, "95%": 0.95}    # columns of its table
 GROUP_SIZES = (1, 2, 5, 10, 20, 50, 100, 200, 500)          # smallest number of runs of each bar of the group sizes
+BIAS_BARS = 15              # resorts drawn at each end of the chart of their habits
+BIAS_MIN_RUNS = 5           # resorts with fewer test runs are only in its table, if any has more
+
+FORMULAS = {  # metric -> how it is worked out, with the symbols explained above the table of section 14
+    "accuracy": "share of runs with h = y",
+    "within_one": "share of runs with |h − y| ≤ 1",
+    "ar": "Somers' D of s given y: of all pairs of runs with different ratings, the share that s puts in the right order less "
+          "the share it puts in the wrong one. Between two classes it is 2·AUC − 1",
+    "rmse_score": "√ mean (y − s)²",
+    "mse_score": "mean (y − s)²",
+    "qwk": "Cohen's kappa of h and y with weights (h − y)²: 1 − weighted disagreement / the disagreement expected by chance",
+    "rps": "mean of ⅓ Σ (P(y ≤ k) − [y ≤ k])² over k = 0, 1, 2, where [..] is 1 if true and 0 if not",
+    "n": "number of runs",
+    "balanced_accuracy": "mean over the rated classes of the share of their runs with h = y",
+    "f1_macro": "mean over the classes of 2·precision·recall / (precision + recall)",
+    "f1_weighted": "the same, each class weighted by its number of runs",
+    "gross_error": "share of runs with |h − y| > 1",
+    "under_rate": "share of runs with h < y",
+    "over_rate": "share of runs with h > y",
+    "lwk": "as the weighted kappa, with weights |h − y|",
+    "mcc": "correlation between h and y taken as classes without an order: 0 is chance, 1 perfect",
+    "kendall_tau": "Kendall's tau-b of s and y: pairs in the right order less pairs in the wrong one, corrected for ties",
+    **{f"ar_threshold_{k}": f"2·AUC − 1 of P(y > {k}) for the question whether y > {k}" for k in range(len(THRESHOLDS))},
+    **{f"ks_{k}": f"largest gap between the cumulative distributions of P(y > {k}) of the runs with y > {k} and of the others"
+       for k in range(len(THRESHOLDS))},
+    "mae_score": "mean |y − s|",
+    "r2_score": "1 − Σ (y − s)² / Σ (y − mean y)²",
+    "mse_class": "mean (y − h)²",
+    "rmse_class": "√ mean (y − h)²",
+    "mae_class": "mean |y − h|",
+    "rps_skill": "1 − RPS / the RPS of giving every run the class shares of these runs",
+    "log_loss": "− mean ln p of the rated class",
+    "brier": "mean of Σ (p_k − [y = k])² over the four classes; 0 is best, 2 worst",
+    "auc_ovr_macro": "mean over the classes of the AUC of p_k for the question whether y = k",
+    **{f"ece_{k}": f"Σ (runs in the bin / all runs)·|mean P(y > {k}) − share with y > {k}| over {mc.QUANTILE_BINS} bins of equal "
+                   "size"
+       for k in range(len(THRESHOLDS))}}
+MEASURES = {  # other measures on the page -> how they are worked out
+    "95% interval": f"the middle 95% of the results of {mc.BOOTSTRAP_DRAWS:,} bootstrap draws ({mc.QUICK_BOOTSTRAP_DRAWS} in a "
+                    "quick run). A draw takes whole groups of runs with replacement, because the runs of a resort are alike.",
+    "p value of a difference": "twice the share of the draws in which the difference has the other sign. The corrected one "
+                               "allows for comparing three pairs of candidates (Holm).",
+    "McNemar's test": "whether the runs that only one of two models gets right are split evenly between the two (exact binomial "
+                      "test).",
+    "Standard error in cross-validation": "that of the difference per fold, corrected for folds that share their training runs "
+                                          "(Nadeau and Bengio).",
+    "Weight of evidence (WoE)": "ln (share of the harder runs that are in the bin / share of the other runs that are in it), for "
+                                "one of the questions \"harder than ..?\".",
+    "Information value (IV)": "Σ (share of the harder runs − share of the other runs)·WoE over the bins; the mean is over the "
+                              "three questions.",
+    "Variance inflation factor (VIF)": "1 / (1 − R²) of a predictor explained by all the others: 1 means that they say nothing "
+                                       "about it.",
+    "Population stability index (PSI)": f"Σ (a − e)·ln (a / e) over {mc.QUANTILE_BINS} bins with equal shares of the reference, "
+                                        "where e is the share of the reference runs in the bin and a that of the runs compared.",
+    "Calibration slope and intercept": "those of the line that would correct the predictions: logit P(harder) = intercept + "
+                                       "slope·logit (predicted probability).",
+    "Temperature (T)": "the probabilities become p^(1/T), scaled to add up to 1.",
+    "Importance": "the rise of the RPS when the values of one predictor are shuffled among the test runs.",
+    "Mean effect (partial dependence)": "the mean expected score when every test run is given the same value of one predictor.",
+    "Contribution (SHAP)": "how far a predictor moves the output of an XGBoost model for a run, shared fairly between the "
+                           "predictors; the page shows the mean size over the test runs.",
+    "Intraclass correlation": "the share of the variance of rating less score that lies between resorts, from an analysis of "
+                              "variance."}
+SEGMENT_NAMES = {  # segment of segments.csv -> its name on the page
+    "country": "Country", "longitude_band": "Longitude", "dem_class": "Height data", "in_resort": "Inside a mapped resort",
+    "group_size": "Size of the group", "length_band": "Length",
+    "grooming_tagged": "Grooming tagged", "gladed": "Tagged as gladed",
+    "ctx_missing": "Group too small for local context", "very_short": "Very short", "flat": "Flat",
+    "overlaps_longer_run": "Along a longer run", "drawn_uphill": "Drawn uphill", "steep_flag": "Steeper than 100% somewhere",
+    "dem_coarse": "Coarse heights (10 m or more)", "mixed_sources": "Several height sources",
+    "label_conflict": "Pieces disagree on the rating", "short": "Short", "very_long": "Very long", "is_road": "Also a road",
+    "closed_loop": "Closed loop", "aspect_missing": "No compass direction"}
+SEGMENT_CHARTS = {  # figure of segments.csv -> (its name, format of its values, how to read its heatmap)
+    "accuracy": ("Accuracy", "share", "The share of the runs in the right class; the stronger the colour, the better."),
+    "rps": ("RPS", "score", "The error of the probabilities; the stronger the colour, the worse."),
+    "ar": ("Accuracy ratio", "number", "How well the score ranks the runs; the stronger the colour, the better."),
+    "rmse_score": ("RMSE", "number", "The typical error in classes; the stronger the colour, the worse."),
+    "bias": ("Bias", "change", "The mean score less rating: red kinds are called harder than they are rated, blue ones easier.")}
+CHECKS = {  # check of sensitivity.csv -> the runs it is about
+    "fine_dem_only": "Without coarse heights (10 m or more)", "no_label_conflict": "Pieces agree on the rating",
+    "no_short_flat": "Neither very short nor flat",
+    f"min_length_{mc.SENSITIVITY_MIN_LENGTH_M}": f"At least {mc.SENSITIVITY_MIN_LENGTH_M} m long",
+    "six_level": "All runs, six classes as in OSM"}
 
 # ---------------------------------------------------------------- colours
 
@@ -152,13 +288,20 @@ MODEL_COLORS = {"candidate_1": "#6a4ce2", "candidate_2": "#f47230", "candidate_3
                 "B0": "#b5b5b5", "B1": "#666666", "B2": "#8f8f8f"}      # the baselines are grey
 MODEL_DASHES = {"B0": "dot", "B1": "dash", "B2": "dashdot"}     # line style of the baselines; candidates have solid lines
 SHADES = ("#cce3fd", "#6aabf1", "#257de0", "#1757ac", "#0e3d7e")    # low to high; from the middle on, text on them is light
+DIVERGING = ("#1757ac", "#6aabf1", "#efefef", "#ed847d", "#a12528")     # below 0, 0 and above it; both arms equally light
+SIDES = ("#257de0", ACCENT)                                 # bars to the left of 0 and to the right of it
+SOURCES = {  # set of runs in metrics.json, stability -> (its name, colour and symbol in the chart of the gaps)
+    "train": ("Runs fitted on", COUNT, "circle-open"), "oof": ("Held out in development", INK_2, "circle"),
+    "out": (SPLIT_NAMES["test"], ACCENT, "diamond"), "in": (SPLIT_NAMES["test_in"], "#257de0", "square")}
 DARK_COLORS = {  # colour in the light theme -> in the dark one
     **dict(zip(SHADES, reversed(SHADES))),      # so that low values stay close to the background
     INK: "#efefef", INK_2: "#9c9c9c", MUTED: "#5c5c5c", SURFACE: "#191919", GRID: "#303030", AXIS: "#474747",
     ACCENT: "#eb6263", "#008a17": "#0aac23", "#257de0": "#338ced", "#e24d8b": "#e24d8b", "#6a4ce2": "#9887ef",
-    "#f47230": "#e76624", "#00b894": "#00a888", "#b5b5b5": "#565656", "#8f8f8f": "#767676"}
+    "#f47230": "#e76624", "#00b894": "#00a888", "#b5b5b5": "#565656", "#8f8f8f": "#767676",
+    "#efefef": "#383838", "#ed847d": "#a12528", "#a12528": "#ed847d"}       # the middle and the red arm of DIVERGING
 
-AXIS_STYLE = {"gridcolor": GRID, "linecolor": AXIS, "zeroline": False, "automargin": True, "title": {"standoff": 8}}
+AXIS_STYLE = {"gridcolor": GRID, "linecolor": AXIS, "zeroline": False, "automargin": True,
+              "title": {"standoff": 8}}         # both axes of every chart
 TEMPLATE = go.layout.Template(layout={  # how every figure looks
     "font": {"family": "system-ui, -apple-system, 'Segoe UI', sans-serif", "size": 12, "color": INK_2},
     "paper_bgcolor": SURFACE, "plot_bgcolor": SURFACE, "xaxis": AXIS_STYLE, "yaxis": AXIS_STYLE, "bargap": 0.25,
@@ -205,7 +348,9 @@ def load_artifacts(model_dir: Path) -> dict:
 
 def rules(art: dict) -> dict:
     """All that decides what the page looks like: settings, code, and the files that were found, as they are."""
-    return {"config_hash": mc.config_hash(), "code_md5": build_dataset.code_md5(__file__, mm.__file__, ev.__file__),
+    modules = (mc, mm, tm, ev, clean_dataset, build_dataset)
+    return {"config_hash": mc.config_hash(),
+            "code_md5": build_dataset.code_md5(__file__, *(module.__file__ for module in modules)),
             "quick": art["quick"], "found": art["found"], "signatures": art["signatures"]}
 
 
@@ -224,10 +369,23 @@ def stored_hash(path: Path) -> str | None:
 
 
 def command(art: dict, script: str) -> str:
-    """The command that runs a script for these results, to tell the reader what is missing."""
-    options = ({"train_models.py": " --quick", "evaluate_models.py": " --quick"} if art["quick"]
-               else {"evaluate_models.py": " --final-test"})
-    return f"difficulty_model/{script}{options.get(script, '')}"
+    """The command that runs a script for these results, to tell the reader what is missing.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses quick, and candidates to see whether the test sets were opened.
+        script: The file name of the script.
+
+    Returns:
+        The path of the script with its options. For the final test it goes on to say what that does: it opens the
+        test sets, or, once they were opened for these candidates, works on from the stored predictions.
+    """
+    options = {"train_models.py": " --quick", "evaluate_models.py": " --quick"} if art["quick"] else {}
+    if script != "evaluate_models.py" or art["quick"]:
+        return f"difficulty_model/{script}{options.get(script, '')}"
+    scored = art["candidates"] is not None and ev.was_scored(art["candidates"])
+    return (f"difficulty_model/{script} --final-test " +
+            ("(which works on from the stored predictions)" if scored else
+             "(which opens the test sets, so run it only once the models are final)"))
 
 
 # ---------------------------------------------------------------- cells, tables, figures and sections
@@ -236,8 +394,10 @@ FORMATS = {  # format -> how a value is written
     "text": str,
     "count": "{:,.0f}".format,
     "share": "{:.1%}".format,
+    "percent": "{:.1f}%".format,        # a value that is in percent already
     "number": "{:.3f}".format,
     "score": "{:.4f}".format,
+    "p": lambda value: "under 0.001" if value < 0.001 else f"{value:.3f}",      # a p value
     "change": "{:+.4f}".format,
     "points": lambda value: f"{100 * value:+.1f} points",       # difference of two shares, in percentage points
     "seconds": "{:.1f} s".format,
@@ -255,7 +415,8 @@ def cell(value: object, kind: str = "text") -> dict:
     Returns:
         A dict with text (what is shown; a dash when there is no value) and sort (the plain value that the
         table is sorted by, or None). A ready cell may also have detail (a second, smaller line), model (the
-        model whose colour goes beside it) and status ("good" or "critical", for a mark beside it).
+        model whose colour goes beside it), status ("good", "warning" or "critical", for a mark beside it),
+        href (a page that the text links to) and links (more links after the text, each with text and href).
     """
     if isinstance(value, dict):
         return value
@@ -278,6 +439,19 @@ def interval_cell(value: float | None, interval: dict | None, kind: str) -> dict
     """
     ends = [cell((interval or {}).get(end), kind)["text"] for end in ("low", "high")]
     return cell(value, kind) | {"detail": "" if DASH in ends else " to ".join(ends)}
+
+
+def psi_cell(value: float | None) -> dict:
+    """Write a PSI for a table, with a mark: under 0.10 stable, over 0.25 shifted, some shift between them."""
+    if value is None or pd.isna(value):
+        return cell(None)
+    status, word = ("good", "stable") if value < 0.1 else ("critical", "shifted") if value > 0.25 else ("warning", "some shift")
+    return cell(value, "number") | {"status": status, "detail": word}
+
+
+def class_cell(k: int) -> dict:
+    """A cell that names a class. Classes sort from easy to expert."""
+    return {"text": mc.CLASS_NAMES[k].capitalize(), "sort": k}
 
 
 def make_table(title: str, how: str, columns: list[tuple[str, str, str]], records: list[dict], test_set: str | None = None,
@@ -321,6 +495,11 @@ def describe(fig: go.Figure, title: str, how: str, height: int, test_set: str | 
     return fig.update_layout(template=TEMPLATE, height=height, meta=texts, **layout)
 
 
+def color_steps(colors: tuple[str, ...]) -> list[list]:
+    """A plotly colour scale that goes evenly through these colours."""
+    return [[step / (len(colors) - 1), color] for step, color in enumerate(colors)]
+
+
 def panels(titles: list[str], rows: int = 1, **options: object) -> go.Figure:
     """An empty figure with one small chart per title, side by side in this many rows."""
     fig = make_subplots(rows=rows, cols=len(titles) // rows, subplot_titles=titles, **options)
@@ -337,7 +516,7 @@ def part(heading: str, *items: go.Figure | dict, text: str = "", points: list[st
 
     Args:
         heading: Its heading; may be empty.
-        *items: Its figures (describe), tables (make_table) and gaps (gap) in reading order.
+        *items: Its figures (describe), tables (make_table), gaps (gap) and choices (choice) in reading order.
         text: A paragraph below the heading.
         points: A numbered list below the text.
 
@@ -345,6 +524,40 @@ def part(heading: str, *items: go.Figure | dict, text: str = "", points: list[st
         A dict with heading, text, points and items, for make_section.
     """
     return {"heading": heading, "text": text, "points": points or [], "items": list(items)}
+
+
+def choice(label: str, options: dict[str, list]) -> dict:
+    """Let the reader look at one of several sets of figures and tables, such as one per candidate.
+
+    Args:
+        label: What is chosen, for the reader.
+        options: The figures, tables and gaps of each option, by its name. The page shows the first one, with
+            buttons for the others, or a list to pick from when there are more than MAX_TABS.
+
+    Returns:
+        A dict with choice (label) and options (a list of dicts with name and items), for part.
+    """
+    return {"choice": label, "options": [{"name": name, "items": items} for name, items in options.items()]}
+
+
+def all_items(items: list) -> list:
+    """The figures, tables and gaps among the items of a part, those inside a choice too, in reading order."""
+    return [found for item in items for found in (
+        all_items([inner for option in item["options"] for inner in option["items"]])
+        if isinstance(item, dict) and "options" in item else [item])]
+
+
+def for_both(build: object, art: dict) -> list:
+    """Make a figure or table once per test set.
+
+    Args:
+        build: A function that takes (art, test_set) and returns a figure or a table with that test_set.
+        art: The artifacts, handed on to build.
+
+    Returns:
+        What build made for "out" and for "in", in this order.
+    """
+    return [build(art, test_set) for test_set in TEST_SETS]
 
 
 def gap(art: dict, name: str, what: str) -> dict:
@@ -374,9 +587,10 @@ def make_section(number: int, intro: str, parts: list[dict], **extra: object) ->
         **extra: What only this section has (the summary: banners, cards, recommendation, caveats).
 
     Returns:
-        A dict with title, intro, parts, figures and tables (all those of the parts), and extra.
+        A dict with title, intro, parts, figures and tables (all those of the parts, whatever is chosen or
+        switched on), and extra.
     """
-    items = [item for step in parts for item in step["items"]]
+    items = all_items([item for step in parts for item in step["items"]])
     return {"title": SECTION_TITLES[number - 1], "intro": intro, "parts": parts,
             "figures": [item for item in items if isinstance(item, go.Figure)],
             "tables": [item for item in items if isinstance(item, dict) and "rows" in item]} | extra
@@ -411,6 +625,31 @@ def family_cell(art: dict, family: str) -> dict:
     """A cell that names a family, with the colour of the candidate it became, if it did."""
     chosen = {own: model for model, own in candidate_families(art).items()}
     return {"text": family_name(family), "sort": family, "model": chosen.get(family)}
+
+
+def block_text(block: str) -> str:
+    """A block of predictors for the reader: "B steepness bands"."""
+    return f"{block.removesuffix('_alone')} {BLOCK_NAMES[block]}"
+
+
+def scored_repeats(art: dict) -> tuple[int, ...]:
+    """The repeats of the folds the leaderboard is scored on. The learning curves are scored on the first of them."""
+    return mc.QUICK_REPEATS if art["quick"] else mc.FINAL_REPEATS
+
+
+def folds_text(art: dict, repeats: tuple[int, ...] | None = None) -> str:
+    """Say on which folds a development figure was scored.
+
+    Args:
+        art: The artifacts. Uses only quick.
+        repeats: The repeats of the folds it was scored on; None for those of the leaderboard.
+
+    Returns:
+        For example "mean of 10 folds, repeats 2 and 3".
+    """
+    repeats = repeats or scored_repeats(art)
+    folds = len(repeats) * (mc.N_FOLDS - 1 if art["quick"] else mc.N_FOLDS)     # a quick run holds one fold back as its test
+    return f"mean of {folds} folds, repeat{'s' if len(repeats) > 1 else ''} {' and '.join(map(str, repeats))}"
 
 
 # ---------------------------------------------------------------- section 1: summary
@@ -462,8 +701,8 @@ def recommendation(art: dict) -> str:
     """Say which candidate is recommended and why, with the numbers that decided it.
 
     Args:
-        art: The artifacts (load_artifacts). Needs candidates. Without development the numbers are left
-            out.
+        art: The artifacts (load_artifacts). Needs candidates. Uses quick, to name the folds. Without
+            development the numbers are left out.
 
     Returns:
         A few sentences of plain text.
@@ -475,12 +714,14 @@ def recommendation(art: dict) -> str:
             "take the simplest candidate whose RPS in cross-validation is within one standard error of the lowest.")
     if not board:
         return text
+    basis = (f" These are development figures (each a {folds_text(art)}), which are slightly optimistic; only the test results "
+             "say how good a model is.")
     best = min(families, key=lambda model: board[families[model]]["rps"])
     if best == chosen:
-        return f"{text} It has the lowest RPS of the three itself ({board[families[best]]['rps']:.4f})."
+        return f"{text} It has the lowest RPS of the three itself ({board[families[best]]['rps']:.4f}).{basis}"
     [pair] = [p for p in art["development"]["pair_diff"] if (p["a"], p["b"]) == (families[chosen], families[best])]
     return (f"{text} The lowest is that of {model_name(art, best)}, {board[families[best]]['rps']:.4f}; the recommended one is "
-            f"{pair['diff']:.4f} above it, with a standard error of {pair['se']:.4f}.")
+            f"{pair['diff']:.4f} above it, with a standard error of {pair['se']:.4f}.{basis}")
 
 
 def model_cards(art: dict) -> list[dict]:
@@ -542,7 +783,8 @@ def section_summary(art: dict) -> dict:
 
 # ---------------------------------------------------------------- section 2: data and target
 
-LABEL_COLUMNS = [(name.capitalize(), name, "count") for name in (*mc.CLASS_NAMES, "freeride", "unlabelled")]  # runs per label
+LABEL_COLUMNS = [(name.capitalize(), name, "count") for name in (*mc.CLASS_NAMES, "freeride", "unlabelled",
+                                                                 "unknown")]    # runs per label, as clean_dataset.py counts them
 
 
 def cleaning_part(art: dict) -> dict:
@@ -564,13 +806,15 @@ def cleaning_part(art: dict) -> dict:
     items = []
     aside = [step for step in funnel if step["action"] in ("drop", "score_only") and step["n"]]
     if aside:
-        fig = go.Figure(go.Bar(x=[step["n"] for step in aside], y=[f"{step['rule']} {step['what']}" for step in aside],
+        fig = go.Figure(go.Bar(x=[step["n"] for step in aside], y=[step["rule"] for step in aside],
                                orientation="h", marker={"color": COUNT, "cornerradius": 4}, width=0.6,
                                text=[f"{step['n']:,}" for step in aside], textposition="outside", cliponaxis=False,
-                               customdata=[actions[step["action"]] for step in aside],
-                               hovertemplate="%{y}<br>%{x:,} runs %{customdata}<extra></extra>"))
+                               customdata=[[step["what"], actions[step["action"]]] for step in aside],
+                               hovertemplate="%{y}: a run that is %{customdata[0]}<br>%{x:,} runs "
+                                             "%{customdata[1]}<extra></extra>"))
         items.append(describe(fig, "Runs set aside, by cleaning rule",
-                              "Each bar is the number of runs that one rule took out of the modeling rows.",
+                              "Each bar is the number of runs that one rule took out of the modeling rows. The table below says "
+                              "what each rule is about, and so does the bar when you point at it.",
                               90 + 30 * len(aside), margin={"t": 8, "r": 56}, xaxis={"title": {"text": "Runs"}},
                               yaxis={"autorange": "reversed", "showgrid": False}))
     items.append(make_table(
@@ -590,11 +834,24 @@ def cleaning_part(art: dict) -> dict:
     return part("From all runs to the modeling rows", *items, text=text)
 
 
+def development_runs(art: dict) -> pd.DataFrame:
+    """The rated runs of the development split, the only ones whose rating may be shown beside their terrain.
+
+    Args:
+        art: The artifacts, with model_data.
+
+    Returns:
+        Their rows. For a quick run this includes the runs it held back as its pretend test.
+    """
+    return art["model_data"].query("status == 'model' and split == 'dev'")
+
+
 def target_part(art: dict) -> dict:
     """Show how the ratings in OSM become the four classes.
 
     Args:
-        art: The artifacts (load_artifacts). Uses dataset (rows_by_raw_label).
+        art: The artifacts (load_artifacts). Uses dataset (rows_by_raw_label), and model_data for the steepness of
+            novice and easy runs, which is left out without it.
 
     Returns:
         A part (part) with one table: per value of piste:difficulty the class, the use and the number of its
@@ -612,13 +869,21 @@ def target_part(art: dict) -> dict:
                 "use": "fitting and testing" if on_scale else
                 "dropped" if label is None and raw != build_dataset.NO_LABEL else "prediction only"}
 
+    steepness = ""
+    if art["model_data"] is not None:
+        medians = development_runs(art).groupby("y6")["slope_p90_deg"].median()
+        steepness = " (median steepness, slope_p90_deg: " + " against ".join(
+            f"{medians[level]:.1f} degrees for {name} runs" for level, name in enumerate(mc.TARGET6_ORDER[:2]) if level in medians
+        ) + ", on the development runs)"
+
     return part("The target", make_table(
         "From OSM rating to class", "Each line is a value of piste:difficulty as mapped, and the class its runs get; \"Runs\" "
         "counts them before the cleaning.",
         [("Rating in OSM", "raw", "text"), ("Read as", "label", "text"), ("Class", "class", "text"), ("Used for", "use", "text"),
          ("Runs", "n", "count")], [row(raw, n) for raw, n in sorted(counts.items(), key=lambda item: -item[1])]),
-        text="The six ratings become four classes, because novice runs are as steep as easy ones and extreme runs are too few to "
-             "test on their own. In a list of ratings the hardest counts.")
+        text="The six ratings become four classes. Novice runs join the easy ones: they are gentler, but within the range of the "
+             f"easy runs{steepness}. Extreme runs join the expert ones, because they are too few to test on their own. In a list "
+             "of ratings the hardest counts.")
 
 
 def shares_chart(rows: list[dict]) -> go.Figure:
@@ -759,7 +1024,8 @@ def groups_part(art: dict) -> dict:
     counted = (f" All runs together form {facts['n_groups']:,} groups; the largest holds {facts['largest_share']:.1%} of them."
                if facts else "")
     text = ("A group is a resort with its neighbours: runs within 2 km of each other, or of one resort name within 25 km. Runs "
-            "of a group resemble each other, so a whole group is either fitted on or tested on." + counted)
+            "of a group resemble each other, so a whole group is either fitted on or tested on, but for the in-resort test, "
+            "which holds out single trails of groups that are otherwise fitted on." + counted)
     groups = None if art["model_data"] is None else group_table(art)
     items = ([gap(art, "model_data", "Size and place of the groups")] if groups is None
              else [group_size_chart(groups["n"]), group_map(groups)])
@@ -792,27 +1058,713 @@ def section_data(art: dict) -> dict:
                         [cleaning_part(art), target_part(art), splits_part(art), groups_part(art)])
 
 
-# ---------------------------------------------------------------- section 6: model development
+# ---------------------------------------------------------------- section 3: steepness bands
 
-def scored_repeats(art: dict) -> tuple[int, ...]:
-    """The repeats of the folds the leaderboard is scored on. The learning curves are scored on the first of them."""
-    return mc.QUICK_REPEATS if art["quick"] else mc.FINAL_REPEATS
-
-
-def folds_text(art: dict, repeats: tuple[int, ...] | None = None) -> str:
-    """Say on which folds a development figure was scored.
+def ablation_text(row: dict, block: str) -> str:
+    """Say in words what one row of the block ablation found.
 
     Args:
-        art: The artifacts. Uses only quick.
-        repeats: The repeats of the folds it was scored on; None for those of the leaderboard.
+        row: The row (development.json, block_ablation).
+        block: What was taken out or added, as the object of a sentence: "the bands".
 
     Returns:
-        For example "mean of 10 folds, repeats 2 and 3".
+        A sentence. A change within one standard error counts as no measurable difference.
     """
-    repeats = repeats or scored_repeats(art)
-    folds = len(repeats) * (mc.N_FOLDS - 1 if art["quick"] else mc.N_FOLDS)     # a quick run holds one fold back as its test
-    return f"mean of {folds} folds, repeat{'s' if len(repeats) > 1 else ''} {' and '.join(map(str, repeats))}"
+    change = f"changes the RPS by {row['diff']:+.4f} (standard error {row['se']:.4f})"
+    done, word = (f"Taking {block} out", "without") if row["change"] == "removed" else (f"Adding {block}", "with")
+    if abs(row["diff"]) <= row["se"]:
+        return f"{done} {change}: no measurable difference."
+    return f"{done} {change}: the model is {'less' if row['diff'] > 0 else 'more'} accurate {word} them."
 
+
+def band_records(art: dict) -> list[dict]:
+    """Sum up the sixteen steepness bands of the development runs of each class.
+
+    Args:
+        art: The artifacts, with model_data.
+
+    Returns:
+        One dict per band and class, in the order of BAND_COLUMNS and CLASS_NAMES: column, measured (what the slope is
+        that of), band, class (its number), n (runs), mean, and one figure per entry of SCORE_QUANTILES; all in percent of a
+        run's length.
+    """
+    runs = development_runs(art)
+    records = []
+    for (column, (measured, band)), (k, _) in itertools.product(BAND_COLUMNS.items(), enumerate(mc.CLASS_NAMES)):
+        values = runs.loc[runs["y"] == k, column]
+        records.append({"column": column, "measured": measured, "band": band, "class": k, "n": len(values), "mean": values.mean()}
+                       | dict(zip(SCORE_QUANTILES, values.quantile(list(SCORE_QUANTILES.values())))))
+    return records
+
+
+def bands_chart(records: list[dict], runs_text: str) -> go.Figure:
+    """Draw the spread of the sixteen bands by class, the slope of the ground above that along the run.
+
+    Args:
+        records: The bands (band_records).
+        runs_text: Which runs these are, for the reader.
+
+    Returns:
+        A figure with two charts of the same eight bands. A mark is a median, its line the middle half of the runs.
+    """
+    bands = list(dict.fromkeys(record["band"] for record in records))
+    kinds = list(dict.fromkeys(record["measured"] for record in records))
+    fig = panels(kinds, rows=len(kinds), shared_xaxes=True, vertical_spacing=0.1)
+    for (row, measured), (k, name) in itertools.product(enumerate(kinds, start=1), enumerate(mc.CLASS_NAMES)):
+        own = [record for record in records if record["measured"] == measured and record["class"] == k]
+        low, middle, high = (np.array([record[q] for record in own]) for q in ("25%", "Median", "75%"))
+        fig.add_trace(go.Scatter(
+            x=[bands.index(record["band"]) + 0.17 * (k - 1.5) for record in own], y=tidy(middle, 2), mode="markers",
+            cliponaxis=False, name=name.capitalize(), legendgroup=name, showlegend=row == 1,
+            marker={"color": CLASS_COLORS[k], "size": 9},
+            error_y={"type": "data", "array": tidy(high - middle, 2), "arrayminus": tidy(middle - low, 2),
+                     "color": CLASS_COLORS[k], "thickness": 2, "width": 0},
+            customdata=[[record["band"], round(float(a), 1), round(float(b), 1)] for record, a, b in zip(own, low, high)],
+            hovertemplate="%{customdata[0]} degrees: median %{y:.1f}%<br>middle half %{customdata[1]}% to %{customdata[2]}%"
+                          "<extra>" + name.capitalize() + "</extra>"), row=row, col=1)
+    fig.update_xaxes(tickvals=list(range(len(bands))), ticktext=[f"{band}°" for band in bands], showgrid=False)
+    fig.update_yaxes(title_text="Share of the length", ticksuffix="%", rangemode="tozero")
+    return describe(fig, "Steepness bands by rating", "A mark is the median share of a run's length in the band, and its line "
+                    f"holds the middle half of the {runs_text} with that rating. Where the four marks of a band rise from easy "
+                    "to expert, the band tells the ratings apart.", 560, margin={"t": 72})
+
+
+def bands_part(art: dict) -> dict:
+    """Show how much of a run lies in each steepness band, by rating.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses model_data, of which only the development runs are looked at, and quick.
+
+    Returns:
+        A part (part) with a chart and a table of the sixteen bands. Only a gap without model_data.
+    """
+    heading = "How steep the runs of each rating are"
+    if art["model_data"] is None:
+        return part(heading, gap(art, "model_data", "The steepness bands by rating"))
+    records, runs_text = band_records(art), "development runs"
+    rows = [record | {"class": class_cell(record["class"])} for record in records]
+    return part(
+        heading, bands_chart(records, runs_text),
+        make_table("Steepness bands in numbers", f"Share of the length of the {runs_text} in each band, by rating; half of the "
+                   "runs lie between the 25% and the 75% column.",
+                   [("Measured on", "measured", "text"), ("Band, degrees", "band", "text"), ("Rating", "class", "text"),
+                    ("Runs", "n", "count"), ("Mean", "mean", "percent"),
+                    *((name, name, "percent") for name in SCORE_QUANTILES)], rows),
+        text="The slope of the ground is that of the hillside under the run; the slope along the run is what the skier goes "
+             "down, which is less where a run crosses a hillside. A run of 200 m with 50 m at 20 to 30 degrees has 25% in that "
+             "band. Test runs are left out: their ratings are shown only as test results."
+             + (" A quick run counts the runs it held back as its pretend test here too." if art["quick"] else ""))
+
+
+def band_facts(art: dict) -> list[dict]:
+    """Put together what each band says about the rating on its own, and which older figure it repeats.
+
+    Args:
+        art: The artifacts, with variable_analysis. Uses correlation.
+
+    Returns:
+        One dict per entry of BAND_COLUMNS: measured, band, ar and iv_mean, and closest and rho: the predictor of block A it
+        correlates with most, up or down, and how strongly (both None without correlation).
+    """
+    facts = art["variable_analysis"].set_index("variable")
+    matrix = None if art["correlation"] is None else correlation_matrix(art)
+    rows = []
+    for column, (measured, band) in BAND_COLUMNS.items():
+        near = None if matrix is None else matrix.loc[column, mc.BLOCKS["A"]].dropna()
+        closest = None if near is None or near.empty else near.abs().idxmax()
+        rows.append({"measured": measured, "band": band, "ar": facts.loc[column, "ar"], "iv_mean": facts.loc[column, "iv_mean"],
+                     "closest": closest, "rho": None if closest is None else near[closest]})
+    return rows
+
+
+def band_strength_chart(rows: list[dict], best: tuple[str, float]) -> go.Figure:
+    """Draw how well each band ranks the runs on its own, beside the best figure of the older slope summary.
+
+    Args:
+        rows: The bands (band_facts).
+        best: Name and accuracy ratio, without its sign, of the strongest predictor of block A.
+
+    Returns:
+        A figure with two marks per band, one for the ground and one for the slope along the run, and a line for best.
+    """
+    fig, bands = go.Figure(), list(dict.fromkeys(row["band"] for row in rows))
+    for measured, color, symbol in zip(dict.fromkeys(row["measured"] for row in rows), (INK_2, ACCENT), ("circle", "diamond")):
+        own = [row for row in rows if row["measured"] == measured]
+        fig.add_trace(go.Scatter(
+            x=tidy(row["ar"] for row in own), y=[f"{row['band']}°" for row in own], mode="markers", name=measured,
+            marker={"color": color, "symbol": symbol, "size": 11, "line": {"color": SURFACE, "width": 1}},
+            hovertemplate="%{y}: accuracy ratio %{x:.3f}<extra>" + measured + "</extra>"))
+    fig.add_trace(go.Scatter(x=tidy([best[1]] * len(bands)), y=[f"{band}°" for band in bands], mode="lines",
+                             name=f"{best[0]}, for comparison", line={"color": INK_2, "width": 1.5, "dash": "dash"},
+                             hovertemplate=f"{best[0]}: accuracy ratio {best[1]:.3f}<extra></extra>"))
+    return describe(fig, "The sixteen columns one by one", "Further right, the band alone ranks the runs better; below 0, more "
+                    "of the band means an easier run. The dashed line is the best figure of the slope summary the pipeline had "
+                    "before.",
+                    400, margin={"t": 56}, xaxis={"title": {"text": "Accuracy ratio of the column alone"}},
+                    yaxis={"autorange": "reversed", "showgrid": False})
+
+
+def bands_worth_part(art: dict) -> dict:
+    """Show what the bands say on their own, and what they add to the slope summary the pipeline had before.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses variable_analysis and correlation (the bands one by one) and development
+            (block_ablation, rows B and B_alone); what a missing one would show is a gap or left out. Uses quick to name
+            the folds.
+
+    Returns:
+        A part (part) with a chart and a table of the bands one by one, and a table of the two trials.
+    """
+    items, sentences = [], []
+    if art["variable_analysis"] is None:
+        items.append(gap(art, "variable_analysis", "The bands one by one"))
+    else:
+        rows, facts = band_facts(art), art["variable_analysis"].set_index("variable")["ar"]
+        older = facts[mc.BLOCKS["A"]].abs()
+        best, strongest = (older.idxmax(), older.max()), max(rows, key=lambda row: abs(row["ar"]))
+        sentences.append(f"One by one the bands say a lot: the strongest ({strongest['measured'].lower()}, {strongest['band']} "
+                         f"degrees) has an accuracy ratio of {strongest['ar']:.3f} on its own, beside {best[1]:.3f} for "
+                         f"{best[0]}. But they overlap with the slope summary, which tells the models much of the same.")
+        items += [band_strength_chart(rows, best), make_table(
+            "The sixteen columns one by one in numbers", "What each band says about the rating on its own (all development "
+            "runs), and the figure of the older slope summary it is most alike; near 1 or -1 the two say the same.",
+            [("Measured on", "measured", "text"), ("Band, degrees", "band", "text"), ("Accuracy ratio", "ar", "number"),
+             ("Information value, mean", "iv_mean", "number"), ("Closest slope summary", "closest", "text"),
+             ("Correlation with it", "rho", "number")], rows)]
+        if art["correlation"] is None:
+            items.append(gap(art, "correlation", "What the bands are most alike"))
+    ablation = (art["development"] or {}).get("block_ablation", [])
+    tried = {row["block"]: row for row in ablation if row["block"] in ("B", "B_alone")}
+    if not tried:
+        items.append(gap(art, "development", "What the models lose without the bands"))
+    else:
+        names = {"B": "List for tree models before pruning, without its bands",
+                 "B_alone": "Slope summary alone, with all bands added"}
+        items.append(make_table(
+            "With and without the bands", f"RPS of XGBoost before and after the change, lower is better; each number is a "
+            f"{folds_text(art, (1,))}. A change within one standard error is no measurable difference.",
+            [("Trial", "name", "text"), ("Predictors changed", "n_columns", "count"), ("RPS before", "rps_before", "score"),
+             ("RPS after", "rps", "score"), ("Change in RPS", "diff", "change"), ("Standard error", "se", "score")],
+            [row | {"name": names[block]} for block, row in tried.items()]))
+        sentences.append(
+            "What they add beside other measures of steepness was tried twice; a lower RPS is better. The first trial starts "
+            f"from the list for tree models before pruning, which held {tried['B']['n_columns']} of the {len(mc.BLOCKS['B'])} "
+            f"band predictors (the sixteen columns and shares made from them). {ablation_text(tried['B'], 'the bands')} The "
+            f"second trial starts from the slope summary alone. {ablation_text(tried['B_alone'], 'all the bands')}")
+    sentences.append("Whatever they add to the models, the bands describe a run in words a skier understands: how much of it is "
+                     "how steep.")
+    return part("What the bands add", *items, text=" ".join(sentences))
+
+
+def section_bands(art: dict) -> dict:
+    """Section 3: the steepness bands that were added to the pipeline, and what they are worth to the models.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses model_data, variable_analysis, correlation and development.
+
+    Returns:
+        A section (make_section) with the parts of bands_part and bands_worth_part.
+    """
+    return make_section(3, "For every run the pipeline measures which share of its length lies in each band of steepness: 10 to "
+                           "20 degrees, 20 to 30 and so on, and over 20, 30 and 40 degrees. It does so twice, for the slope of "
+                           "the ground and for the slope along the run, which makes sixteen columns.",
+                        [bands_part(art), bands_worth_part(art)])
+
+
+# ---------------------------------------------------------------- section 4: variable analysis
+
+def correlation_matrix(art: dict) -> pd.DataFrame:
+    """The correlations of correlation.csv with the names of the predictors on both sides."""
+    table = art["correlation"]
+    return table.set_index(table.columns[0]).rename_axis(None)
+
+
+def funnel_counts(log_rows: pd.DataFrame) -> list[dict]:
+    """Count how many predictors each list has left after every stage of the selection.
+
+    Args:
+        log_rows: The table of selection_log.csv.
+
+    Returns:
+        One dict per stage in the order they were done: stage (a key of STAGES) and the number of predictors left in linear,
+        linear_full and tree. The rows of list "both" count for all three. Those of "linear" count for both linear lists,
+        but for backward elimination, which shortens only that of F1. The stage for curves drops nothing and is left out.
+    """
+    left, rows = dict.fromkeys(mc.FAMILY_LISTS.values(), 0), []
+    for stage in STAGES:
+        own = log_rows[log_rows["stage"] == stage]
+        if own.empty:
+            continue
+        for name in left:
+            rows_of_list = own[own["list"].isin(["both", name if stage == tm.BACKWARD else name.removesuffix("_full")])]
+            joins = stage in ("allowlist", "block join")        # where the predictors of a list come from
+            decided = rows_of_list["decision"].value_counts()
+            left[name] += decided.get("kept", 0) if joins else -decided.get("dropped", 0)
+        rows.append({"stage": stage} | {name: int(n) for name, n in left.items()})
+    return rows
+
+
+def funnel_chart(rows: list[dict]) -> go.Figure:
+    """Draw how the lists of predictors became shorter.
+
+    Args:
+        rows: One dict per stage: label (its name) and the number of predictors left in each list (funnel_counts).
+
+    Returns:
+        A figure with one small chart per list and one bar per stage.
+    """
+    names = list(dict.fromkeys(mc.FAMILY_LISTS.values()))
+    fig = panels([LIST_NAMES[name].capitalize() for name in names], shared_yaxes=True, horizontal_spacing=0.04)
+    for column, name in enumerate(names, start=1):
+        fig.add_trace(go.Bar(x=[row[name] for row in rows], y=[row["label"] for row in rows], orientation="h", showlegend=False,
+                             marker={"color": COUNT, "cornerradius": 4}, width=0.6, text=[f"{row[name]}" for row in rows],
+                             textposition="outside", cliponaxis=False, hovertemplate="%{y}: %{x} left<extra></extra>"),
+                      row=1, col=column)
+    fig.update_yaxes(autorange="reversed", showgrid=False)
+    fig.update_xaxes(range=[0, 1.15 * max(row[name] for row in rows for name in names)])
+    return describe(fig, "Selection of the predictors", "Each bar is the number of predictors left after a stage, "
+                    "from top to bottom.", 110 + 30 * len(rows))
+
+
+def funnel_part(art: dict) -> dict:
+    """Show how the candidate predictors became the lists of the models.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses selection_log and feature_spec (the finished lists).
+
+    Returns:
+        A part (part) with what each stage does, a chart and a table of the predictors left. Gaps for what is missing.
+    """
+    heading = "From all candidates to the finished lists"
+    if art["selection_log"] is None:
+        return part(heading, gap(art, "selection_log", "The selection of the predictors"))
+    counted = funnel_counts(art["selection_log"])
+    rows = [row | {"label": STAGES[row["stage"]][0]} for row in counted]
+    items = [funnel_chart(rows)]
+    if art["feature_spec"] is None:
+        items.append(gap(art, "feature_spec", "The finished lists"))
+    else:
+        rows.append({"label": "Finished lists"} | {name: len(entry["columns"]) for name, entry in art["feature_spec"].items()})
+    names = dict.fromkeys(mc.FAMILY_LISTS.values())
+    items.append(make_table(
+        "Predictors left after each stage", "From top to bottom the lists get shorter; the last line is what the models use.",
+        [("Stage", "label", "text"), *((LIST_NAMES[name].capitalize(), name, "count") for name in names)],
+        rows))
+    return part(heading, *items, text="Each list was made step by step, on development runs only.",
+                points=[f"{STAGES[row['stage']][0]}: {STAGES[row['stage']][1]}" for row in counted])
+
+
+def decision_cell(row: dict, name: str) -> dict:
+    """Say in one cell whether a predictor is in a list, and if not, why.
+
+    Args:
+        row: A row of variable_analysis.csv.
+        name: The list: "linear", "linear_full" or "tree".
+
+    Returns:
+        A cell (cell): "kept", or "dropped" with the reason of the log.
+    """
+    decision, reason = row[f"decision_{name}"], row[f"reason_{name}"]
+    text = decision if decision == "kept" or pd.isna(reason) else f"{decision}, {reason}"
+    return {"text": text, "sort": text}
+
+
+def master_part(art: dict) -> dict:
+    """List every candidate predictor with all that was found out about it.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses variable_analysis.
+
+    Returns:
+        A part (part) with one table, a line per predictor of the allowlist. Only a gap without variable_analysis.
+    """
+    heading = "Every candidate predictor"
+    if art["variable_analysis"] is None:
+        return part(heading, gap(art, "variable_analysis", "The table of all candidate predictors"))
+    records = [row | {
+        "direction": DIRECTIONS.get(row["direction"]), "expected": DIRECTIONS[row["expected_sign"]],
+        **{f"list_{name}": decision_cell(row, name) for name in ("linear", "linear_full", "tree")}}
+        for row in art["variable_analysis"].to_dict("records")]
+    return part(heading, make_table(
+        "All candidate predictors", "One line per predictor, measured on all development runs. Click a heading to sort. The "
+        "direction says whether more of it means a harder or an easier run; the last three columns say whether each list of "
+        "predictors kept it, and why not.",
+        [("Predictor", "variable", "text"), ("Block", "block", "text"), ("Missing", "missing_pct", "percent"),
+         *((f"Information value, {name.lower()}", f"iv_{k}", "number") for k, name in enumerate(THRESHOLDS, start=1)),
+         ("Information value, mean", "iv_mean", "number"), ("Accuracy ratio", "ar", "number"), ("Monotone", "monotone", "yes_no"),
+         ("Direction", "direction", "text"), ("Expected direction", "expected", "text"),
+         ("Cluster, tree list", "cluster_tree", "count"), ("Cluster, linear lists", "cluster_linear", "count"),
+         ("VIF", "vif", "number"), ("List for F1", "list_linear", "text"), ("List for F2", "list_linear_full", "text"),
+         ("List for tree models", "list_tree", "text")], records),
+        text="Information value: how much a predictor says about the answer to one yes/no question; under "
+             f"{mc.MIN_IV:g} is next to nothing. Accuracy ratio: how well it ranks the runs on its own, from -1 to 1. Monotone: "
+             "the mean rating rises or falls all the way along it. Predictors of one cluster say nearly the same, and one of "
+             f"them is kept. VIF: how well the others can stand in for it; linear models keep it under {mc.VIF_LIMIT:g}. Names "
+             "end in their unit: _pct percent, _deg degrees, _m metres. Blocks: "
+             + ", ".join(block_text(block) for block in mc.BLOCKS if block not in mc.DIAGNOSTIC_BLOCKS) + ".")
+
+
+def bins_chart(variable: str, rows: list[dict]) -> go.Figure:
+    """Draw how the ratings change along one predictor.
+
+    Args:
+        variable: Its name.
+        rows: Its bins in order: bin (the range or value), share (of the runs), mean_y and share_0 to share_3.
+
+    Returns:
+        A figure with the mix of ratings in each bin above the mean rated class of the bin.
+    """
+    bins = [row["bin"] for row in rows]
+    shares = [f"{row['share']:.1%} of the runs" for row in rows]
+    fig = panels(["Mix of the ratings", "Mean rated class, 0 easy to 3 expert"], rows=2, shared_xaxes=True, vertical_spacing=0.12,
+                 row_heights=[0.6, 0.4])
+    for k, name in enumerate(mc.CLASS_NAMES):
+        fig.add_trace(go.Bar(x=bins, y=tidy(row[f"share_{k}"] for row in rows), name=name.capitalize(),
+                             marker={"color": CLASS_COLORS[k], "line": {"color": SURFACE, "width": 1}}, customdata=shares,
+                             hovertemplate="%{x} (%{customdata})<br>%{y:.1%} rated " + name + "<extra></extra>"), row=1, col=1)
+    fig.add_trace(go.Scatter(x=bins, y=tidy((row["mean_y"] for row in rows), 3), mode="lines+markers", showlegend=False,
+                             cliponaxis=False, line={"color": INK_2, "width": 2}, marker={"color": INK_2, "size": 8},
+                             customdata=shares,
+                             hovertemplate="%{x} (%{customdata})<br>mean rated class %{y:.2f}<extra></extra>"), row=2, col=1)
+    fig.update_xaxes(type="category", showgrid=False)
+    fig.update_yaxes(tickformat=".0%", range=[0, 1], row=1)
+    fig.update_yaxes(rangemode="tozero", row=2)
+    return describe(fig, f"{variable}: mix of the ratings and mean rated class", "From left to right the predictor grows, in "
+                    "steps of about equally many development runs. A useful predictor changes the mix from step to step; a line "
+                    "that goes up or down all the way is monotone.", 460, barmode="stack", bargap=0.1, margin={"t": 72})
+
+
+def drill_down_part(art: dict) -> dict:
+    """Let the reader look at one predictor at a time.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses binning_base (the bins as they were cut, for the chart) and binning (those
+            pooled to a few steps, for the table; for the chart too without binning_base). Uses variable_analysis to put
+            the strongest predictors first.
+
+    Returns:
+        A part (part) with a choice of predictors, each with a chart and a table. Gaps for what is missing.
+    """
+    heading = "One predictor at a time"
+    fine, pooled = art["binning_base"], art["binning"]
+    gaps = [gap(art, name, what) for name, what in (
+        ("binning_base", "The fine steps of each predictor" + ("" if pooled is None else ", so the charts show the pooled ones")),
+        ("binning", "The pooled steps of each predictor")) if art[name] is None]
+    if fine is None and pooled is None:
+        return part(heading, *gaps)
+    names = list(fine or pooled)
+    blocks = {name: block for block, columns in mc.BLOCKS.items() for name in columns}
+    if art["variable_analysis"] is not None:
+        strength = art["variable_analysis"].set_index("variable")["iv_mean"]
+        names = sorted(names, key=lambda name: -strength.get(name, 0))
+    options = {}
+    for name in names:
+        rows, table_rows = (fine or pooled)[name], (pooled or fine)[name]
+        options[f"{name} ({BLOCK_NAMES[blocks[name]]})"] = [
+            *([bins_chart(name, rows)] if rows else []),
+            make_table(f"{name}: the same in pooled steps", "The steps are joined until the mean rated class goes one way, as "
+                       "far as it does. Weight of evidence: above 0, runs in this range are more often on the harder side of the "
+                       "question than runs are on average.",
+                       [("Pooled range", "bin", "text"), ("Share of the runs", "share", "share"),
+                        ("Mean rated class", "mean_y", "number"),
+                        *((f"Rated {label}", f"share_{k}", "share") for k, label in enumerate(mc.CLASS_NAMES)),
+                        *((f"Weight of evidence, {label.lower()}", f"woe_{k}", "number")
+                          for k, label in enumerate(THRESHOLDS, start=1))], table_rows)]
+    return part(heading, *gaps, choice("Predictor", options), text="Pick a predictor to see how the ratings change with it"
+                + (", the strongest first." if art["variable_analysis"] is not None else "."))
+
+
+def correlation_chart(matrix: pd.DataFrame) -> go.Figure:
+    """Draw how alike the numeric predictors are, with those that go together side by side.
+
+    Args:
+        matrix: The correlations (correlation_matrix).
+
+    Returns:
+        A square heatmap from -1 to 1. Its order comes from average linkage on 1 less the size of the correlation. A cell
+        is empty where a predictor has the same value for all runs.
+    """
+    distance = 1 - matrix.abs().fillna(0).to_numpy()
+    np.fill_diagonal(distance, 0)
+    order = leaves_list(linkage(squareform(distance, checks=False), method="average", optimal_ordering=True))
+    names = matrix.index[order].tolist()
+    fig = go.Figure(go.Heatmap(
+        z=[tidy(row, 2) for row in matrix.to_numpy()[np.ix_(order, order)]], x=names, y=names, zmin=-1, zmax=1,
+        colorscale=color_steps(DIVERGING), colorbar={"title": {"text": "Correlation"}, "thickness": 12, "outlinewidth": 0},
+        hovertemplate="%{y}<br>%{x}<br>correlation %{z:.2f}<extra></extra>"))
+    return describe(fig, "Correlation between the numeric predictors", "Red: two predictors rise and fall together; blue: "
+                    "one rises where the other falls; grey: they have little to do with each other. Red squares along the "
+                    "diagonal are groups of predictors that say nearly the same. A cell is empty where one of the two never "
+                    "changes. Drag a rectangle to look closer.",
+                    max(420, 11 * len(names) + 160), margin={"t": 8},
+                    xaxis={"showgrid": False, "tickfont": {"size": 9}, "tickangle": 90, "dtick": 1},
+                    yaxis={"showgrid": False, "tickfont": {"size": 9}, "autorange": "reversed", "dtick": 1})
+
+
+def correlation_part(art: dict) -> dict:
+    """Show which predictors say the same.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses correlation.
+
+    Returns:
+        A part (part) with a heatmap and a table of the TOP_PAIRS most alike pairs. Only a gap without correlation.
+    """
+    heading = "Predictors that say the same"
+    if art["correlation"] is None:
+        return part(heading, gap(art, "correlation", "The correlation between the predictors"))
+    matrix = correlation_matrix(art)
+    values, (first, second) = matrix.to_numpy(), np.triu_indices(len(matrix), k=1)
+    pairs = pd.DataFrame({"a": matrix.index[first], "b": matrix.index[second], "rho": values[first, second]}).dropna()
+    pairs = pairs.sort_values("rho", key=np.abs, ascending=False, kind="stable")
+    twins = matrix.loc["p90_grade_pct", "along_p90_deg"]
+    return part(
+        heading, correlation_chart(matrix),
+        make_table("Closest pairs", f"The {TOP_PAIRS} pairs of predictors that are most alike; near 1 they say the same, near -1 "
+                   "the opposite.", [("Predictor", "a", "text"), ("Goes with", "b", "text"), ("Correlation", "rho", "number")],
+                   pairs.head(TOP_PAIRS).to_dict("records")),
+        text=f"Of predictors that correlate at {mc.TREE_CLUSTER_RHO:g} or more, tree models keep one; for linear models "
+             f"{mc.LINEAR_CLUSTER_RHO:g} is enough. Which one is kept is often close to a coin toss: p90_grade_pct and "
+             f"along_p90_deg, with a correlation of {cell(twins, 'number')['text']}, are two measures of the same thing. "
+             "Whichever of them leads a list, read it as steepness along the run.")
+
+
+def ablation_gain(row: dict) -> float:
+    """By how much a block lowers the RPS, whether it was taken out or added; under 0, the model is better without it."""
+    return row["diff"] if row["change"] == "removed" else -row["diff"]
+
+
+def ablation_chart(rows: list[dict], folds: str) -> go.Figure:
+    """Draw what each block of predictors is worth.
+
+    Args:
+        rows: The rows of block_ablation in development.json.
+        folds: The folds they were scored on (folds_text).
+
+    Returns:
+        A figure with one mark per block, in one colour for those taken out of the list and in another for those added.
+    """
+    fig = go.Figure()
+    for change, name, color, symbol in (("removed", "Taken out of the list", INK_2, "circle"),
+                                        ("added", "Added to the list", ACCENT, "diamond")):
+        own = [row for row in rows if row["change"] == change]
+        fig.add_trace(go.Scatter(
+            x=tidy((ablation_gain(row) for row in own), 5), y=[block_text(row["block"]) for row in own], mode="markers",
+            name=name,
+            marker={"color": color, "symbol": symbol, "size": 11},
+            error_x={"type": "data", "array": tidy((row["se"] for row in own), 5), "color": color, "thickness": 1.5, "width": 0},
+            customdata=tidy((row["se"] for row in own), 5),
+            hovertemplate="%{y}<br>gain in RPS %{x:.4f}, standard error %{customdata:.4f}<extra></extra>"))
+    fig.update_yaxes(categoryorder="array", categoryarray=[block_text(row["block"]) for row in rows])
+    return describe(fig, f"What each block is worth to XGBoost, {folds}", "Right of 0, the model is better with the block; the "
+                    "line is one standard error to each side. A mark whose line reaches 0 shows no measurable difference.",
+                    120 + 30 * len(rows), margin={"t": 56},
+                    xaxis={"title": {"text": "Gain in RPS from the block"}, "zeroline": True, "zerolinecolor": INK_2,
+                           "zerolinewidth": 1}, yaxis={"autorange": "reversed", "showgrid": False})
+
+
+def ablation_part(art: dict) -> dict:
+    """Show what each block of predictors is worth, and what comes with the local context.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses development (block_ablation), and quick to name the folds.
+
+    Returns:
+        A part (part) with a chart and a table, a line per block. Only a gap without development or without these rows.
+    """
+    heading, rows = "What each block of predictors is worth", (art["development"] or {}).get("block_ablation")
+    if not rows:
+        return part(heading, gap(art, "development", "The worth of each block"))
+    folds = folds_text(art, (1,))
+    records = [row | {"name": block_text(row["block"]), "gain": ablation_gain(row), "clear": abs(row["diff"]) > row["se"],
+                      "what": "taken out" if row["change"] == "removed" else "added",
+                      "joins": row["joins"] if row["block"] in mc.OPTIONAL_BLOCKS else None} for row in rows]
+    return part(
+        heading, ablation_chart(rows, folds),
+        make_table("Blocks of predictors", "RPS of XGBoost before and after a block is taken out or added; each number is a "
+                   f"{folds}. The gain is how much lower the RPS is with the block.",
+                   [("Block", "name", "text"), ("Trial", "what", "text"), ("Predictors changed", "n_columns", "count"),
+                    ("RPS before", "rps_before", "score"), ("RPS after", "rps", "score"), ("Gain in RPS", "gain", "change"),
+                    ("Standard error", "se", "score"), ("More than one standard error", "clear", "yes_no"),
+                    ("Joined the lists", "joins", "yes_no")], records),
+        text="All trials but the last start from the list for tree models as it was before F and G could join and before "
+             "pruning; the last one starts from the slope summary alone. A block that hardly matters here can still say a lot on "
+             "its own, because the blocks repeat each other. OSM tags "
+             "(F) and local context (G) join the lists only if they lower the RPS by more than one standard error. Geography and "
+             "words in the name are measured for information and never used.",
+        points=["Local context compares a run with the other runs of its resort. The whole resort must be mapped first, a "
+                f"prediction can change when runs are added to it, and groups of fewer than {mc.MIN_GROUP_RUNS} runs get no "
+                "values at all (ctx_missing marks them).",
+                f"Four of these predictors ({', '.join(GROUP_CONSTANTS)}) are the same for every run of a resort. A model can "
+                "use them to recognise a resort it has seen, which helps only there. That is part of its advantage on in-resort "
+                "runs.",
+                "The tags for glades (gladed) and grooming (grooming_cat) come from mappers. A run without the tag counts as not "
+                "gladed or as untagged, so a prediction can change when a mapper adds one."])
+
+
+def survival_table(art: dict) -> dict:
+    """List in how many folds each predictor would be chosen again.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs development (selection_stability); uses feature_spec for the finished lists.
+
+    Returns:
+        A table (make_table) with one line per candidate predictor, the most steadily chosen first.
+    """
+    spec = art["feature_spec"]
+    lists = {} if spec is None else {f"in_{name}": spec[name]["columns"] for name in ("tree", "linear_full", "linear")}
+    records = [row | {name: row["variable"] in columns for name, columns in lists.items()}
+               for row in art["development"]["selection_stability"]]
+    return make_table(
+        "How often each predictor is chosen", "The choice made again on the training runs of each fold of repeat 1: a predictor "
+        "that is chosen in every fold does not depend on which resorts are looked at.",
+        [("Predictor", "variable", "text"), ("Tree list, folds", "tree_folds", "count"),
+         ("Full linear list, folds", "linear_full_folds", "count"), ("Of folds", "n_folds", "count"),
+         *((f"In the {LIST_NAMES[name.removeprefix('in_')]}", name, "yes_no") for name in lists)],
+        sorted(records, key=lambda row: -(row["tree_folds"] + row["linear_full_folds"])))
+
+
+def sign_table(art: dict) -> dict:
+    """List the coefficients of F1 in each fold.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs development (coefficient_stability).
+
+    Returns:
+        A table (make_table) with one line per column of the design matrix of F1, and one column per fold.
+    """
+    rows = art["development"]["coefficient_stability"]
+    folds = list(dict.fromkeys(key for row in rows for key in row if key.startswith("coef_fold_")))
+
+    def steady(row: dict) -> bool:
+        """Whether the coefficient has the same sign in all folds."""
+        return row["positive_folds"] in (0, row["n_folds"])
+
+    return make_table(
+        "Coefficients of F1 fold by fold", "One line per column of the ordered logit, fitted on the training runs of each fold "
+        "of repeat 1. A sign that changes from fold to fold can't be trusted. The columns of one curve (_sp_) belong together, "
+        "and their signs mean nothing.",
+        [("Column", "column", "text"), ("Predictor", "variable", "text"), ("Expected direction", "expected", "text"),
+         *((f"Fold {key.removeprefix('coef_fold_')}", key, "number") for key in folds), ("Mean", "coef_mean", "number"),
+         ("Spread", "coef_sd", "number"), ("Folds with a plus", "positive_folds", "count"), ("Of folds", "n_folds", "count"),
+         ("Same sign in all", "steady", "yes_no")],
+        [row | {"expected": DIRECTIONS[row["expected_sign"]], "steady": steady(row)} for row in rows])
+
+
+def selection_stability_part(art: dict) -> dict:
+    """Show whether other runs would have led to the same predictors and signs.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses development (selection_stability and coefficient_stability) and feature_spec.
+
+    Returns:
+        A part (part) with one table of the predictors and one of the coefficients. Only a gap without development.
+    """
+    heading = "Would other runs give the same predictors?"
+    if art["development"] is None:
+        return part(heading, gap(art, "development", "The stability of the choice"))
+    return part(heading, survival_table(art), sign_table(art),
+                text="The folds repeat the choice up to the block join, so the counts are about the lists before tree pruning "
+                     "and backward elimination. A predictor with every fold need not be in a finished list, because those last "
+                     "two stages may have dropped it.")
+
+
+def section_variables(art: dict) -> dict:
+    """Section 4: what each candidate predictor says about the rating, and how the lists of the models were chosen.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses selection_log, feature_spec, variable_analysis, binning, binning_base,
+            correlation and development.
+
+    Returns:
+        A section (make_section) with the parts of funnel_part, master_part, drill_down_part, correlation_part, ablation_part
+        and selection_stability_part.
+    """
+    return make_section(4, "What each candidate predictor says about the rating on its own, which of them repeat each other, and "
+                           "which ended up in the models. Everything here was measured on development runs.",
+                        [funnel_part(art), master_part(art), drill_down_part(art), correlation_part(art), ablation_part(art),
+                         selection_stability_part(art)])
+
+
+# ---------------------------------------------------------------- section 5: transformation and normalization
+
+def why_text(variable: str, entry: dict, facts: pd.Series | None) -> str:
+    """Say why a predictor is prepared as it is for a linear model.
+
+    Args:
+        variable: Its name.
+        entry: Its list in feature_spec.json.
+        facts: Its row of variable_analysis.csv, for the figures behind the reason; None without them.
+
+    Returns:
+        The reasons, separated by semicolons.
+    """
+    def figure(name: str, words: str) -> str:
+        """A figure of the predictor in a sentence, or nothing when it is not known."""
+        return "" if facts is None or pd.isna(facts[name]) else words.format(facts[name])
+
+    if variable in entry["categorical"]:
+        return "it is a text, so each value gets a column of its own"
+    if variable in entry["indicator"]:
+        return "nearly all runs have 0" + figure("zero_pct", " ({:.0f}% of them)") + ", so only whether it is above 0 counts"
+    reasons = []
+    if variable in entry["log"]:
+        reasons.append("it is skewed" + figure("skew", " (skewness {:.1f})") + ", and the logarithm pulls the long tail in")
+    if variable in entry["share"]:
+        reasons.append("it is a percentage, brought to 0 to 1")
+    if variable in entry["spline"]:
+        reasons.append("the rating does not follow it along a straight line, and a curve lowers the RPS")
+    return "; ".join([*reasons, "a few extreme values would pull the whole line"])
+
+
+def section_transforms(art: dict) -> dict:
+    """Section 5: how the predictors are prepared for the models that need it.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses development (transforms), feature_spec and variable_analysis (the reasons).
+
+    Returns:
+        A section (make_section) with the steps, and a choice of the three lists with one table each. Gaps for what is
+        missing.
+    """
+    intro = ("Linear models and the neural network need predictors of similar size without wild values; tree models do not. "
+             "Every figure used for this was learned on development runs.")
+    low, high = mc.CLIP_PERCENTILES
+    points = [f"Extreme values are capped at the {low:g} and {high:g} percentiles of the development runs.",
+              "Gaps are filled with the median.",
+              f"A predictor with a skewness above {mc.LOG_SKEW:g} that is never negative is replaced by log(1 + x); percentages "
+              "are divided by 100.",
+              f"When at least {mc.INDICATOR_ZERO_SHARE:.0%} of the runs have 0, a linear model only sees whether the value is "
+              "above 0.",
+              "Everything is then scaled to mean 0 and standard deviation 1, so that coefficients can be compared. A text "
+              "becomes one 0/1 column per value but the first."]
+    texts = {"points": points, "text": (
+        "The random forest and the XGBoost models (F3, F4 and F5) use the raw values: a tree only asks whether a value is above "
+        "a limit, so none of this would change it. The logits (F1 and F2) and the neural network (F6), which shares the list of "
+        "the tree models, get their predictors prepared, in this order and each step only where it applies:")}
+    if art["development"] is None:
+        return make_section(5, intro, [part("What is done", gap(art, "development", "The steps of each predictor"), **texts)])
+    spec, facts = art["feature_spec"], art["variable_analysis"]
+    facts = None if facts is None else facts.set_index("variable")
+    rows = {name: [row for row in art["development"]["transforms"] if row["list"] == name] for name in LIST_NAMES}
+    if spec is not None:
+        for name, own in rows.items():
+            rows[name] = [row | {"why": why_text(row["variable"], spec[name],
+                                                 None if facts is None else facts.loc[row["variable"]])}
+                          for row in own]
+    titles = {"linear": "Preparation of the short list, for F1", "linear_full": "Preparation of the full list, for F2",
+              "tree": "Preparation of the tree list, for the neural network (F6) only"}
+    tables = {LIST_NAMES[name].capitalize(): [make_table(
+        titles[name], "One line per predictor, with what is done to it. Values beyond the lowest and highest value kept are "
+        "moved to them; a dash means that nothing is capped.",
+        [("Predictor", "variable", "text"), ("Steps", "steps", "text"), ("Lowest value kept", "lower_cap", "number"),
+         ("Highest value kept", "upper_cap", "number"), *([("Why", "why", "text")] if spec is not None else [])], own)]
+        for name, own in rows.items()}
+    gaps = [] if spec is not None else [gap(art, "feature_spec", "The reasons for the steps")]
+    return make_section(5, intro, [part("What is done", *gaps, choice("List", tables), **texts)])
+
+
+# ---------------------------------------------------------------- section 6: model development
 
 def params_text(params: dict) -> str:
     """Write the settings of a model for the reader.
@@ -879,17 +1831,15 @@ def families_part(art: dict) -> dict:
 
     Args:
         art: The artifacts (load_artifacts). Uses development (number of predictors) and cv_results (number
-            of settings tried); those columns are empty without them.
+            of settings tried); those columns are empty without them. Uses candidates for the colours.
 
     Returns:
         A part (part) with one table, a line per family and baseline. The search spaces come from model_config.
     """
     board, cv_results = leaderboard_rows(art), art["cv_results"]
     tried = {} if cv_results is None else cv_results[cv_results["stage"] == "tune"].groupby("family")["setting_id"].nunique()
-    lists = {"linear": "short list for linear models", "linear_full": "full list for linear models",
-             "tree": "list for tree models"}
     records = [{"family": family_cell(art, family), "n": board.get(family, {}).get("n_predictors"),
-                "list": lists[mc.FAMILY_LISTS[family]] if family in mc.FAMILY_LISTS else
+                "list": LIST_NAMES[mc.FAMILY_LISTS[family]] if family in mc.FAMILY_LISTS else
                 mc.BASELINE_COLUMNS.get(family, "none"),
                 "space": space_text(mc.SEARCH_SPACES.get(family, {})), "tried": tried.get(family)}
                for family in (*mc.FAMILY_SIMPLICITY, *tm.BASELINES)]
@@ -929,7 +1879,8 @@ def leaderboard_part(art: dict) -> dict:
     """Show how the families compare, and why their figures are a little too good.
 
     Args:
-        art: The artifacts (load_artifacts). Needs development (leaderboard).
+        art: The artifacts (load_artifacts). Needs development (leaderboard); uses candidates for the colours,
+            and quick to name the folds.
 
     Returns:
         A part (part) with a chart of the RPS and the whole leaderboard. The chart leaves out families without a
@@ -942,7 +1893,9 @@ def leaderboard_part(art: dict) -> dict:
              "the RPS of F4 at 0.0855 and not 0.0849.")
     repeats = scored_repeats(art)       # with only one, the learning curves use the folds of the leaderboard and agree with it
     elsewhere = [f"the learning curves are a {folds_text(art, repeats[:1])}"] if len(repeats) > 1 else []
-    elsewhere.append(f"calibration and in-resort cross-validation score all held-out runs of repeat {repeats[0]} together")
+    elsewhere.append(f"the temperature scaling in section 9 and the in-resort gap in section 11 score all held-out runs of "
+                     f"repeat {repeats[0]} together, and the in-resort side of that gap has folds of its own, which hold out "
+                     "whole trails and not whole groups")
     text = (f"Every figure here is a {folds_text(art)}: whole groups held out, so resorts the model did not see. The figures are "
             "slightly optimistic, because the predictors were chosen on all development runs, and the last choice among three "
             f"settings and the choice of the candidates use the folds that are scored here.{audit} Only the test results say how "
@@ -964,7 +1917,8 @@ def pairs_part(art: dict) -> dict:
     """Show the comparison of the families the choices rest on.
 
     Args:
-        art: The artifacts (load_artifacts). Needs development (leaderboard and pair_diff).
+        art: The artifacts (load_artifacts). Needs development (leaderboard and pair_diff); uses candidates for the
+            colours, and quick to name the folds.
 
     Returns:
         A part (part) with one table, a line per pair of families or baselines with a valid score: the RPS of
@@ -1025,7 +1979,7 @@ def search_part(art: dict) -> dict:
 
     Args:
         art: The artifacts (load_artifacts). Needs development (leaderboard, for the chosen settings); uses
-            cv_results.
+            cv_results, and candidates for the colours.
 
     Returns:
         A part (part) with a chart and a table of all settings that were tried. Only a gap without cv_results.
@@ -1048,7 +2002,8 @@ def learning_part(art: dict) -> dict:
     """Show whether more runs would help.
 
     Args:
-        art: The artifacts (load_artifacts). Needs development (learning_curves).
+        art: The artifacts (load_artifacts). Needs development (learning_curves); uses candidates for the names,
+            and quick to name the folds.
 
     Returns:
         A part (part) with a chart (RPS and accuracy ratio by number of runs fitted on) and a table of the
@@ -1157,20 +2112,275 @@ def section_development(art: dict) -> dict:
                                    learning_part(art), choice_part(art)])
 
 
-# ---------------------------------------------------------------- section 8: test results
+# ---------------------------------------------------------------- section 7: candidate specifications
 
-def for_both(build: object, art: dict) -> list:
-    """Make a figure or table once per test set.
+def specification_table(art: dict, candidate: dict) -> dict:
+    """Describe one candidate: what it is, and the settings it is frozen with.
 
     Args:
-        build: A function that takes (art, test_set) and returns a figure or a table with that test_set.
-        art: The artifacts, handed on to build.
+        art: The artifacts, with candidates. Uses feature_spec (its predictors) and development (whether the final fit
+            converged).
+        candidate: Its entry in candidates.json.
 
     Returns:
-        What build made for "out" and for "in", in this order.
+        A table (make_table) with one fact per line.
     """
-    return [build(art, test_set) for test_set in TEST_SETS]
+    name, family = model_name(art, f"candidate_{candidate['slot']}"), candidate["family"]
+    used, spec = mc.FAMILY_LISTS[family], art["feature_spec"]
+    converged = (art["development"] or {"converged": {}})["converged"].get(f"candidate_{candidate['slot']}")
+    trees = candidate["n_trees"]
+    facts = {"Family": family_name(family), "How it works": FAMILY_TEXTS[family], "Why it is a candidate": candidate["reason"],
+             "Predictors": LIST_NAMES[used] + ("" if spec is None else f", {len(spec[used]['columns'])} of them"),
+             "Settings": params_text(candidate["params"]),
+             "Trees": None if trees is None else f"{trees}" if not isinstance(trees, list) else
+             f"{', '.join(map(str, trees))} (one model per threshold)",
+             "Temperature": "none, the probabilities are used as they are" if candidate["temperature"] is None else
+             f"{candidate['temperature']:.3f}, which makes the probabilities "
+             f"{'less' if candidate['temperature'] > 1 else 'more'} extreme (section 9)",
+             "Final fit converged": None if converged is None else FORMATS["yes_no"](converged)}
+    return make_table(f"Specification, {name}", "What the model is, and the settings it is frozen with.",
+                      [("What", "what", "text"), ("Value", "value", "text")],
+                      [{"what": what, "value": value} for what, value in facts.items()])
 
+
+def predictors_table(art: dict, candidate: dict) -> dict:
+    """List the predictors of one candidate.
+
+    Args:
+        art: The artifacts, with feature_spec.
+        candidate: Its entry in candidates.json.
+
+    Returns:
+        A table (make_table) with one line per predictor: its block, how it enters the model, and which way it should work.
+    """
+    name, family = model_name(art, f"candidate_{candidate['slot']}"), candidate["family"]
+    entry = art["feature_spec"][mc.FAMILY_LISTS[family]]
+    blocks = {column: block for block, columns in mc.BLOCKS.items() for column in columns}
+    raw = family in ("F3", "F4", "F5")
+
+    def form(column: str) -> str:
+        """How a predictor enters the model.
+
+        Args:
+            column: The predictor.
+
+        Returns:
+            A few words for the table.
+        """
+        if column in entry["categorical"]:
+            return "one column per value"
+        if raw:
+            return "as it is" + (", may only make a run harder" if family == "F5" and column in entry["monotone"] else "")
+        if column in entry["indicator"]:
+            return "above 0 or not"
+        if family == "F6":
+            return "prepared as in section 5"
+        return "a curve" if column in entry["spline"] else "a straight line"
+
+    return make_table(
+        f"Predictors, {name}", "The predictors the model looks at, and how they enter it. Section 5 has the exact preparation.",
+        [("Predictor", "variable", "text"), ("Block", "block", "text"), ("Enters as", "form", "text"),
+         ("Expected direction", "expected", "text")],
+        [{"variable": column, "block": block_text(blocks[column]), "form": form(column),
+          "expected": DIRECTIONS[mc.EXPECTED_SIGN[column]]} for column in entry["columns"]])
+
+
+def coefficient_table(art: dict) -> dict:
+    """List the coefficients of the benchmark, candidate 1.
+
+    Args:
+        art: The artifacts, with metrics (interpretation). Its family there is F1 or F2.
+
+    Returns:
+        A table (make_table) with one line per column of the design matrix: for F1 with standard errors and odds ratios,
+        for F2 with the average effect on the expected class first, because it has neither.
+    """
+    found = art["metrics"]["interpretation"]["coefficients"]
+    scale = ("Numeric predictors are standardized, so one unit is one standard deviation; the columns of one curve (_sp_) or one "
+             "text belong together.")
+    if found["family"] == "F1":
+        cuts = ", ".join(f"{cut:.2f} ({name.lower()})" for cut, name in zip(found["thresholds"], THRESHOLDS))
+        return make_table(
+            "Coefficients of the ordered logit", "The odds ratio says by which factor the odds of a harder class change when the "
+            f"predictor grows by one unit: above 1 harder, under 1 easier. {scale}",
+            [("Column", "column", "text"), ("Predictor", "variable", "text"), ("Coefficient", "coef", "number"),
+             ("Standard error", "se_cluster", "number"), ("z", "z", "number"), ("p value", "p", "p"),
+             ("Odds ratio", "odds_ratio", "number")], found["rows"],
+            note="The standard errors allow for runs of one group being alike. The cuts between the classes, on the scale of "
+                 f"the score: {cuts}.")
+    return make_table(
+        "Coefficients of the multinomial logit", "Read the average effect: by how much the expected class (0 easy to 3 expert) "
+        f"of a test run rises when the predictor grows by one unit. The coefficients per class mean little one by one. {scale}",
+        [("Column", "column", "text"), ("Predictor", "variable", "text"),
+         ("Average effect on the expected class", "mean_effect", "number"),
+         *((f"Coefficient, {name}", f"coef_{k}", "number") for k, name in enumerate(mc.CLASS_NAMES))], found["rows"],
+        note="Only the differences between the coefficients of two classes count. There are no standard errors, because the "
+             "model was fitted with a penalty.")
+
+
+def slope_cell(row: dict, k: int) -> dict:
+    """The coefficient at threshold k with its standard error below it."""
+    error = cell(row[f"se_{k}"], "number")["text"]
+    return cell(row[f"slope_{k}"], "number") | {"detail": "" if error == DASH else f"± {error}"}
+
+
+def odds_table(art: dict) -> dict:
+    """Show whether each column of F1 works the same way at every threshold.
+
+    Args:
+        art: The artifacts, with development (proportional_odds).
+
+    Returns:
+        A table (make_table) with one line per column of the design matrix. A column whose slope could not be estimated at
+        some threshold says so, and is never said to pass.
+    """
+    def verdict(failed: bool | None, estimable: bool) -> dict:
+        """The result of one check, as a cell."""
+        if failed is None or not estimable:
+            return {"text": "not estimable", "sort": 1, "status": "warning"}
+        return {"text": "fails" if failed else "passes", "sort": 2 if failed else 0, "status": "critical" if failed else "good"}
+
+    records = []
+    for row in art["development"]["proportional_odds"]:
+        estimable = row.get("estimable", all(row[f"se_{k}"] is not None for k in range(len(THRESHOLDS))))
+        whole = row.get("predictor_violates", row["violates"])
+        records.append(row | {f"slope_{k}": slope_cell(row, k) for k in range(len(THRESHOLDS))} | {
+            "own": verdict(row["violates"], estimable), "whole": verdict(whole, whole is not None)})
+    return make_table(
+        "Proportional odds, column by column", "The ordered logit takes a predictor to work equally at all three thresholds. "
+        "Each line has the coefficient at every threshold, with its standard error below. The columns of one curve or one text "
+        "belong together and can't be judged one by one: read the last column.",
+        [("Column", "column", "text"), ("Predictor", "variable", "text"),
+         *((name, f"slope_{k}", "number") for k, name in enumerate(THRESHOLDS)),
+         ("Largest gap in standard errors", "max_gap_se", "number"),
+         ("This column", "own", "text"), ("The whole predictor", "whole", "text")], records,
+        note=f"A gap of more than {mc.PO_LIMIT_SE} standard errors fails. \"Not estimable\" means that the coefficient has no "
+             "best value at some threshold, for example because all runs above a value are on one side of it; that is not a "
+             "pass.")
+
+
+def bars_chart(names: list[str], values: list, spread: list | None, color: str, axis: str) -> go.Figure:
+    """Draw one horizontal bar per name, the first on top.
+
+    Args:
+        names: What each bar is.
+        values: Its length.
+        spread: The standard deviation of each value, drawn as a line; None without.
+        color: The colour of the bars.
+        axis: What the length means.
+
+    Returns:
+        A figure without title, for describe.
+    """
+    fig = go.Figure(go.Bar(
+        x=tidy(values, 5), y=names, orientation="h", width=0.6, marker={"color": color, "cornerradius": 4},
+        error_x=None if spread is None else {"type": "data", "array": tidy(spread, 5), "color": INK_2,
+                                                 "thickness": 1.5, "width": 0},
+        hovertemplate="%{y}: %{x:.4f}<extra></extra>"))
+    return fig.update_layout(xaxis={"title": {"text": axis}}, yaxis={"autorange": "reversed", "showgrid": False})
+
+
+def importance_items(art: dict, model: str) -> list:
+    """Show what a candidate goes by: which predictors matter to it, and what they do.
+
+    Args:
+        art: The artifacts, with metrics (interpretation).
+        model: "candidate_1", ..
+
+    Returns:
+        Figures and tables of the importance and the partial dependence, and of the contributions for an XGBoost model.
+    """
+    found, name = art["metrics"]["interpretation"], model_name(art, model)
+    ranked, curves, color = found["importance"][model], found["partial_dependence"][model], MODEL_COLORS[model]
+    basis = "Measured on the out-of-resort test runs."
+    items = [
+        describe(bars_chart([row["variable"] for row in ranked], [row["importance"] for row in ranked],
+                            [row["sd"] for row in ranked], color, "Rise of the RPS when the predictor is shuffled"),
+                 f"Importance of the predictors, {name}", "The longer the bar, the more the model relies on the predictor. "
+                 "Predictors that say nearly the same stand in for each other, so each of them looks less important than it is. "
+                 f"{basis}",
+                 110 + 26 * len(ranked), margin={"t": 8}),
+        make_table(f"Importance of the predictors in numbers, {name}", "How much the RPS rises when the values of one predictor "
+                   f"are shuffled among the runs, as a mean over {mc.PERMUTATION_REPEATS} shuffles. {basis}",
+                   [("Predictor", "variable", "text"), ("Rise of the RPS", "importance", "change"),
+                    ("Spread between shuffles", "sd", "score")], ranked)]
+    if curves:
+        columns = min(3, len(curves))
+        rows = -(-len(curves) // columns)
+        titles = [curve["variable"] for curve in curves] + [""] * (rows * columns - len(curves))
+        fig = panels(titles, rows=rows, shared_yaxes=True, horizontal_spacing=0.04, vertical_spacing=0.12 if rows > 1 else 0)
+        for i, curve in enumerate(curves):
+            texts = isinstance(curve["x"][0], str)
+            fig.add_trace(go.Scatter(
+                x=curve["x"] if texts else tidy(curve["x"]), y=tidy(curve["score"]), mode="markers" if texts else "lines+markers",
+                showlegend=False, line={"color": color, "width": 2}, marker={"color": color, "size": 8},
+                hovertemplate=curve["variable"] + " %{x}: mean expected score %{y:.2f}<extra></extra>"),
+                row=i // columns + 1, col=i % columns + 1)
+        fig.update_yaxes(title_text="Mean expected score", col=1)
+        items += [
+            describe(fig, f"Effect of the main predictors, {name}", "The mean expected score (0 easy to 3 expert) if all runs "
+                     "had this value and stayed the same otherwise. A flat curve means that the model hardly uses the "
+                     f"predictor. {basis}",
+                     100 + 230 * rows, margin={"t": 32}),
+            make_table(f"Effect of the main predictors in numbers, {name}", "The points of the curves above.",
+                       [("Predictor", "variable", "text"), ("Value", "x", "text"), ("Mean expected score", "score", "number")],
+                       [{"variable": curve["variable"], "score": score,
+                         "x": {"text": x if isinstance(x, str) else f"{x:.4g}", "sort": x}}
+                        for curve in curves for x, score in zip(curve["x"], curve["score"])])]
+    parts = found["contributions"].get(model)
+    if parts:
+        outputs = [key for key in parts[0] if key not in ("variable", "mean")]
+        words = {key: (THRESHOLDS[int(key[-1])] if key.startswith("harder") else mc.CLASS_NAMES[int(key[-1])].capitalize())
+                 for key in outputs}
+        items += [
+            describe(bars_chart([row["variable"] for row in parts], [row["mean"] for row in parts], None, color,
+                                "Mean size of the contribution (SHAP value)"),
+                     f"Contributions to the prediction, {name}", "The longer the bar, the further the predictor moves the "
+                     f"predictions, up or down, on average. {basis}", 110 + 26 * len(parts), margin={"t": 8}),
+            make_table(f"Contributions in numbers, {name}", "The same for each output of the model, "
+                       "before it becomes a probability.",
+                       [("Predictor", "variable", "text"), ("Mean", "mean", "number"),
+                        *((words[key], key, "number") for key in outputs)], parts)]
+    return items
+
+
+def section_candidates(art: dict) -> dict:
+    """Section 7: what each candidate is, which predictors it uses, and what it makes of them.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses candidates, feature_spec (predictors), development (proportional odds) and
+            metrics (coefficients, importance, partial dependence and contributions).
+
+    Returns:
+        A section (make_section) with one choice, an option per candidate. Gaps for what is missing; only a gap without
+        candidates.
+    """
+    intro = ("The three frozen models in detail. A linear model can be read off its coefficients; for the others the page shows "
+             "how much they rely on each predictor and what they make of it.")
+    if art["candidates"] is None:
+        return make_section(7, intro, [part("", gap(art, "candidates", "The candidates"))])
+    gaps = [gap(art, name, what) for name, what in (
+        ("feature_spec", "The predictors of each candidate"), ("development", "The check of the proportional odds"),
+        ("metrics", "Coefficients, importance and effects of the predictors")) if art[name] is None]
+    options = {}
+    for candidate in art["candidates"]["candidates"]:
+        model, items = f"candidate_{candidate['slot']}", [specification_table(art, candidate)]
+        if art["feature_spec"] is not None:
+            items.append(predictors_table(art, candidate))
+        if candidate["family"] in ("F1", "F2"):
+            if art["metrics"] is not None:
+                items.append(coefficient_table(art))
+            if art["development"] is not None:
+                items.append(odds_table(art))
+        if art["metrics"] is not None:
+            items += importance_items(art, model)
+        options[model_name(art, model)] = items
+    return make_section(7, intro, [part("", *gaps, choice("Candidate", options), text=(
+        "The ordered logit is checked for proportional odds in either case: when it fails the check and the multinomial logit is "
+        "clearly better, that one becomes the benchmark instead."))])
+
+
+# ---------------------------------------------------------------- section 8: test results
 
 def metric_chart(art: dict, test_set: str) -> go.Figure:
     """Draw four headline metrics (CHART_METRICS) of every model with their intervals.
@@ -1286,7 +2496,7 @@ def confusion_chart(art: dict, test_set: str) -> go.Figure:
         shares = np.divide(counts, totals, out=np.full(counts.shape, np.nan), where=totals > 0)
         fig.add_trace(go.Heatmap(
             z=[tidy(row) for row in shares], x=list(mc.CLASS_NAMES), y=list(mc.CLASS_NAMES), zmin=0, zmax=1, showscale=False,
-            colorscale=[[step / (len(SHADES) - 1), color] for step, color in enumerate(SHADES)], xgap=2, ygap=2,
+            colorscale=color_steps(SHADES), xgap=2, ygap=2,
             customdata=counts.tolist(),
             hovertemplate="Rated %{y}, called %{x}<br>%{z:.1%} of the rated runs (%{customdata:,})<extra></extra>"),
             row=i // 3 + 1, col=i % 3 + 1)
@@ -1539,7 +2749,8 @@ def section_test_results(art: dict) -> dict:
     """Section 8: how the frozen candidates and the baselines do on the runs that were set aside.
 
     Args:
-        art: The artifacts (load_artifacts). Uses metrics and test_predictions.
+        art: The artifacts (load_artifacts). Uses metrics and test_predictions, candidates for the names, and feature_spec
+            (resort_note).
 
     Returns:
         A section (make_section). Its figures and tables exist once per test set, but for the one table that
@@ -1555,7 +2766,8 @@ def section_test_results(art: dict) -> dict:
     return make_section(8, intro, [
         part("Metrics", *for_both(metric_chart, art), *for_both(metric_table, art), side_by_side(art),
              *for_both(score_table, art),
-             text=f"The 95% intervals come from {bootstrap['draws']:,} bootstrap draws of whole groups of runs."),
+             text=f"The 95% intervals come from {bootstrap['draws']:,} bootstrap draws of whole groups of runs. "
+                  f"{resort_note(art)}"),
         part("Predicted and rated classes", *for_both(confusion_chart, art), *for_both(confusion_table, art),
              *for_both(class_chart, art), *for_both(class_table, art)),
         part("Ranking the runs", *for_both(curve_chart, art), *for_both(curve_table, art)),
@@ -1564,7 +2776,1219 @@ def section_test_results(art: dict) -> dict:
                   "expert).")])
 
 
-SECTIONS = (section_summary, section_data, section_development, section_test_results)   # the sections built, in page order
+# ---------------------------------------------------------------- section 9: calibration
+
+def reliability_chart(art: dict, test_set: str) -> go.Figure:
+    """Draw whether the predicted probabilities come true.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (calibration).
+        test_set: "out" or "in".
+
+    Returns:
+        A figure with one chart per threshold and a line per candidate, over bins of about equally many runs. The baselines
+        are only in the table.
+    """
+    fig = panels(THRESHOLDS, shared_yaxes=True, horizontal_spacing=0.03)
+    for k in range(len(THRESHOLDS)):
+        fig.add_trace(go.Scatter(x=[0, 1], y=[0, 1], mode="lines", line={"color": INK_2, "width": 1.5, "dash": "dash"},
+                                 showlegend=False, hoverinfo="skip"), row=1, col=k + 1)
+        for model in ev.CANDIDATES:
+            points = art["metrics"]["calibration"][test_set][model]["scaled"]["thresholds"][k]["points"]
+            fig.add_trace(go.Scatter(
+                x=tidy(point["mean_p"] for point in points), y=tidy(point["observed"] for point in points), mode="lines+markers",
+                name=model_name(art, model), legendgroup=model, showlegend=k == 0,
+                line={"color": MODEL_COLORS[model], "width": 2}, marker={"size": 8, "line": {"color": SURFACE, "width": 1}},
+                customdata=[point["n"] for point in points],
+                hovertemplate="predicted %{x:.1%}, true for %{y:.1%} of %{customdata:,} runs<extra>" + model_name(art, model)
+                              + "</extra>"), row=1, col=k + 1)
+    fig.update_xaxes(tickformat=".0%", range=[-0.02, 1.02], title_text="Predicted probability")
+    fig.update_yaxes(tickformat=".0%", range=[-0.02, 1.02])
+    fig.update_yaxes(title_text="Runs that are harder", col=1)
+    return describe(fig, "Reliability diagrams", "Of the runs that get a probability of 70%, 70% should be harder than the "
+                    "class: a model that keeps its word follows the dashed line. Under the line it promises too much, above it "
+                    "too little.",
+                    400, test_set, margin={"t": 72})
+
+
+def calibration_table(art: dict, test_set: str) -> dict:
+    """List how well the probabilities of every model fit, threshold by threshold.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (calibration).
+        test_set: "out" or "in".
+
+    Returns:
+        A table (make_table) with one line per model and threshold: calibration error, slope and intercept.
+    """
+    records = [row | {"who": model_cell(art, model), "question": {"text": THRESHOLDS[row["threshold"]], "sort": row["threshold"]}}
+               for model in tm.MODEL_NAMES for row in art["metrics"]["calibration"][test_set][model]["scaled"]["thresholds"]]
+    return make_table(
+        "Calibration in numbers", f"Calibration error (ECE): mean gap between prediction and truth over {mc.QUANTILE_BINS} bins, "
+        "0 is perfect. A slope of 1 and an intercept of 0 are perfect; a slope under 1 means that the probabilities are too "
+        "extreme.",
+        [("Model", "who", "text"), ("Question", "question", "text"), ("Calibration error", "ece", "number"),
+         ("Slope", "slope", "number"), ("Intercept", "intercept", "number")], records, test_set,
+        note="The probabilities are those after the temperature, where a candidate has one. B0 gives every run the same "
+             "probability, so it has no slope.")
+
+
+def class_share_chart(art: dict, test_set: str) -> go.Figure:
+    """Draw how often each class is predicted, beside how often it is rated.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (calibration, class_shares).
+        test_set: "out" or "in".
+
+    Returns:
+        A figure with a group of bars per class: the ratings, then the mean predicted probability of each candidate.
+    """
+    stored, names = art["metrics"]["calibration"][test_set], [name.capitalize() for name in mc.CLASS_NAMES]
+    rated = stored[ev.CANDIDATES[0]]["scaled"]["class_shares"]["observed"]
+    series = [("Rated", COUNT, rated)] + [(model_name(art, model), MODEL_COLORS[model],
+                                           stored[model]["scaled"]["class_shares"]["predicted"]) for model in ev.CANDIDATES]
+    fig = go.Figure([go.Bar(x=names, y=tidy(values), name=name, marker={"color": color, "cornerradius": 4,
+                                                                       "line": {"color": SURFACE, "width": 1}},
+                            hovertemplate="%{x}: %{y:.1%}<extra>" + name + "</extra>") for name, color, values in series])
+    return describe(fig, "Predicted and rated class shares", "The bars of a class should be equally high: then the model expects "
+                    "as many runs of that class as there are.", 340, test_set, margin={"t": 56}, yaxis={"tickformat": ".0%"})
+
+
+def class_share_table(art: dict, test_set: str) -> dict:
+    """List the predicted and the rated share of each class.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (calibration, class_shares).
+        test_set: "out" or "in".
+
+    Returns:
+        A table (make_table) with the ratings first and then one line per model.
+    """
+    stored = art["metrics"]["calibration"][test_set]
+    rows = [({"text": "Rated", "sort": -1}, stored["B0"]["scaled"]["class_shares"]["observed"])]
+    rows += [(model_cell(art, model), stored[model]["scaled"]["class_shares"]["predicted"]) for model in tm.MODEL_NAMES]
+    return make_table(
+        "Class shares in numbers", "The mean probability each model gives to a class, beside the share of the runs with that "
+                                   "rating.",
+        [("Model", "who", "text"), *((name.capitalize(), k, "share") for k, name in enumerate(mc.CLASS_NAMES))],
+        [{"who": who} | dict(enumerate(shares)) for who, shares in rows], test_set)
+
+
+def temperature_table(art: dict, test_set: str) -> dict:
+    """Compare the calibration error of the scaled candidates before and after their temperature.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (calibration) and candidates (which have a temperature).
+        test_set: "out" or "in".
+
+    Returns:
+        A table (make_table) with two lines per candidate that has a temperature.
+    """
+    records = [{"who": model_cell(art, model), "when": when} | {
+        row["threshold"]: row["ece"] for row in art["metrics"]["calibration"][test_set][model][key]["thresholds"]}
+        for model in scaled_candidates(art) for key, when in (("raw", "before"), ("scaled", "after"))]
+    return make_table("Calibration error before and after the temperature", "Lower is better. The temperature was learned on "
+                      "development runs; here it is checked on test runs.",
+                      [("Model", "who", "text"), ("Temperature", "when", "text"),
+                       *((name, k, "number") for k, name in enumerate(THRESHOLDS))], records, test_set)
+
+
+def scaled_candidates(art: dict) -> list[str]:
+    """The candidates whose probabilities are changed by a temperature, as "candidate_1", ..; none without candidates."""
+    frozen = (art["candidates"] or {"candidates": []})["candidates"]
+    return [f"candidate_{c['slot']}" for c in frozen if c["temperature"] is not None]
+
+
+def temperature_part(art: dict) -> dict:
+    """Show where the probabilities were scaled, and what that changed.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses development (calibration), candidates and metrics, and quick to name the
+            folds.
+
+    Returns:
+        A part (part) with a table of the decision on development runs, and one per test set for the candidates that have a
+        temperature. Gaps for what is missing.
+    """
+    heading, scaled = "Temperature scaling", scaled_candidates(art)
+    who = ("" if art["candidates"] is None else "No candidate uses a temperature." if not scaled else
+           f"It is used for {', '.join(model_name(art, model) for model in scaled)}.")
+    text = ("A temperature above 1 pulls all probabilities of a model towards each other, one under 1 pushes them apart; the "
+            f"order of the classes stays. It is used when the calibration error at some threshold is above {mc.MAX_ECE:g} and "
+            f"the temperature lowers the log loss of runs it was not learned on. {who}")
+    if art["development"] is None:
+        items = [gap(art, "development", "The temperatures tried in development")]
+    else:
+        when = f"all held-out runs of repeat {scored_repeats(art)[0]} together"
+        records = [{"who": model_cell(art, model), "temperature": facts["temperature"], "used": facts["used"]} | {
+            f"{key}_{moment}": facts[moment][key] for moment in ("before", "after") for key in facts[moment]}
+            for model, facts in art["development"]["calibration"].items()]
+        keys = [("RPS", "rps", "score"), ("Log loss", "log_loss", "number"),
+                *((METRICS[f"ece_{k}"][0], f"ece_{k}", "number") for k in range(len(THRESHOLDS)))]
+        items = [make_table(
+            "Temperature scaling on the development runs", f"What the best temperature would change, scored on {when}. After: "
+            "each fold with a temperature learned on the other folds.",
+            [("Candidate", "who", "text"), ("Best temperature", "temperature", "number"), ("Used", "used", "yes_no"),
+             *((f"{label}, {moment}", f"{key}_{moment}", kind) for label, key, kind in keys
+               for moment in ("before", "after"))], records)]
+    if art["metrics"] is not None and scaled:
+        items += for_both(temperature_table, art)
+    return part(heading, *items, text=text)
+
+
+def section_calibration(art: dict) -> dict:
+    """Section 9: whether the probabilities of the models can be taken at their word.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses metrics (calibration), development and candidates.
+
+    Returns:
+        A section (make_section) with the reliability diagrams, the class shares and temperature_part. Gaps for what is
+        missing.
+    """
+    intro = ("A model does not only name a class, it gives each class a probability. Calibration asks whether these come true: "
+             "whether of all runs that are called 70% sure, about 70% are right.")
+    if art["metrics"] is None:
+        return make_section(9, intro, [part("Do the probabilities come true?",
+                                            gap(art, "metrics", "The calibration on the test runs")),
+                                       temperature_part(art)])
+    return make_section(9, intro, [
+        part("Do the probabilities come true?", *for_both(reliability_chart, art), *for_both(calibration_table, art)),
+        part("Does the mix of classes fit?", *for_both(class_share_chart, art), *for_both(class_share_table, art)),
+        temperature_part(art)])
+
+
+# ---------------------------------------------------------------- section 10: model comparison
+
+def pair_text(art: dict, row: dict) -> str:
+    """The two models of a comparison for the reader: "Candidate 1 (F1) less Candidate 2 (F6)"."""
+    return f"{model_name(art, row['a'])} less {model_name(art, row['b'])}"
+
+
+def paired_chart(art: dict, test_set: str) -> go.Figure:
+    """Draw the differences between the candidates with their intervals.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (paired).
+        test_set: "out" or "in".
+
+    Returns:
+        A figure with one chart per entry of CHART_METRICS, the RPS first, and one mark per pair of candidates.
+    """
+    metrics = sorted(CHART_METRICS, key=lambda metric: metric != "rps")
+    fig = panels([f"{METRICS[metric][0]}<br>({METRICS[metric][2]} is better)" for metric in metrics], shared_yaxes=True,
+                 horizontal_spacing=0.03)
+    for column, metric in enumerate(metrics, start=1):
+        share = METRICS[metric][1] == "share"
+        for row in (row for row in art["metrics"]["paired"][test_set] if row["metric"] == metric):
+            shown = interval_cell(row["mean_diff"], row, "points" if share else "change")
+            color = ACCENT if row["distinguishable"] else INK_2
+            known = row["low"] is not None and row["high"] is not None and row["mean_diff"] is not None
+            fig.add_trace(go.Scatter(
+                x=tidy([row["mean_diff"]], 5), y=[pair_text(art, row)], mode="markers", showlegend=False,
+                marker={"color": color, "size": 10, "symbol": "diamond" if row["distinguishable"] else "circle"},
+                error_x={"type": "data", "array": tidy([row["high"] - row["mean_diff"]], 5), "color": color, "thickness": 2,
+                         "width": 0, "arrayminus": tidy([row["mean_diff"] - row["low"]], 5)} if known else None,
+                hovertemplate=f"{pair_text(art, row)}<br>{METRICS[metric][0]} {shown['text']}<br>95% interval "
+                              f"{shown['detail'] or DASH}<extra></extra>"), row=1, col=column)
+        fig.update_xaxes(tickformat=".0%" if share else None, nticks=4, zeroline=True, zerolinecolor=INK_2, zerolinewidth=1,
+                         row=1, col=column)
+    fig.update_yaxes(autorange="reversed", showgrid=False)
+    return describe(fig, "Differences between the candidates", "Each mark is the first model less the second on the same draws "
+                    "of runs, with its 95% interval. A line that crosses 0 means that the two can't be told apart; red diamonds "
+                    "are those that can.", 250, test_set)
+
+
+def paired_table(art: dict, test_set: str) -> dict:
+    """List the differences between the candidates in every headline metric.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (paired and notes).
+        test_set: "out" or "in".
+
+    Returns:
+        A table (make_table) with one line per pair and metric. Those of the RPS come first and are marked, because the
+        models were chosen by it.
+    """
+    rows = sorted(art["metrics"]["paired"][test_set], key=lambda row: row["metric"] != "rps")
+    records = [row | {"a": model_cell(art, row["a"]), "b": model_cell(art, row["b"]), "metric": METRICS[row["metric"]][0],
+                      "diff": interval_cell(row["mean_diff"], row,
+                                            "points" if METRICS[row["metric"]][1] == "share" else "change"),
+                      "mark": "counts" if row["metric"] == "rps" else ""} for row in rows]
+    return make_table(
+        "Paired differences", "The first model less the second, as a mean over the bootstrap draws, with its 95% interval below. "
+        "Distinguishable: the interval does not hold 0; this allows for one comparison, not for three.",
+        [("Model", "a", "text"), ("Compared with", "b", "text"), ("Metric", "metric", "text"), ("Difference", "diff", "number"),
+         ("p value", "p_value", "p"), ("p value corrected for three pairs (p_holm)", "p_holm", "p"),
+         ("Distinguishable", "distinguishable", "yes_no")], records, test_set, note=art["metrics"]["notes"]["paired"])
+
+
+def agreement_chart(art: dict, test_set: str) -> go.Figure:
+    """Draw how often two candidates put a run in the same class.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (agreement).
+        test_set: "out" or "in".
+
+    Returns:
+        A figure with a matrix of the candidates.
+    """
+    stored, names = art["metrics"]["agreement"][test_set], [model_name(art, model) for model in ev.CANDIDATES]
+    values = np.array([[stored[a][b] for b in ev.CANDIDATES] for a in ev.CANDIDATES], dtype=float)
+    fig = go.Figure([
+        go.Heatmap(z=[tidy(row) for row in values], x=names, y=names, zmin=0, zmax=1, showscale=False,
+                   colorscale=color_steps(SHADES), xgap=2, ygap=2,
+                   hovertemplate="%{y} and %{x}: the same class for %{z:.1%} of the runs<extra></extra>"),
+        go.Scatter(x=names * len(names), y=np.repeat(names, len(names)).tolist(), mode="text", hoverinfo="skip", showlegend=False,
+                   text=[f"{value:.0%}" for value in values.flat],
+                   textfont={"color": [SURFACE if value >= 0.5 else INK for value in values.flat]})])
+    return describe(fig, "Agreement between the candidates", "The share of the runs that two candidates put in the same class. "
+                    "Models that agree on nearly every run are nearly the same model, whatever they are made of.", 300, test_set,
+                    margin={"t": 8}, xaxis={"showgrid": False}, yaxis={"showgrid": False, "autorange": "reversed"})
+
+
+def mcnemar_table(art: dict, test_set: str) -> dict:
+    """List how often only one of two candidates is right.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (mcnemar, agreement and notes).
+        test_set: "out" or "in".
+
+    Returns:
+        A table (make_table) with one line per pair of candidates.
+    """
+    stored = art["metrics"]["agreement"][test_set]
+    records = [row | {"a": model_cell(art, row["a"]), "b": model_cell(art, row["b"]), "same": stored[row["a"]][row["b"]]}
+               for row in art["metrics"]["mcnemar"][test_set]]
+    return make_table(
+        "Runs that only one of two candidates gets right", "When \"only the first right\" and \"only the second right\" are "
+        "about equal, neither model is right more often (McNemar's test).",
+        [("Model", "a", "text"), ("Compared with", "b", "text"), ("Same class", "same", "share"),
+         ("Both right", "both_right", "count"),
+         ("Only the first right", "only_a_right", "count"), ("Only the second right", "only_b_right", "count"),
+         ("Both wrong", "both_wrong", "count"), ("p value", "p_value", "p")], records, test_set,
+        note=art["metrics"]["notes"]["mcnemar"])
+
+
+def sources_chart(art: dict) -> go.Figure:
+    """Draw how the figures change from the runs a model was fitted on to the test runs.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (stability).
+
+    Returns:
+        A figure with one chart per entry of CHART_METRICS, a line per model and four marks on it (SOURCES).
+    """
+    fig = panels([f"{METRICS[metric][0]}<br>({METRICS[metric][2]} is better)" for metric in CHART_METRICS], shared_yaxes=True,
+                 horizontal_spacing=0.03)
+    for column, metric in enumerate(CHART_METRICS, start=1):
+        for source, (name, color, symbol) in SOURCES.items():
+            fig.add_trace(go.Scatter(
+                x=tidy(art["metrics"]["stability"][model][metric][source] for model in tm.MODEL_NAMES),
+                y=[model_name(art, model) for model in tm.MODEL_NAMES], mode="markers", name=name, legendgroup=source,
+                showlegend=column == 1,
+                marker={"color": color, "symbol": symbol, "size": 10, "line": {"color": color, "width": 1.5}},
+                hovertemplate="%{y}: "
+                              "%{x:" + (".1%" if METRICS[metric][1] == "share" else ".3f") + "}<extra>" + name + "</extra>"),
+                row=1, col=column)
+        fig.update_xaxes(tickformat=".0%" if METRICS[metric][1] == "share" else None, nticks=5, row=1, col=column)
+    fig.update_yaxes(autorange="reversed", showgrid=False)
+    return describe(fig, "From the runs fitted on to the test runs", "A hollow grey mark far better than the others means that "
+                    "the model learned its own runs by heart. The grey dot (held out in development) should lie close to the "
+                    "test marks.",
+                    330, margin={"t": 80})
+
+
+def sources_part(art: dict) -> dict:
+    """Show the gaps between fitting, cross-validation and test.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (stability); uses quick, to name the runs out of fold.
+
+    Returns:
+        A part (part) with a chart and a table of all headline metrics, a line per model and metric.
+    """
+    records = [{"who": model_cell(art, model), "metric": METRICS[metric][0]} | {
+        source: cell(row[source], METRICS[metric][1]) for source in SOURCES}
+        for model in tm.MODEL_NAMES for metric, row in art["metrics"]["stability"][model].items()]
+    return part(
+        "From the runs fitted on to the test runs", sources_chart(art),
+        make_table("From the runs fitted on to the test runs, in numbers", "Compare the last three columns: development figures "
+                   "close to the test figures mean that the development could be trusted.",
+                   [("Model", "who", "text"), ("Metric", "metric", "text"),
+                    *((name, source, "number") for source, (name, *_) in SOURCES.items())],
+                   records),
+        text="The first column is on the runs a model was fitted on. It is not a measure of how good the model is, only of how "
+             "closely it follows its own runs. Held out in development means all held-out runs of repeat "
+             f"{scored_repeats(art)[0]} together, which is slightly optimistic, because the predictors were chosen on the same "
+             "runs.")
+
+
+def section_comparison(art: dict) -> dict:
+    """Section 10: whether the candidates differ, and how far the development could be trusted.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses metrics (paired, agreement, mcnemar, stability), and candidates for the names.
+
+    Returns:
+        A section (make_section). Only a gap without metrics.
+    """
+    intro = ("Two models that are tested on the same runs can be compared run by run, which tells them apart far better than "
+             "their own intervals do.")
+    if art["metrics"] is None:
+        return make_section(10, intro, [part("", gap(art, "metrics", "The comparison of the candidates"))])
+    return make_section(10, intro, [
+        part("Do the candidates differ?", *for_both(paired_chart, art), *for_both(paired_table, art)),
+        part("Do they say the same?", *for_both(agreement_chart, art), *for_both(mcnemar_table, art)),
+        sources_part(art)])
+
+
+# ---------------------------------------------------------------- section 11: stability and segments
+
+def segment_name(row: dict) -> str:
+    """A kind of run for the reader: "Length: 100-300 m", or the value alone for all runs."""
+    kind = row["segment"]
+    return row["value"] if kind == "all runs" else f"{SEGMENT_NAMES.get(kind, kind)}: {row['value']}"
+
+
+def segment_rows(art: dict, test_set: str) -> pd.DataFrame:
+    """The rows of segments.csv for one test set, without the single resorts, with a name for each kind of run."""
+    rows = art["segments"]
+    rows = rows[(rows["test_set"] == test_set) & (rows["segment"] != "resort")]
+    return rows.assign(name=[segment_name(row) for row in rows.to_dict("records")])
+
+
+def segment_chart(art: dict, test_set: str, figure: str) -> go.Figure:
+    """Draw one figure of every model for every kind of run.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs segments.
+        test_set: "out" or "in".
+        figure: The figure, a key of SEGMENT_CHARTS.
+
+    Returns:
+        A heatmap with a row per kind of run and a column per model. A cell is empty for a kind with too few runs.
+    """
+    title, kind, how = SEGMENT_CHARTS[figure]
+    rows = segment_rows(art, test_set)
+    names, runs = rows["name"].drop_duplicates().tolist(), rows.drop_duplicates("name").set_index("name")["n"]
+    grid = rows.pivot(index="name", columns="model", values=figure)
+    grid = grid.reindex(index=names, columns=list(tm.MODEL_NAMES)).to_numpy(float)
+    models, known = [model_name(art, model) for model in tm.MODEL_NAMES], grid[~np.isnan(grid)]
+    if figure == "bias":                    # the one figure with a middle: 0 is neither harder nor easier
+        high = float(np.abs(known).max()) if known.size else 1.0
+        low, colors, strong = -high, DIVERGING, np.abs(grid) > high / 2
+    else:
+        low, high = (float(known.min()), float(known.max())) if known.size else (0.0, 1.0)
+        colors, strong = SHADES, grid >= (low + high) / 2
+    fig = go.Figure([
+        go.Heatmap(z=[tidy(row) for row in grid], x=models, y=names, zmin=low, zmax=high, colorscale=color_steps(colors),
+                   showscale=False, xgap=2, ygap=2, customdata=[[int(runs[name])] * len(models) for name in names],
+                   hovertemplate="%{y} (%{customdata:,} runs)<br>%{x}: %{z:.3f}<extra></extra>"),
+        go.Scatter(x=models * len(names), y=np.repeat(names, len(models)).tolist(), mode="text", hoverinfo="skip",
+                   showlegend=False, text=["" if np.isnan(value) else FORMATS[kind](value) for value in grid.flat],
+                   textfont={"size": 11, "color": np.where(strong, SURFACE, INK).ravel().tolist()})])
+    return describe(fig, f"{title} by kind of run", f"{how} A column that changes from row to row means that the model is not "
+                    f"equally good everywhere. Kinds with fewer than {mc.MIN_SEGMENT_RUNS} runs are empty: their figures would "
+                    "be chance.",
+                    90 + 22 * len(names), test_set, margin={"t": 32}, xaxis={"side": "top", "showgrid": False},
+                    yaxis={"autorange": "reversed", "showgrid": False, "dtick": 1})
+
+
+def segment_table(art: dict, test_set: str) -> dict:
+    """List all figures of every model for every kind of run.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs segments.
+        test_set: "out" or "in".
+
+    Returns:
+        A table (make_table) with one line per kind of run and model.
+    """
+    records = [row | {"who": model_cell(art, row["model"]), "kind": {"text": row["name"], "sort": row["name"]}}
+               for row in segment_rows(art, test_set).to_dict("records")]
+    return make_table(
+        "Results by kind of run", "One line per kind of run and model. Bias is the score less rating: above 0, the model calls "
+        "these runs harder than they are rated.",
+        [("Kind of run", "kind", "text"), ("Model", "who", "text"), ("Runs", "n", "count"),
+         *((title, figure, kind) for figure, (title, kind, _) in SEGMENT_CHARTS.items())],
+        records, test_set, note=f"No figures for fewer than {mc.MIN_SEGMENT_RUNS} runs. \"Every group counts the same\" is the "
+        "mean over the results of the groups, so a large resort weighs no more than a small one.")
+
+
+def resort_rows(art: dict, test_set: str) -> pd.DataFrame:
+    """The rows of segments.csv about single resorts in one test set: those with at least MIN_RESORT_RUNS test runs."""
+    return art["segments"].query("test_set == @test_set and segment == 'resort'")
+
+
+def resort_chart(art: dict, test_set: str) -> go.Figure | dict:
+    """Draw how the accuracy differs between resorts.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs segments.
+        test_set: "out" or "in".
+
+    Returns:
+        A figure with one chart per candidate and a bar per tenth of accuracy, or a gap when no resort has enough runs.
+    """
+    rows = resort_rows(art, test_set)
+    if rows.empty:
+        return {"gap": f"Accuracy by resort: No resort has {mc.MIN_RESORT_RUNS} test runs in this set, the fewest that get a "
+                       "figure.",
+                "test_set": test_set}
+    edges = np.linspace(0, 1, 11)
+    fig = panels([model_name(art, model) for model in ev.CANDIDATES], shared_yaxes=True, horizontal_spacing=0.03)
+    for column, model in enumerate(ev.CANDIDATES, start=1):
+        accuracy = rows.loc[rows["model"] == model, "accuracy"].round(9)        # 0.6 may be stored as 0.59999..
+        counts, _ = np.histogram(accuracy, bins=edges)
+        fig.add_trace(go.Bar(x=tidy((edges[:-1] + edges[1:]) / 2), y=counts.tolist(), showlegend=False, width=0.08,
+                             marker={"color": MODEL_COLORS[model], "cornerradius": 4},
+                             customdata=[f"{low:.0%} to {high:.0%}" for low, high in itertools.pairwise(edges)],
+                             hovertemplate="accuracy %{customdata}: %{y} resorts<extra></extra>"), row=1, col=column)
+    fig.update_xaxes(tickformat=".0%", range=[0, 1], title_text="Accuracy at the resort")
+    fig.update_yaxes(title_text="Resorts", col=1)
+    return describe(fig, "Accuracy by resort", "Each bar counts the resorts where the model is that accurate. A wide spread "
+                    f"means that a single resort can do much better or worse than the average. Resorts with {mc.MIN_RESORT_RUNS} "
+                    "or more test runs only.", 300, test_set, margin={"t": 40})
+
+
+def resort_table(art: dict, test_set: str) -> dict:
+    """List the accuracy at each resort.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs segments.
+        test_set: "out" or "in".
+
+    Returns:
+        A table (make_table) with one line per resort with enough runs, of which there must be one, and the accuracy of each
+        model.
+    """
+    rows = resort_rows(art, test_set)
+    wide = rows.pivot(index="value", columns="model", values="accuracy")
+    runs = rows.drop_duplicates("value").set_index("value")["n"]
+    return make_table("Accuracy of each resort", "The share of the test runs of a resort that a model puts in the right class.",
+                      [("Resort", "value", "text"), ("Runs", "n", "count"),
+                       *((model_name(art, model), model, "share") for model in tm.MODEL_NAMES)],
+                      [{"value": resort, "n": runs[resort]} | row for resort, row in wide.to_dict("index").items()], test_set)
+
+
+def segments_part(art: dict) -> dict:
+    """Show for which kinds of runs, and at which resorts, the models do better or worse.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses segments, and candidates for the names.
+
+    Returns:
+        A part (part) with a choice of heatmaps, the table behind them, and the accuracy by resort, each per test set. Only
+        a gap without segments.
+    """
+    heading = "Are the models equally good everywhere?"
+    if art["segments"] is None:
+        return part(heading, gap(art, "segments", "The results by kind of run"))
+    charts = {title: [segment_chart(art, test_set, figure) for test_set in TEST_SETS]
+              for figure, (title, _, _) in SEGMENT_CHARTS.items()}
+    return part(heading, choice("Figure", charts), *for_both(segment_table, art), *for_both(resort_chart, art),
+                *(resort_table(art, test_set) for test_set in TEST_SETS if len(resort_rows(art, test_set))))
+
+
+def resort_note(art: dict) -> str:
+    """Say whether a model can recognise a resort it has seen, which belongs beside every in-resort result.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses feature_spec and candidates.
+
+    Returns:
+        Two sentences of plain text.
+    """
+    spec, families = art["feature_spec"], candidate_families(art)
+    names = f"({', '.join(GROUP_CONSTANTS)})"
+    if spec is None:
+        return (f"Four of the local-context predictors {names} are the same for every run of a resort. A model that uses them "
+                "can recognise a resort it has seen, which helps on the in-resort runs only.")
+    users = [model for model, family in families.items() if set(GROUP_CONSTANTS) & set(spec[mc.FAMILY_LISTS[family]]["columns"])]
+    if not users:
+        return (f"No candidate uses the local-context predictors that are the same for every run of a resort {names}, by which "
+                "it could recognise a resort it has seen.")
+    return (f"{' and '.join(model_name(art, model) for model in users)} can recognise a resort seen before, by local-context "
+            f"predictors that are the same for every run of a resort {names}. Part of any advantage on the in-resort runs is "
+            "that, and not better judgement of the terrain.")
+
+
+def in_resort_part(art: dict) -> dict:
+    """Show how much it helps a model to know other trails of the resort.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses development (in_resort_cv), metrics (in_vs_out), candidates and feature_spec
+            (resort_note), and quick to name the folds.
+
+    Returns:
+        A part (part) with one table: the in-resort gap in cross-validation beside that of the test. Gaps for what is missing.
+    """
+    heading = "Resorts a model knows, and resorts it does not"
+    cv = (art["development"] or {}).get("in_resort_cv")
+    tests = (art["metrics"] or {}).get("in_vs_out")
+    gaps = [gap(art, name, what) for name, found, what in (
+        ("development", cv, "The in-resort gap in cross-validation"), ("metrics", tests, "The in-resort gap on the test runs"))
+        if not found]
+    items = []
+    if cv or tests:
+        records = []
+        for model, metric in itertools.product(tm.MODEL_NAMES, mc.IN_RESORT_METRICS):
+            kind = METRICS[metric][1]
+            change = "points" if kind == "share" else "change"
+            own = (cv or {}).get(model, {}).get(metric, {})
+            if model == "B0" and metric == "ar":
+                own = {}            # it gives all runs of a fold the same score, so its ratio only tells the folds apart
+            test = (tests or {}).get(model, {}).get(metric, {})
+            records.append({"who": model_cell(art, model), "metric": METRICS[metric][0],
+                            "cv_out": cell(own.get("grouped"), kind), "cv_in": cell(own.get("in_resort"), kind),
+                            "cv_gap": cell(own.get("gap"), change), "out": cell(test.get("out"), kind),
+                            "in": cell(test.get("in"), kind), "gap": interval_cell(test.get("diff"), test, change)})
+        items.append(make_table(
+            "In-resort gap in cross-validation and on the test runs", "The gap is the in-resort figure less the other one: how "
+            "much it helps to have seen other trails of the resort. Mind which way is better: accuracy up, RPS and RMSE down.",
+            [("Model", "who", "text"), ("Metric", "metric", "text"), ("Cross-validation, resorts held out", "cv_out", "number"),
+             ("Cross-validation, trails held out", "cv_in", "number"), ("Gap in cross-validation", "cv_gap", "number"),
+             ("Out-of-resort test", "out", "number"), ("In-resort test", "in", "number"),
+             ("Gap on the test runs", "gap", "number")],
+            records, note="B0 has no accuracy ratio in cross-validation: it gives all runs of a fold the same score."))
+    return part(heading, *items, *gaps, text=(
+        f"The cross-validation figures score all held-out runs of repeat {scored_repeats(art)[0]} together. Those with trails "
+        "held out come from folds of their own, which split whole trails and not whole groups. The two test sets hold different "
+        f"runs, so part of their gap can come from that. {resort_note(art)}"))
+
+
+def drift_part(art: dict) -> dict:
+    """Show whether the test runs are of the same kind as the development runs.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (psi); uses candidates for the names.
+
+    Returns:
+        A part (part) with the PSI of the scores and of the predictors, each value with its mark (psi_cell).
+    """
+    psi = art["metrics"]["psi"]
+    kinds = {"out": "Out-of-resort test", "in": "In-resort test", "unlabelled": "Unlabelled runs", "freeride": "Freeride runs",
+             "us_vs_canada": "US against Canada", "fine_vs_coarse_dem": "Fine against coarse heights"}
+    records = [{"who": model_cell(art, model)} | {kind: psi_cell(row.get(kind)) for kind in kinds}
+               for model, row in psi["scores"].items()]
+    drift = [row | {"psi": psi_cell(row["psi"]), "used": ", ".join(LIST_NAMES[name] for name in row["lists"])}
+             for row in sorted(psi["predictors"], key=lambda row: -(row["psi"] or 0))]
+    return part(
+        "Are the test runs like the development runs?",
+        make_table("PSI of the expected score", "How far the scores of these runs are from those of the development runs (out of "
+                   "fold). The last two columns compare the development runs among themselves.",
+                   [("Candidate", "who", "text"), *((name, kind, "number") for kind, name in kinds.items())], records),
+        make_table("PSI of the predictors", "How far the values of each predictor on the out-of-resort test runs are from those "
+                   "on the development runs, the largest shift first.",
+                   [("Predictor", "variable", "text"), ("PSI", "psi", "number"),
+                    ("Missing in development", "missing_development", "share"),
+                    ("Missing in the test", "missing_out", "share"), ("Used in", "used", "text")], drift),
+        text="The population stability index (PSI) compares two distributions. Under 0.10 they are alike (green check), up to "
+             "0.25 there is some shift (amber triangle), above that they are different (red cross). A shift is no error in "
+             "itself, but a result on shifted runs says less about the others.")
+
+
+def largest_group_table(art: dict) -> dict:
+    """Show how much the out-of-resort results hang on the largest group.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (largest_group_effect); uses model_data to name the resort.
+
+    Returns:
+        A table (make_table) with one line per model and headline metric.
+    """
+    facts = art["metrics"]["largest_group_effect"]
+    names = None if art["model_data"] is None else group_table(art)["name"]
+    place = facts["group_id"] if names is None else names.get(facts["group_id"], facts["group_id"])
+    records = []
+    for model, metric in itertools.product(tm.MODEL_NAMES, mm.HEADLINE_METRICS):
+        both, kind = (facts[model][key][metric] for key in ("with", "without")), METRICS[metric][1]
+        before, after = both
+        records.append({"who": model_cell(art, model), "metric": METRICS[metric][0], "with": cell(before, kind),
+                        "without": cell(after, kind), "change": cell(None if before is None or after is None else after - before,
+                                                                     "points" if kind == "share" else "change")})
+    return make_table(
+        "Results with and without the largest group", f"The largest group of the out-of-resort test is {place}, with "
+        f"{facts['n']:,} runs or {facts['share']:.1%} of the set. A large change means that the result rests on this one place.",
+        [("Model", "who", "text"), ("Metric", "metric", "text"), ("With it", "with", "number"),
+         ("Without it", "without", "number"),
+         ("Change", "change", "number")], records)
+
+
+def refit_table(art: dict, metric: str) -> dict:
+    """List one metric of the candidates fitted again on other runs, with a column per test set.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs sensitivity and metrics (overall, for the frozen candidates).
+        metric: One of HEADLINE_METRICS.
+
+    Returns:
+        A table (make_table): the frozen candidates first, then a line per check and candidate.
+    """
+    kind, overall = METRICS[metric][1], art["metrics"]["overall"]
+    records = [{"check": {"text": "As frozen, all runs", "sort": ""}, "who": model_cell(art, model),
+                "out": overall["out"][model][metric], "in": overall["in"][model][metric], "n_out": overall["out"][model]["n"],
+                "n_in": overall["in"][model]["n"], "mark": "frozen"} for model in ev.CANDIDATES]
+    rows = art["sensitivity"][art["sensitivity"]["check"] != "leave_band_out"]
+    for (check, model), own in rows.groupby(["check", "model"], sort=False):
+        by_set = own.set_index("test_set")
+        records.append({"check": {"text": CHECKS[check], "detail": check, "sort": check}, "who": model_cell(art, model),
+                        "n_train": own["n_train"].iloc[0], "left": next(iter(own["constant_predictors"].dropna()), None),
+                        "note": "; ".join(own["note"].dropna().unique()) or None}
+                       | {name: by_set.loc[name, metric] for name in TEST_SETS if name in by_set.index}
+                       | {f"n_{name}": by_set.loc[name, "n_test"] for name in TEST_SETS if name in by_set.index})
+    return make_table(
+        f"Refits, {METRICS[metric][0]}", "Each line fits a frozen candidate again on the development runs of one kind, and tests "
+        "it on the test runs of that kind. A figure close to the frozen one means that the result does not hang on the others.",
+        [("Runs", "check", "text"), ("Candidate", "who", "text"), ("Fitted on", "n_train", "count"),
+         ("Out-of-resort runs", "n_out", "count"), (TEST_SETS["out"], "out", kind), ("In-resort runs", "n_in", "count"),
+         (TEST_SETS["in"], "in", kind), ("Left out, same value for all", "left", "text"), ("Note", "note", "text")], records,
+        note="The six-class refit is on another scale than all others, because it has six classes: compare it with nothing else. "
+             "The other lines are measured on fewer runs than the frozen ones, so a small difference can come from that alone.")
+
+
+def bands_table(art: dict) -> dict:
+    """List how the candidates do in a part of the continent they were not fitted on.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs sensitivity (leave_band_out).
+
+    Returns:
+        A table (make_table) with one line per longitude band and candidate.
+    """
+    rows = art["sensitivity"][art["sensitivity"]["check"] == "leave_band_out"]
+    return make_table(
+        "Leaving out one longitude band", "Each line fits a candidate on three bands of longitude, development and test runs "
+        "together, and tests it on the fourth (leave_band_out). It shows how a model would do in a region it has never "
+        "seen.",
+        [("Tested on", "left_out", "text"), ("Candidate", "who", "text"),
+         ("Fitted on", "n_train", "count"), ("Runs", "n_test", "count"),
+         *((METRICS[metric][0], metric, METRICS[metric][1]) for metric in mm.HEADLINE_METRICS),
+         ("Left out, same value for all", "constant_predictors", "text"), ("Note", "note", "text")],
+        [row | {"who": model_cell(art, row["model"])} for row in rows.to_dict("records")])
+
+
+def refits_part(art: dict) -> dict:
+    """Show how the results change when the candidates are fitted and tested on other runs.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (overall and notes); uses sensitivity, and candidates for the names.
+
+    Returns:
+        A part (part) with a choice of metrics, each with a table of all checks but the last, and a table of the longitude
+        bands. Only the note of the evaluation when there are no refits; a gap without sensitivity.
+    """
+    heading, note = "Fitted again on other runs", art["metrics"]["notes"]["sensitivity"]
+    if art["sensitivity"] is None:
+        return part(heading, gap(art, "sensitivity", "The refits on other runs"))
+    if art["sensitivity"].empty:
+        return part(heading, {"gap": note})
+    metrics = sorted(mm.HEADLINE_METRICS, key=lambda metric: metric != "rps")
+    tables = {METRICS[metric][0]: [refit_table(art, metric)] for metric in metrics}
+    return part(heading, choice("Metric", tables), bands_table(art), text=note)
+
+
+def section_stability(art: dict) -> dict:
+    """Section 11: whether the results hold for all kinds of runs, at all resorts and with other training runs.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses segments, development, metrics, sensitivity, candidates, feature_spec and
+            model_data.
+
+    Returns:
+        A section (make_section) with the parts of segments_part, in_resort_part, drift_part, the largest group and
+        refits_part. Gaps for what is missing.
+    """
+    intro = ("One number for all test runs can hide a lot. This section takes the results apart by kind of run and by resort, "
+             "checks whether the test runs are like those the models learned from, and fits the candidates again on other runs.")
+    first = [segments_part(art), in_resort_part(art)]
+    if art["metrics"] is None:
+        gaps = [gap(art, "metrics", "Drift, the largest group and the refits")]
+        if art["sensitivity"] is None:
+            gaps.append(gap(art, "sensitivity", "The refits on other runs"))
+        return make_section(11, intro, [*first, part("Drift and refits", *gaps)])
+    return make_section(11, intro, [*first, drift_part(art), part("Does one place carry the result?", largest_group_table(art)),
+                                    refits_part(art)])
+
+
+# ---------------------------------------------------------------- section 12: errors
+
+def recommended_model(art: dict) -> str:
+    """The recommended candidate as "candidate_1", ..; the first one without candidates.json."""
+    return f"candidate_{(art['candidates'] or {'recommended': 1})['recommended']}"
+
+
+def misses_part(art: dict) -> dict:
+    """List the runs whose rating is furthest from the prediction, with links to look them up.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses difficulty_model_errors, folder for the path of the whole file, and
+            candidates for the name of the model.
+
+    Returns:
+        A part (part) with a table of the TOP_MISSES largest errors. Only a gap without the file.
+    """
+    heading = "The largest misses"
+    rows = art["difficulty_model_errors"]
+    if rows is None:
+        return part(heading, gap(art, "difficulty_model_errors", "The list of the largest misses"))
+    where = {"out": SPLIT_NAMES["test"], "in": SPLIT_NAMES["test_in"]}
+
+    def record(row: dict) -> dict:
+        """One run as a line of the table.
+
+        Args:
+            row: Its row of difficulty_model_errors.csv.
+
+        Returns:
+            The row with run, map and members (cells with links) and set (which runs it belongs to).
+        """
+        name = row["name"] if isinstance(row["name"], str) else "(no name)"
+        members = row["member_links"].split() if isinstance(row["member_links"], str) else []
+        return row | {
+            "run": {"text": name, "sort": name, "href": row["osm_link"]},
+            "set": where.get(row["test_set"], "Development, out of fold"),
+            "map": {"text": "", "sort": row["osm_key"], "links": [{"text": "map", "href": row["map_link"]}]},
+            "members": {"text": "", "sort": len(members), "links": [
+                {"text": url.rsplit("/", 1)[-1], "href": url} for url in members]} if members else None}
+
+    shown = [record(row) for row in rows.head(TOP_MISSES).to_dict("records")]
+    harder = int((rows["error"] > 0).sum())
+    folder = art["folder"] / f"{ev.ERRORS_NAME}.html"
+    return part(
+        heading, make_table(
+            f"The {len(shown)} largest misses", "Follow a link to see the run on openstreetmap.org. Rating less score: above 0, "
+            "the run is rated harder than the model expects from its terrain.",
+            [("Run", "run", "text"), ("On the map", "map", "text"), ("Resort", "resort", "text"),
+             ("Rating in OSM", "rating", "text"),
+             ("Rated class", "rated", "text"), ("Predicted class", "predicted", "text"), ("Score", "score", "number"),
+             ("Rating less score", "error", "number"), ("Runs of", "set", "text"),
+             ("Pieces disagree", "label_conflict", "yes_no"),
+             ("Length, m", "length_m", "count"), ("Vertical, m", "vertical_m", "count"),
+             ("Steepness, 90th percentile, degrees", "slope_p90_deg", "number"),
+             ("Steepest 100 m, degrees", "steepest_100m_deg", "number"), ("Merged from", "members", "text")], shown),
+        text=f"These are the runs on which {model_name(art, recommended_model(art))}, the recommended model, is furthest off; "
+             f"each was predicted by a model that was not fitted on it. Of the {len(rows)} in the file, {harder} are rated "
+             f"harder than predicted and {len(rows) - harder} easier. A miss can be the model's fault, but also a wrong rating "
+             "or a wrong line on the map, so the list is also a check of the ratings; nothing was changed because of it. The "
+             f"whole list: {folder} and {folder.with_suffix('.csv').name} beside it.")
+
+
+def direction_rows(art: dict, test_set: str) -> list[dict]:
+    """Count how often each model calls the runs of a rating easier, right or harder.
+
+    Args:
+        art: The artifacts, with metrics (confusion).
+        test_set: "out" or "in".
+
+    Returns:
+        One dict per model and rating, and one per model for all of them: model, k (the class, -1 for all), n, and the shares
+        easier, right and harder (None without runs).
+    """
+    rows = []
+    for model in tm.MODEL_NAMES:
+        counts = np.array(art["metrics"]["confusion"][test_set][model])
+        parts = np.stack([np.tril(counts, -1).sum(axis=1), np.diag(counts), np.triu(counts, 1).sum(axis=1)], axis=1)
+        for k, own in [(-1, parts.sum(axis=0)), *enumerate(parts)]:
+            n = int(own.sum())
+            rows.append({"model": model, "k": k, "n": n} | {
+                name: float(count / n) if n else None for name, count in zip(("easier", "right", "harder"), own)})
+    return rows
+
+
+def direction_chart(art: dict, test_set: str) -> go.Figure:
+    """Draw how often the candidates call the runs of each rating easier or harder than they are rated.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (confusion).
+        test_set: "out" or "in".
+
+    Returns:
+        A figure with one chart per candidate: a bar to the left for easier, one to the right for harder.
+    """
+    rows = direction_rows(art, test_set)
+    fig = panels([model_name(art, model) for model in ev.CANDIDATES], shared_yaxes=True, horizontal_spacing=0.03)
+    for column, model in enumerate(ev.CANDIDATES, start=1):
+        own = [row for row in rows if row["model"] == model]
+        for key, name, sign, color in (("easier", "Called easier", -1, SIDES[0]),
+                                       ("harder", "Called harder", 1, SIDES[1])):
+            fig.add_trace(go.Bar(
+                x=tidy(None if row[key] is None else sign * row[key] for row in own), y=[rating_name(row["k"]) for row in own],
+                orientation="h", name=name, legendgroup=key, showlegend=column == 1, width=0.6,
+                marker={"color": color, "cornerradius": 4}, customdata=tidy(row[key] for row in own),
+                hovertemplate="%{y}: %{customdata:.1%}<extra>" + name + "</extra>"), row=1, col=column)
+    largest = max((row[key] or 0 for row in rows if row["model"] in ev.CANDIDATES for key in ("easier", "harder")), default=0)
+    ticks = [-1, -0.75, -0.5, -0.25, 0, 0.25, 0.5, 0.75, 1]
+    fig.update_xaxes(range=[-1.05 * largest or -1, 1.05 * largest or 1], tickvals=ticks,
+                     ticktext=[f"{abs(tick):.0%}" for tick in ticks], zeroline=True, zerolinecolor=INK_2, zerolinewidth=1)
+    fig.update_yaxes(autorange="reversed", showgrid=False)
+    return describe(fig, "Called easier or harder than rated", "The share of the runs of each rating that a model puts too low "
+                    "(left) or too high (right). Easy runs can only be called harder and expert runs only easier; calling a hard "
+                    "run easy is the more dangerous mistake.", 300, test_set, barmode="overlay", margin={"t": 72})
+
+
+def rating_name(k: int) -> str:
+    """A rated class for the reader, or "All ratings" for -1."""
+    return "All ratings" if k < 0 else mc.CLASS_NAMES[k].capitalize()
+
+
+def direction_table(art: dict, test_set: str) -> dict:
+    """List how often each model calls the runs of a rating easier or harder.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (confusion).
+        test_set: "out" or "in".
+
+    Returns:
+        A table (make_table) with one line per model and rating, and one per model for all of them.
+    """
+    records = [row | {"who": model_cell(art, row["model"]), "rated": {"text": rating_name(row["k"]), "sort": row["k"]}}
+               for row in direction_rows(art, test_set)]
+    return make_table("Called easier or harder than rated, in numbers", "The three shares of a line add up to 100%.",
+                      [("Model", "who", "text"), ("Rating", "rated", "text"), ("Runs", "n", "count"),
+                       ("Called easier", "easier", "share"),
+                       ("Right class", "right", "share"), ("Called harder", "harder", "share")], records, test_set)
+
+
+def habits_part(art: dict) -> dict:
+    """Show which resorts rate their runs harder or easier than the terrain suggests.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (group_bias); uses candidates for the recommended model.
+
+    Returns:
+        A part (part) with a chart for the recommended candidate, a table of all resorts of the out-of-resort test, and the
+        intraclass correlation of each candidate.
+    """
+    bias, model = art["metrics"]["group_bias"], recommended_model(art)
+    rows, name = [row for row in bias[model]["rows"] if row["mean_residual"] is not None], model_name(art, model)
+    large = [row for row in rows if row["n"] >= BIAS_MIN_RUNS] or rows
+    drawn = large if len(large) <= 2 * BIAS_BARS else [*large[:BIAS_BARS], *large[-BIAS_BARS:]]
+    values = [row["mean_residual"] for row in reversed(drawn)]
+    labels = [f"{html.escape(str(row['unit']))} ({row['n']})" for row in reversed(drawn)]
+    fig = go.Figure(go.Bar(
+        x=tidy(values), y=labels, orientation="h", width=0.6, showlegend=False,
+        marker={"color": [SIDES[value > 0] for value in values], "cornerradius": 4},
+        hovertemplate="%{y} runs<br>rating less score %{x:+.2f} classes<extra></extra>"))
+    which = (f"The {BIAS_BARS} resorts at each end" if len(drawn) < len(large) else "Each bar is a resort")
+    chart = describe(
+        fig, f"Resorts that rate harder or easier than their terrain, {name}", f"{which}, with its number of test runs"
+        + (f"; only those with {BIAS_MIN_RUNS} or more" if len(large) < len(rows) else "") + ". Right of 0 (red) the resort "
+        "rates its runs harder than the model expects from their terrain, left of 0 (blue) easier. A tenth is a tenth of a "
+        "class.",
+        110 + 24 * len(drawn), margin={"t": 8},
+        xaxis={"title": {"text": "Rating less score, mean of the resort (out-of-resort test)"},
+               "zeroline": True, "zerolinecolor": INK_2, "zerolinewidth": 1},
+        yaxis={"autorange": "reversed", "showgrid": False, "dtick": 1})
+    by_unit = {}
+    for candidate in ev.CANDIDATES:
+        for row in bias[candidate]["rows"]:
+            by_unit.setdefault(row["unit"], {"unit": row["unit"], "n": row["n"]})[candidate] = row["mean_residual"]
+    return part(
+        "Habits of the resorts", chart,
+        make_table("Every resort of the out-of-resort test", "Rating less score, as a mean over the test runs of the resort: "
+                   "above 0 it rates harder than the model, below 0 easier. A mean of a few runs says little.",
+                   [("Resort", "unit", "text"), ("Runs", "n", "count"),
+                    *((model_name(art, m), m, "change") for m in ev.CANDIDATES)],
+                   sorted(by_unit.values(), key=lambda row: -(row[model] or 0))),
+        make_table("Share of the misses that belongs to the resort", "Intraclass correlation of rating less score: 0 means that "
+                   "the misses have nothing to do with the resort, 1 that all runs of a resort are missed in the same way.",
+                   [("Candidate", "who", "text"), ("Intraclass correlation", "icc", "number")],
+                   [{"who": model_cell(art, m), "icc": bias[m]["icc"]} for m in ev.CANDIDATES]),
+        text="A resort rates its runs against each other, so one resort's advanced run can be another's intermediate one. No "
+             "model can know this habit at a resort it never saw. Mind the signs: here and in the list above it is the rating "
+             "less the score, while the bias in section 11 is the score less the rating, with the opposite sign.")
+
+
+def conflict_table(art: dict, test_set: str) -> dict:
+    """Compare the runs whose merged pieces disagree on the rating with the others.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs segments (label_conflict).
+        test_set: "out" or "in".
+
+    Returns:
+        A table (make_table) with two lines per model.
+    """
+    rows = art["segments"].query("test_set == @test_set and segment == 'label_conflict'")
+    return make_table(
+        "Runs whose pieces disagree on the rating", "Some runs were joined from pieces with different ratings, of which the "
+        "hardest counts. If the models do worse on them, the rating is part of the reason.",
+        [("Model", "who", "text"), ("Pieces disagree", "value", "text"), ("Runs", "n", "count"),
+         ("Accuracy", "accuracy", "share"), ("Accuracy ratio", "ar", "number"), ("RPS", "rps", "score"),
+         ("RMSE", "rmse_score", "number"), ("Bias", "bias", "change")],
+        [row | {"who": model_cell(art, row["model"])} for row in rows.to_dict("records")], test_set,
+        note=f"No figures for fewer than {mc.MIN_SEGMENT_RUNS} runs. Bias is the score less the rating.")
+
+
+def merged_ratings_table(art: dict) -> dict:
+    """Show whether the models can tell apart the ratings that were merged into one class.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (merge_check).
+
+    Returns:
+        A table (make_table) with one line per candidate and pair of ratings.
+    """
+    records = [{"who": model_cell(art, model), "pair": f"{harder} above {easier}", "auc": facts["auc"],
+                "easier": facts[f"n_{easier}"], "harder": facts[f"n_{harder}"]}
+               for model in ev.CANDIDATES for key, facts in art["metrics"]["merge_check"][model].items()
+               for easier, harder in [key.split("_vs_")]]
+    return make_table(
+        "Ratings that were merged into one class", "How often a run with the harder of the two ratings gets the higher score, on "
+        "the out-of-resort test: 50% is chance, 100% means that the model tells them apart although it was never told to.",
+        [("Candidate", "who", "text"), ("Ratings", "pair", "text"), ("Right order", "auc", "share"),
+         ("Runs with the easier one", "easier", "count"), ("Runs with the harder one", "harder", "count")], records)
+
+
+def section_errors(art: dict) -> dict:
+    """Section 12: where the models are wrong, in which direction, and what may be behind it.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses difficulty_model_errors, metrics, segments and candidates.
+
+    Returns:
+        A section (make_section) with the parts of misses_part, the direction of the errors, habits_part, and the doubtful
+        and merged ratings. Gaps for what is missing.
+    """
+    parts, metrics = [misses_part(art)], art["metrics"]
+    if metrics is None:
+        parts.append(part("Direction of the misses",
+                          gap(art, "metrics", "The direction of the misses and the habits of the resorts")))
+    else:
+        parts += [part("Too easy or too hard?", *for_both(direction_chart, art), *for_both(direction_table, art)),
+                  habits_part(art)]
+    doubtful = (for_both(conflict_table, art) if art["segments"] is not None else
+                [gap(art, "segments", "The runs whose pieces disagree")])
+    parts.append(part("Doubtful and merged ratings", *doubtful, *([] if metrics is None else [merged_ratings_table(art)])))
+    return make_section(12, "Where the models are wrong, in which direction, and how much of it may be the rating's fault and "
+                            "not the model's.", parts)
+
+
+# ---------------------------------------------------------------- section 13: runs without a rating
+
+def shift_part(art: dict) -> dict:
+    """Show whether the runs without a rating are like those the models learned from.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses development or metrics (covariate_shift_auc).
+
+    Returns:
+        A part (part) with one table, whose mark is a warning above MAX_SHIFT_AUC. Only a gap without both files.
+    """
+    heading = "Are these runs like the rated ones?"
+    source = art["development"] or (art["metrics"] or {}).get("score_only")
+    if source is None:
+        return part(heading, gap(art, "development", "The comparison with the rated runs"))
+    auc = source["covariate_shift_auc"]
+    unlike = auc is not None and auc > mc.MAX_SHIFT_AUC
+    return part(
+        heading, make_table(
+            "Can these runs be told from the rated ones?", "A model tries to tell runs without a rating from rated ones by their "
+            "predictors. 0.5 means that it can't, 1 that it always can.",
+            [("Area under the curve", "auc", "number"), ("Limit", "limit", "number"), ("What it means", "verdict", "text")],
+            [{"auc": cell(auc, "number") | {"status": "warning" if unlike else "good"}, "limit": mc.MAX_SHIFT_AUC,
+              "verdict": "unlike the rated runs: treat the predictions with care" if unlike else
+              "similar enough to the rated runs"}]),
+        text=("These runs differ from the rated ones, so their predictions are extrapolation: the models never learned from runs "
+              "quite like them." if unlike else "These runs are similar to the rated ones.")
+             + " Nobody knows whether their predictions are right, because there is no rating to compare them with.")
+
+
+def unrated_rows(art: dict) -> list[dict]:
+    """The predicted classes of the rated and unrated runs.
+
+    Args:
+        art: The artifacts, with metrics (score_only).
+
+    Returns:
+        One dict per candidate and kind of run: model, kind, name, n, share (list of four), mean_score and psi (None for the
+        development runs, the reference).
+    """
+    names = {"development": "Development runs (out of fold)", "unlabelled": "Unlabelled", "freeride": "Freeride"}
+    facts = art["metrics"]["score_only"]
+    return [{"model": model, "kind": kind, "name": names[kind], "n": facts["n"][kind], "shares": found["class_shares"],
+             "mean_score": found["mean_score"], "psi": found.get("psi")}
+            for model, by_kind in facts["candidates"].items() for kind, found in by_kind.items()]
+
+
+def unrated_chart(art: dict) -> go.Figure:
+    """Draw the predicted classes of the runs without a rating beside those of the development runs.
+
+    Args:
+        art: The artifacts (load_artifacts). Needs metrics (score_only).
+
+    Returns:
+        A figure with one chart per candidate and a stacked bar per kind of run.
+    """
+    rows = unrated_rows(art)
+    fig = panels([model_name(art, model) for model in ev.CANDIDATES], shared_yaxes=True, horizontal_spacing=0.03)
+    for (column, model), (k, name) in itertools.product(enumerate(ev.CANDIDATES, start=1), enumerate(mc.CLASS_NAMES)):
+        own = [row for row in rows if row["model"] == model]
+        fig.add_trace(go.Bar(
+            x=tidy(row["shares"][k] for row in own), y=[row["name"].partition(" (")[0] for row in own], orientation="h",
+            name=name.capitalize(), legendgroup=name, showlegend=column == 1,
+            marker={"color": CLASS_COLORS[k], "line": {"color": SURFACE, "width": 2}},
+            text=[f"{row['shares'][k]:.0%}" if row["shares"][k] >= 0.1 else "" for row in own], textposition="inside",
+            insidetextanchor="middle", textangle=0, textfont={"color": SURFACE},
+            hovertemplate="%{y}: %{x:.1%} called " + name + "<extra></extra>"), row=1, col=column)
+    fig.update_xaxes(tickformat=".0%", range=[0, 1], tickvals=[0.25, 0.5, 0.75])
+    fig.update_yaxes(autorange="reversed", showgrid=False)
+    return describe(fig, "Predicted classes", "Each bar adds up to 100%. Freeride runs should come out harder than the others; "
+                    "unlabelled runs can differ from the rated ones simply because they are other runs.", 260, barmode="stack",
+                    bargap=0.35, margin={"t": 72})
+
+
+def section_unrated(art: dict) -> dict:
+    """Section 13: what the models say about the runs without a rating on the scale.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses development, metrics (score_only) and candidates.
+
+    Returns:
+        A section (make_section) with shift_part and the predicted classes. Gaps for what is missing.
+    """
+    intro = ("Runs without a rating, and freeride runs, whose label is a kind of terrain and no step on the scale, were never "
+             "used to fit or test a model. They only get a prediction, which is what the app will need.")
+    heading = "What the models call them"
+    if art["metrics"] is None:
+        return make_section(13, intro, [shift_part(art), part(heading, gap(art, "metrics", "The predicted classes"))])
+    records = [row | {"who": model_cell(art, row["model"]), "name": row["name"], "psi": psi_cell(row["psi"])}
+               | {k: share for k, share in enumerate(row["shares"])} for row in unrated_rows(art)]
+    return make_section(13, intro, [shift_part(art), part(heading, unrated_chart(art), make_table(
+        "Predicted classes in numbers", "The share of the runs a candidate puts in each class. The PSI compares the scores with "
+        "those of the development runs: under 0.10 alike, over 0.25 different.",
+        [("Candidate", "who", "text"), ("Runs of", "name", "text"), ("Runs", "n", "count"),
+         *((name.capitalize(), k, "share") for k, name in enumerate(mc.CLASS_NAMES)), ("Mean score", "mean_score", "number"),
+         ("PSI", "psi", "number")], records))])
+
+
+# ---------------------------------------------------------------- section 14: limits, definitions and provenance
+
+def limits_part(art: dict) -> dict:
+    """Say what the numbers on this page do not show.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses cleaning, for the number of dropped runs.
+
+    Returns:
+        A part (part) with a numbered list and no figures.
+    """
+    dropped = "" if art["cleaning"] is None else f" ({art['cleaning']['status_counts'].get('dropped', 0):,} runs)"
+    return part("What the numbers do not show", text="Read these before using a prediction.", points=[
+        "The rating is each resort's own convention. A model learns the average convention, so even a perfect one would disagree "
+        "with many ratings.",
+        "The runs are lines on OpenStreetMap. Run areas get no prediction, and neither do the runs dropped in cleaning"
+        f"{dropped}: those with fewer than {mc.MIN_SLOPE_SAMPLES} slope samples, abandoned or disused, on heights of two "
+        "different zero levels, implausibly steep, mapped twice, or with a label nobody knows. Section 2 counts them.",
+        "The local-context predictors use the terrain, but never the ratings, of all runs of a group, including those held out "
+        "for the test. A resort must be mapped as a whole before its runs can be compared, and a prediction can change when runs "
+        "are added.",
+        "Only F5 guarantees that a steeper run is never rated easier, one steepness predictor at a time. The other families give "
+        "no such guarantee.",
+        "Snow, grooming on the day, moguls, ice and crowds are not in the data. The prediction is about the terrain.",
+        "Tags for glades and grooming come from mappers; a run without the tag counts as not gladed or untagged.",
+        "Development figures are slightly optimistic, because the predictors and the candidates were chosen on the same runs. "
+        "Only test results are performance.",
+        "The saved files of the baselines B1 and B2, and of the ordered logit, hold the ratings of the development runs they "
+        "were fitted on, so they should not be shipped as they are."])
+
+
+def definitions_part() -> dict:
+    """Define every measure on the page.
+
+    Returns:
+        A part (part) with a table of the metrics (FORMULAS) and one of the other measures (MEASURES).
+    """
+    return part(
+        "Definitions",
+        make_table("Metrics", "y is the rated class (0 to 3), p_k the predicted probability of class k, s = Σ k·p_k the expected "
+                   "score, and h the class with the highest probability. Means are over the runs.",
+                   [("Metric", "name", "text"), ("Better", "better", "text"), ("Formula", "formula", "text")],
+                   [{"name": name, "better": better or DASH, "formula": FORMULAS[metric]}
+                    for metric, (name, _, better) in METRICS.items()]),
+        make_table("Other measures", "What else the page uses.", [("Measure", "name", "text"), ("Definition", "text", "text")],
+                   [{"name": name, "text": text} for name, text in MEASURES.items()]))
+
+
+def provenance_part(art: dict) -> dict:
+    """Say from what, with which settings and by which code the results were made.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses candidates, development, metrics and dataset; what a missing one would
+            say is a dash.
+
+    Returns:
+        A part (part) with tables of the facts, the input files, the library versions and the openings of the test sets.
+    """
+    frozen, development, metrics, dataset = (art[name] or {} for name in ("candidates", "development", "metrics", "dataset"))
+    seeds = (development.get("splits") or {}).get("seeds", {})
+    cleaning_seeds = ", ".join(f"{'test split' if name == 'test' else f'repeat {name[1:]}'} "
+                               f"{seed}" for name, seed in seeds.items())
+    bootstrap = metrics.get("bootstrap")
+    facts = {
+        "OpenStreetMap snapshot": dataset.get("input_snapshot"),
+        "Candidates frozen": frozen.get("frozen_at"),
+        "Git commit at the freeze": frozen.get("git_commit"),
+        "Fingerprint of the candidates (md5)": frozen.get("candidates_md5"),
+        "Fingerprint of the modelled runs (md5)": frozen.get("data_signature"),
+        "Settings at the freeze (hash)": frozen.get("config_hash"),
+        "Settings now (hash)": mc.config_hash(),
+        "Base seed": str(mc.SEED),
+        "Seeds of the splits": cleaning_seeds or None,
+        "Bootstrap": bootstrap and f"{bootstrap['draws']:,} draws; seeds " + ", ".join(
+            f"{TEST_SETS[name].lower()} {seed}" for name, seed in bootstrap["seeds"].items()),
+        "Training finished": development.get("finished"), "Evaluation finished": metrics.get("finished")}
+    inputs = {name: found for source in (dataset, development, metrics) for name, found in source.get("inputs", {}).items()}
+    openings = [opening | {"mine": opening["candidates_md5"] == frozen["candidates_md5"]}
+                for opening in frozen.get("openings", [])]
+    missing = [gap(art, name, what) for name, what in (
+        ("candidates", "The freeze"), ("development", "Seeds and library versions"), ("metrics", "The test evaluation"),
+        ("dataset", "The OpenStreetMap snapshot"))
+               if art[name] is None]
+    items = [
+        make_table("Facts of this run", "Two runs with the same fingerprints and hashes used the same data, settings and models.",
+                   [("What", "what", "text"), ("Value", "value", "text")],
+                   [{"what": what, "value": value} for what, value in facts.items()]),
+        make_table("Input files", "Path, size and time of last change (UTC) of each file, as recorded when it was read.",
+                   [("Input", "name", "text"), ("Path", "path", "text"),
+                    ("Size, MB", "size", "number"), ("Changed", "changed", "text")],
+                   [{"name": name, "path": found["path"], "size": found["size"] / 1e6,
+                     "changed": pd.Timestamp(found["mtime_ns"], unit="ns").strftime("%Y-%m-%d %H:%M:%S")}
+                    for name, found in inputs.items()]),
+        make_table("Library versions", "The versions the models were trained with; load the saved models with these.",
+                   [("Library", "name", "text"), ("Version", "version", "text")],
+                   [{"name": name, "version": version} for name, version in development.get("versions", {}).items()])]
+    if openings:
+        items.append(make_table("Openings of the test sets", "Every look at the test sets, for these candidates or earlier ones. "
+                                "Only the first was blind.",
+                                [("Opened", "opened_at", "text"), ("Predictions saved", "completed_at", "text"),
+                                 ("Of the present candidates", "mine", "yes_no")], openings))
+    looks = ("" if art["quick"] or art["candidates"] is None else
+             f" The test sets were opened {len(openings)} {'time' if len(openings) == 1 else 'times'}." if openings else
+             " The test sets have not been opened.")
+    return part("Where the numbers come from", *missing, *items, text=(
+        "All results were made by the scripts in difficulty_model/ and can be made again from the same files, settings and seeds."
+        + looks))
+
+
+def section_provenance(art: dict) -> dict:
+    """Section 14: what the numbers do not show, how each is defined, and where they come from.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses cleaning, candidates, development, metrics and dataset.
+
+    Returns:
+        A section (make_section) with the parts of limits_part, definitions_part and provenance_part.
+    """
+    return make_section(14, "What to know before using the numbers, how each of them is worked out, and which data, settings and "
+                            "code they come from.", [limits_part(art), definitions_part(), provenance_part(art)])
+
+
+SECTIONS = (section_summary, section_data, section_bands, section_variables, section_transforms, section_development,
+            section_candidates, section_test_results, section_calibration, section_comparison, section_stability, section_errors,
+            section_unrated, section_provenance)        # one function per entry of SECTION_TITLES, in the same order
 
 
 # ---------------------------------------------------------------- the page
@@ -1632,25 +4056,31 @@ th button::after { content: "\\00a0\\2195"; opacity: .45; }
 th[aria-sort="ascending"] button::after { content: "\\00a0\\2191"; opacity: 1; }
 th[aria-sort="descending"] button::after { content: "\\00a0\\2193"; opacity: 1; }
 .short { white-space: nowrap; }
+.long { min-width: 230px; }
 .numeric { text-align: right; font-variant-numeric: tabular-nums; }
 .detail { display: block; font-size: 12px; white-space: nowrap; }
 tr.marked td { background: var(--page); font-weight: 600; }
 .good::before { content: "\\2713  "; color: var(--good); font-weight: 700; }
 .critical::before { content: "\\2715  "; color: var(--critical); font-weight: 700; }
-.switch { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center;
-  margin: 12px 0 16px; padding: 8px 0; border: 0; background: var(--page); }
-.switch legend { float: left; padding: 0; margin-right: 4px; }
-.switch label { padding: 5px 14px; border: 1px solid var(--axis); border-radius: 16px; cursor: pointer; color: var(--ink-2); }
-.switch label:has(:checked) { background: var(--ink); border-color: var(--ink); color: var(--surface); }
-.switch label:has(:focus-visible) { outline: 2px solid var(--ink); outline-offset: 2px; }
-.switch input { position: absolute; opacity: 0; pointer-events: none; }
+.warning::before { content: "\\25B2  "; color: var(--warning); font-weight: 700; }
+td a + a { margin-left: 8px; }
+.pills { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; margin: 12px 0 16px; padding: 8px 0; border: 0;
+  min-width: 0; background: var(--page); }
+.pills legend { float: left; padding: 0; margin-right: 4px; }
+.pills label { padding: 5px 14px; border: 1px solid var(--axis); border-radius: 16px; cursor: pointer; color: var(--ink-2); }
+.pills label:has(:checked) { background: var(--ink); border-color: var(--ink); color: var(--surface); }
+.pills label:has(:focus-visible) { outline: 2px solid var(--ink); outline-offset: 2px; }
+.pills input { position: absolute; opacity: 0; pointer-events: none; }
+.pills select { font: inherit; color: var(--ink); background: var(--surface); padding: 5px 10px; max-width: 100%;
+  border: 1px solid var(--axis); border-radius: 6px; }
+.switch { position: sticky; top: 0; z-index: 5; }
 .plot { overflow-x: auto; }
 .plot > div { min-width: 640px; }
 @media (max-width: 1000px) { .layout { display: block; }
   nav { position: static; max-height: none; padding: 16px 16px 0; columns: 2; }
   main { padding: 20px 16px 60px; } }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
-@media print { nav, .theme, .switch { display: none; } .layout { display: block; } .scroll { max-height: none; } }
+@media print { nav, .theme, .pills { display: none; } .layout { display: block; } .scroll { max-height: none; } }
 </style>
 <script>{{ plotly }}</script>
 <script>
@@ -1673,18 +4103,50 @@ try { const saved = localStorage.getItem("theme"); if (saved) document.documentE
 </script>
 </head>
 <body>
+{% macro link_to(link) %}<a href="{{ link.href }}" target="_blank" rel="noopener">{{ link.text }}</a>{% endmacro %}
 {% macro shown(cell) %}{% if cell.model %}<span class="chip {{ cell.model }}"></span>{% endif %}
-{% if cell.status %}<span class="{{ cell.status }}">{{ cell.text }}</span>{% else %}{{ cell.text }}{% endif %}
+{% if cell.status %}<span class="{{ cell.status }}">{{ cell.text }}</span>
+{% elif cell.href %}{{ link_to(cell) }}{% else %}{{ cell.text }}{% endif %}
+{% for link in cell.links %}{{ link_to(link) }}
+{% endfor %}
 {% if cell.detail %}<span class="detail">{{ cell.detail }}</span>{% endif %}{% endmacro %}
 {% macro table_of(table) %}<div class="scroll"><table class="sortable"><thead><tr>
 {% for column in table.columns %}<th scope="col"{% if column.numeric %} class="numeric"{% endif %}><button type="button">
 {{- column.label }}</button></th>{% endfor %}</tr></thead><tbody>
 {% for row in table.rows %}<tr{% if row.mark %} class="marked"{% endif %}>
 {% for cell in row.cells %}
-<td class="{{ 'numeric' if table.columns[loop.index0].numeric }}{{ ' short' if cell.text | length < 20 }}"
+<td class="{{ 'numeric' if table.columns[loop.index0].numeric }}{{ ' short' if cell.text | length < 20 }}
+{{- ' long' if cell.text | length > 40 }}"
  data-sort="{{ cell.sort if cell.sort is not none else '' }}">{{ shown(cell) }}
 {% if loop.first and row.mark %}<span class="badge">{{ row.mark }}</span>{% endif %}</td>{% endfor %}</tr>
 {% endfor %}</tbody></table></div>{% endmacro %}
+{% macro set_of(item) %}{% if item.test_set %} data-test-set="{{ item.test_set }}"
+{%- if item.test_set != "out" %} hidden{% endif %}{% endif %}{% endmacro %}
+{% macro chooser(item) %}<fieldset class="pills chooser"><legend class="small">{{ item.choice }}:</legend>
+{% if item.options | length > max_tabs %}<select autocomplete="off" aria-label="{{ item.choice }}">
+{% for option in item.options %}<option value="{{ loop.index0 }}">{{ option.name }}</option>
+{% endfor %}</select>
+{% else %}
+{% for option in item.options %}<label><input autocomplete="off" type="radio" name="{{ item.id }}" value="{{ loop.index0 }}"
+{%- if loop.first %} checked{% endif %}>{{ option.name }}</label>
+{% endfor %}
+{% endif %}</fieldset>{% endmacro %}
+{% macro blocks_of(blocks) %}
+{% for item in blocks %}
+{% if item.options %}<div class="choice">{{ chooser(item) }}
+{% for option in item.options %}<div data-option="{{ loop.index0 }}"{% if not loop.first %} hidden{% endif %}>
+{{ blocks_of(option.blocks) }}</div>
+{% endfor %}</div>
+{% elif item.gap %}<div class="box gap"{{ set_of(item) }}>{{ item.gap }}</div>
+{% else %}<div class="box"{{ set_of(item) }}>
+<h4>{{ item.title }}{% if item.test_set %}<span class="badge">{{ test_sets[item.test_set] }}</span>{% endif %}</h4>
+<p class="how">How to read this: {{ item.how }}</p>
+{% if item.html %}<div class="plot"><div style="min-height: {{ item.height }}px">{{ item.html }}</div></div>
+{% else %}{{ table_of(item) }}{% endif %}
+{% if item.note %}<p class="note">{{ item.note }}</p>{% endif %}</div>
+{% endif %}
+{% endfor %}
+{% endmacro %}
 <div class="layout">
 <nav aria-label="Sections">{% for section in sections %}<a href="#{{ section.id }}">{{ section.number }}. {{ section.title }}</a>
 {% endfor %}</nav>
@@ -1713,24 +4175,15 @@ try { const saved = localStorage.getItem("theme"); if (saved) document.documentE
 {% endfor %}</div>{% endif %}
 {% if section.caveats %}<h3>What to keep in mind</h3>
 <ol>{% for caveat in section.caveats %}<li><p>{{ caveat }}</p></li>{% endfor %}</ol>{% endif %}
-{% if section.switch %}<fieldset class="switch"><legend class="small">Test runs:</legend>
-{% for key, name in test_sets.items() %}<label><input type="radio" name="{{ section.id }}-set" value="{{ key }}"
+{% if section.switch %}<fieldset class="pills switch"><legend class="small">Test runs:</legend>
+{% for key, name in test_sets.items() %}<label><input autocomplete="off" type="radio" name="{{ section.id }}-set"
+ value="{{ key }}"
 {%- if loop.first %} checked{% endif %}>{{ name }}</label>{% endfor %}</fieldset>{% endif %}
 {% for part in section.parts %}
 {% if part.heading %}<h3>{{ part.heading }}</h3>{% endif %}
 {% if part.text %}<p>{{ part.text }}</p>{% endif %}
 {% if part.points %}<ol>{% for point in part.points %}<li><p>{{ point }}</p></li>{% endfor %}</ol>{% endif %}
-{% for item in part.blocks %}
-{% if item.gap %}<div class="box gap">{{ item.gap }}</div>
-{% else %}<div class="box"{% if item.test_set %} data-test-set="{{ item.test_set }}"
-{%- if item.test_set != "out" %} hidden{% endif %}{% endif %}>
-<h4>{{ item.title }}{% if item.test_set %}<span class="badge">{{ test_sets[item.test_set] }}</span>{% endif %}</h4>
-<p class="how">How to read this: {{ item.how }}</p>
-{% if item.html %}<div class="plot"><div style="min-height: {{ item.height }}px">{{ item.html }}</div></div>
-{% else %}{{ table_of(item) }}{% endif %}
-{% if item.note %}<p class="note">{{ item.note }}</p>{% endif %}</div>
-{% endif %}
-{% endfor %}
+{{ blocks_of(part.blocks) }}
 {% endfor %}
 </section>
 {% endfor %}
@@ -1742,11 +4195,17 @@ document.getElementById("theme").onclick = () => {
   try { localStorage.setItem("theme", theme); } catch (error) {}
   redraw(); };
 systemDark.addEventListener("change", redraw);
-addEventListener("beforeprint", () => waiting.forEach((figure, id) => { if (!drawn.has(id)) draw(id); }));
+const onPage = figure => figure.offsetParent !== null;       // false inside a block that is hidden
+addEventListener("beforeprint", () => waiting.forEach((figure, id) => {
+  if (!drawn.has(id) && onPage(document.getElementById(id))) draw(id); }));
+const show = (blocks, wanted) => {
+  blocks.forEach(block => { block.hidden = !wanted(block); });
+  blocks.forEach(block => block.querySelectorAll(".js-plotly-plot").forEach(figure => {
+    if (onPage(figure)) Plotly.Plots.resize(figure); })); };
 document.querySelectorAll(".switch input").forEach(input => input.onchange = () =>
-  input.closest("section").querySelectorAll("[data-test-set]").forEach(block => {
-    block.hidden = block.dataset.testSet !== input.value;
-    if (!block.hidden) block.querySelectorAll(".js-plotly-plot").forEach(figure => Plotly.Plots.resize(figure)); }));
+  show(input.closest("section").querySelectorAll("[data-test-set]"), block => block.dataset.testSet === input.value));
+document.querySelectorAll(".chooser").forEach(chooser => chooser.onchange = event =>
+  show(chooser.parentElement.querySelectorAll(":scope > [data-option]"), block => block.dataset.option === event.target.value));
 document.querySelectorAll(".sortable th button").forEach(button => button.onclick = () => {
   const head = button.parentElement, body = head.closest("table").tBodies[0], column = head.cellIndex;
   const down = head.getAttribute("aria-sort") === "ascending", value = row => row.cells[column].dataset.sort;
@@ -1799,11 +4258,16 @@ def render(sections: list[dict], meta: dict) -> str:
     numbers = itertools.count(1)
 
     def block(item: go.Figure | dict) -> dict:
-        """A figure, table or gap as the template wants it."""
+        """A figure, table, gap or choice as the template wants it."""
         if not isinstance(item, go.Figure):
-            return item
-        return item.layout.meta | {"height": item.layout.height or 400, "html": Markup(item.to_html(
-            full_html=False, include_plotlyjs=False, div_id=f"figure-{next(numbers)}", config=PLOT_CONFIG))}
+            return item if "options" not in item else item | {"id": f"choice-{next(numbers)}", "options": [
+                option | {"blocks": [block(inner) for inner in option["items"]]} for option in item["options"]]}
+        drawing = item.to_html(full_html=False, include_plotlyjs=False, div_id=f"figure-{next(numbers)}", config=PLOT_CONFIG)
+        return {"title": "", "how": "", "height": item.layout.height or 400, "html": Markup(drawing)} | (item.layout.meta or {})
+
+    def has_test_set(item: go.Figure | dict) -> bool:
+        """Whether a figure, table or gap is about one of the two test sets."""
+        return bool(((item.layout.meta or {}) if isinstance(item, go.Figure) else item).get("test_set"))
 
     def prepared(section: dict) -> dict:
         """A section with its number, its blocks, and whether it needs a switch."""
@@ -1811,11 +4275,12 @@ def render(sections: list[dict], meta: dict) -> str:
                  for step in section.get("parts") or [part("", *section["figures"], *section["tables"])]]
         number = SECTION_TITLES.index(section["title"]) + 1 if section["title"] in SECTION_TITLES else len(SECTION_TITLES) + 1
         return section | {"parts": parts, "number": number, "id": f"section-{number}",
-                          "switch": any(item.get("test_set") for step in parts for item in step["blocks"])}
+                          "switch": any(has_test_set(item) for step in parts for item in all_items(step["items"]))}
 
     template = Environment(autoescape=True, trim_blocks=True, lstrip_blocks=True).from_string(PAGE)
     return template.render(
         sections=[prepared(section) for section in sections], meta=meta, test_sets=TEST_SETS, colors=list(MODEL_COLORS),
+        max_tabs=MAX_TABS,
         light=Markup(color_variables(dark=False)), dark=Markup(color_variables(dark=True)),
         plotly=Markup(get_plotlyjs()), dark_colors=Markup(json.dumps(DARK_COLORS)))
 
@@ -1835,9 +4300,11 @@ def page_problems(page: str, sections: list[dict]) -> list[str]:
         fails.append(f"the page has {size:.1f} MB, more than {MAX_PAGE_MB} MB")
     for section in sections:
         for item in (*section["figures"], *section["tables"]):
-            texts = item.layout.meta if isinstance(item, go.Figure) else item
-            where = f"{section['title']}, {texts['title']}"
-            if not texts.get("how"):
+            texts = (item.layout.meta or {}) if isinstance(item, go.Figure) else item
+            where = f"{section['title']}, {texts.get('title') or 'a figure'}"
+            if not texts.get("title"):
+                fails.append(f"{where}: it has no title, so it was not finished with describe")
+            elif not texts.get("how"):
                 fails.append(f"{where}: nothing says how to read it")
             if isinstance(item, go.Figure):
                 longest = max((len(trace.x) for trace in item.data if getattr(trace, "x", None) is not None), default=0)

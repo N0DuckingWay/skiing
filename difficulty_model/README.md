@@ -2,7 +2,7 @@
 
 Learns how hard a downhill run is from its terrain. The training labels are the difficulty ratings mappers gave runs in OpenStreetMap; the predictors come from the files the OSM pipeline writes (slope, size, surroundings, tags). The result is three candidate models, tested on runs they never saw, and one dashboard page with every result.
 
-**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from each run's slope samples (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), 4 of the 14 sections of the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), and their tests; the other sections of the dashboard come next.
+**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from each run's slope samples (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), and their tests. The final run on the real data is still to come.
 
 ## Requirements
 Everything is in the `coding-projects` conda env: pandas, numpy, scipy, geopandas, scikit-learn, xgboost, statsmodels, joblib, plotly, jinja2 and pytest.
@@ -209,16 +209,24 @@ Puts the saved results on one page, `difficulty_model_dashboard.html`. It fits a
 python difficulty_model/model_dashboard.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 ```
 
-The page is a single file that opens in any browser without a network, in a light or a dark theme. Click a column heading to sort a table. Where results exist for both sets of test runs, a switch at the top of the section shows one or the other.
+The page is a single file that opens in any browser without a network, in a light or a dark theme. Click a column heading to sort a table. Where results exist for both sets of test runs, a switch at the top of the section shows one or the other. Where there is a set of figures per candidate, metric or predictor, buttons or a list let you pick one.
 
 | Section | What it shows |
 |---|---|
 | 1. Summary | A card per candidate and baseline with the main metrics on both sets of test runs, the recommended model and why, and what to keep in mind. Warnings come first: a smoke test, a repeated test, replaced candidates, failed checks, or test results of other candidates than the present ones |
 | 2. Data and target | What the cleaning did, which rating becomes which class, the splits, and the groups of runs |
+| 3. Steepness bands (Part A) | How much of a run lies in each band of steepness, by rating, for the slope of the ground and along the run, and what the bands add to the older slope figures |
+| 4. Variable analysis | Every candidate predictor with what it says about the rating and why it was kept or dropped, a chart for each of them, which ones say the same, what each block of predictors is worth, and whether other runs would give the same choice |
+| 5. Transformation and normalization | What is done to each predictor before a model sees it, and why |
 | 6. Model development | The kinds of model and their settings, the comparison in cross-validation, learning curves, and how the candidates were chosen |
+| 7. Candidate specifications | Per candidate: its settings and predictors, the coefficients or the importance of the predictors, and how the score changes with them |
 | 8. Test results | All metrics with intervals, both test sets side by side, confusion matrices, ROC and CAP curves, and the spread of the scores |
-
-The numbers of the sections are final; the ones in between are still to come.
+| 9. Calibration | Whether a probability of 70% comes true in 70% of the cases, predicted and rated class shares, and the temperature |
+| 10. Model comparison | The differences between the candidates with intervals and p values, how often they agree, and how far the results fall from the runs fitted on to the test runs |
+| 11. Stability and segments | Results by kind of run and by resort, known against new resorts, drift (PSI), the effect of the largest group, and the refits |
+| 12. Errors | The 50 largest misses with links to OpenStreetMap, whether runs are called too easy or too hard, which resorts rate harder than their terrain, and doubtful ratings |
+| 13. Unlabelled and freeride runs | What the models call the runs without a rating, and whether those are like the rated ones |
+| 14. Limits, definitions and provenance | What the numbers do not show, the formula of every metric, and the data, settings, seeds and library versions behind the page |
 
 Before step 4 has run, the page shows the development and says "not available" where the test results will be. It is built again when a file it reads, the settings or the code changed. `--force` builds it anyway, `--report` prints the main results without writing, and `--quick` shows the smoke test of the other scripts (in `model/quick/`), whose results mean nothing. The quick page takes only the dataset files from `model/`; results that are missing in `model/quick/` are "not available", even when the full run has them. A page of more than 12 MB is not written.
 
