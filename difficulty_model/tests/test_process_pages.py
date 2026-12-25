@@ -1408,10 +1408,22 @@ def test_analyses_page_names_every_kind_of_run_and_every_refit(quick_model_dir):
 
 
 def test_the_pages_say_that_run_areas_are_rated_too():
-    words = {key: words_of(pp.step_html(STEP[key], {})) for key in ("analyses", "limits")}
+    words = {key: words_of(pp.step_html(STEP[key], {})) for key in ("analyses", "viewer", "match", "limits")}
     assert "mapped as a line or as an area" in words["analyses"] and "mapped_as" in words["analyses"]
     assert "fitted again on the run lines only" in words["analyses"]
-    assert "models rate lines" not in words["limits"] and "Run areas are rated too" in words["limits"]
+    assert not re.search("models rate lines|only rate lines|rate lines only", " ".join(words.values()))
+    assert "Run areas are rated too" in words["limits"]
+    assert "The models rate it like any other run, but this page shows ratings and predictions of lines only" in words["viewer"]
+    assert "3D map counts the runs mapped as lines only" in words["match"]
+
+
+def test_the_viewer_page_says_what_is_counted_and_what_the_shares_are_compared_with():
+    words = words_of(pp.step_html(STEP["viewer"], {"model/resorts/manifest.json": SHOWN}))
+    assert "model/test_predictions.csv" in dict(STEP["viewer"].reads)
+    assert "Run lines shown" in words and "of the run lines in the results of the training and of the test" in words
+    assert "also when these are all run areas" in words
+    assert "still say of a dropped run that it is freeride" in words           # and the page of the cleaning agrees
+    assert "Only that a dropped run is freeride is still said" in words_of(pp.step_html(STEP["cleaning"], {}))
 
 
 def test_worked_example_is_this_runs(quick_model_dir):

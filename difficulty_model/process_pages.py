@@ -1232,7 +1232,7 @@ def match_tables(step: pt.Step, records: dict) -> Markup:
 
 
 def viewer_tables(step: pt.Step, records: dict) -> Markup:
-    """The kinds of run, the warnings, and the resorts with a coarse ground."""
+    """The kinds of run lines and the run areas, the warnings, and the resorts with a coarse ground."""
     counts = counts_of(step, records, "runs_by_kind", rs.KINDS)
     areas = look_up(records.get(step.manifest, {}), "areas_shown")
     counts["area"] = pt.WORDS["not_recorded"] if areas is MISSING or areas is None else areas      # they are not among the runs

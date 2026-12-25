@@ -275,8 +275,8 @@ function verdict(run, classes, m) {             // the official rating beside th
   if (run.kind === "held_back" || run.kind === "area") return "";
   const mapped = run.y !== null && run.raw && run.raw.trim().toLowerCase() !== classes[run.y] ? ` (mapped as ${run.raw})` : "";
   const official = run.y !== null ? capital(classes[run.y]) + mapped : run.raw || (run.kind === "unrated" ? "none"
-    : run.twin ? "not shown, because a run in or around this resort is held back for the final test, and this one may be a "
-      + "second drawing of it" : null);         // twin: a run that was left out, whose rating the file keeps back
+    : run.twin ? "not shown, because a run or run area in or around this resort is held back for the final test, and "
+      + "this one may be a second drawing of it" : null);       // twin: a run that was left out; the file has no rating of it
   const parts = official ? [`Official: ${official}.`] : [];
   if (!run.c) return [...parts, "No prediction."].join(" ");
   const by = difference(run, m), model = `Model: ${capital(classes[run.c[m]])}`;
@@ -301,7 +301,7 @@ function trustText(trust, m, run) {             // how often development runs as
   const sure = Math.max(...run.p[m]) / 1000, { n, same } = trust[m].filter(band => band.from <= sure).pop() || trust[m][0];
   if (!n) return "";
   const share = n < FEW_FOR_SHARE ? `${same}` : `${Math.round(100 * same / n)}%`;
-  return `On development runs, predictions this sure matched the official rating in ${share} of ${howMany(n)}.`;
+  return `On development runs mapped as lines, predictions this sure matched the official rating in ${share} of ${howMany(n)}.`;
 }
 
 const warningTexts = (run, warnings) => run.w.map(code => warnings[code]
@@ -316,8 +316,9 @@ function figureText(value, { column, unit, digits }) {
   return (digits ? value.toFixed(digits) : thousands(value)) + (unit === "m" ? " m" : unit);
 }
 
-// The figures of a run: {column, label, value, strip, usual}. usual: the middle 80% of the development runs of each class, as
-// text. strip: the same as {from, to} in percent of the width, and `at`, the place of this run. Both are null if there are none.
+// The figures of a run: {column, label, value, strip, usual}. usual: the middle 80% of the development runs of each class that
+// are mapped as lines, as text. strip: the same as {from, to} in percent of the width, and `at`, the place of this run. Both are
+// null if there are none.
 function figureRows(run, figures, ranges) {
   const around = figureOf(run, "grp_n_runs", figures);
   return figures.filter(({ column }) => column !== "grp_n_runs").map(figure => {        // that number is in the ranks
@@ -328,7 +329,8 @@ function figureRows(run, figures, ranges) {
     row.label = figure.label.replace(" (1 = yes)", "");
     if (isRank) {
       row.value = `${Math.round(100 * value)}%`;
-      row.label = `${RANKS[column]}: steeper than ${row.value} of the ${howMany(around)} in and around this resort`;
+      row.label = `${RANKS[column]}: steeper than ${row.value} of the ${howMany(around)} and run areas in and around `
+        + "this resort";
     }
     const stored = column === "dem_res_m" ? null : ranges[column];      // the spacing says nothing about a run
     if (!stored || value === null) return row;
@@ -357,7 +359,7 @@ function notesOf(entry, runs, areas, figures) {
   add("Where the ground is cut away, no heights were fetched; it is not flat.");
   count(held, "is kept for the final test: its rating and predictions are held back.",
     "are kept for the final test: their ratings and predictions are held back.");
-  if (entry.others.length) add("The model compares these runs with those of the whole area: "
+  if (entry.others.length) add("The model compares a run with all runs and run areas of these resorts together: "
     + `${["this resort", ...entry.others].join("; ")}.`);
   if (!entry.named) add("No resort name in OpenStreetMap; called after "
     + `${entry.label.startsWith("Runs near") ? "its position" : "a mapped place nearby"}.`);
@@ -366,7 +368,8 @@ function notesOf(entry, runs, areas, figures) {
     "are mapped as freeride, which is not a step on the scale.");
   count(number("dropped"), "is left out of the modeling; choose it to see why.",
     "are left out of the modeling; choose one to see why.");
-  count(areas.length, "is mapped only as an area; the models rate lines.", "are mapped only as areas; the models rate lines.");
+  const only = "The models rate run areas too, but this page shows ratings and predictions of lines only.";
+  count(areas.length, `is mapped only as an area. ${only}`, `are mapped only as areas. ${only}`);
   count(entry.nearby, "has no resort name in OpenStreetMap and is shown here because this is the nearest resort.",
     "have no resort name in OpenStreetMap and are shown here because this is the nearest resort.");
   return notes;
@@ -610,7 +613,7 @@ function openingResort(entries) {               // the named one with the most d
 function aboutRun(run, classes, m, model) {     // the lines beside the pointer; model: the name of the candidate
   const lines = [run.n || "Unnamed"];
   if (run.kind === "dropped") return [...lines, "Left out of the modeling"];
-  if (run.kind === "area") return [...lines, "Mapped as an area: no prediction"];
+  if (run.kind === "area") return [...lines, "Mapped as an area: rating and prediction are not shown"];
   const official = { held_back: "held back", unrated: "none", freeride: "freeride" }[run.kind] || classes[run.y];
   return [...lines, `Official rating: ${official}`, ...(run.c ? [`${model}: ${classes[run.c[m]]}`] : [])];
 }
@@ -864,8 +867,8 @@ function looks(run) {                           // the figures, each beside what
   const table = make("table", "", "figures"), rows = figureRows(run, INDEX.figures, INDEX.ranges);
   table.append(tableRow(["Figure", "This run", "Usual"], "th"), ...rows.map(({ label, value, strip, usual }) =>
     tableRow([label, value, strip ? stripOf(strip, usual) : ""])));
-  return [make("h3", "What this run looks like"), table, make("p", "Usual: the middle 80% of the development runs of each class, "
-    + `from top to bottom ${INDEX.classes.join(", ")}. The upright line is this run.`, "small")];
+  return [make("h3", "What this run looks like"), table, make("p", "Usual: the middle 80% of the development runs of each class "
+    + `that are mapped as lines, from top to bottom ${INDEX.classes.join(", ")}. The upright line is this run.`, "small")];
 }
 
 function stripOf({ at, bars }, usual) {
@@ -1371,6 +1374,8 @@ footer { margin-top: 28px; padding-top: 12px; border-top: 1px solid var(--grid);
 <div class="scroll"><table id="cross"></table></div></details>
 <p class="small">Harder (higher) = the most probable class of the model is above the official rating; easier (lower) = below it.
  Within 1 and within 2 include the runs rated the same.</p>
+<p class="small">These shares, the table and the list below are about runs mapped as lines. The dashboard counts run areas too,
+ so its shares differ from these.</p>
 </div>
 <div class="box">
 <h2>Runs that the model rates differently</h2>

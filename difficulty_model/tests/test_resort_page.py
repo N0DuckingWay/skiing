@@ -152,7 +152,8 @@ def test_how_far_a_prediction_can_be_trusted(tmp_path):
           trustText(T,0,r("test_out",[0,0,0,1000],[3])),trustText(T,0,r("held_back",null,null)),
           trustText(T,0,r("unrated",null,null)),trustText(T,0,r("dev_unseen",[600,400,0,0],[0])),
           trustText(T,0,r("dev_unseen",[599,401,0,0],[0]))]))""")
-    assert got[:5] == ["On development runs, predictions this sure matched the official rating in 62% of 3,410 runs.",
+    assert got[:5] == ["On development runs mapped as lines, predictions this sure matched the official rating in 62% of 3,410 "
+                       "runs.",
                        UNCHECKED, "", "", ""]
     assert "3,410" in got[5] and "40% of 10 runs" in got[6]                     # a band holds its lower limit
 
@@ -170,8 +171,8 @@ def test_the_verdict(tmp_path):
                    "Official: Expert (mapped as extreme). Model: Easy, three classes easier. The model gave Expert under 1%.",
                    "Official: none. Model: Advanced.", "Official: freeride. Model: Expert.", "",
                    "Official: Advanced. No prediction.", "No prediction.",      # of a run without a rating
-                   "Official: not shown, because a run in or around this resort is held back for the final test, and this one "
-                   "may be a second drawing of it. No prediction.", ""]
+                   "Official: not shown, because a run or run area in or around this resort is held back for the final test, "
+                   "and this one may be a second drawing of it. No prediction.", ""]
 
 
 @needs_jsc
@@ -216,9 +217,10 @@ def test_figures_beside_what_is_usual(tmp_path):
     assert rows["length_m"]["value"] == "1,235 m" and rows["dem_source"]["value"] == "usgs-1m"
     assert (rows["gladed"]["label"], rows["gladed"]["value"]) == ("Tagged as gladed", "yes")
     assert rows["grooming_cat"]["value"] == "no tag (unknown)" and "grp_n_runs" not in rows             # it is in the ranks
-    assert rows["slope_p90_grp_rank"]["label"] == "Steepest tenth: steeper than 81% of the 143 runs in and around this resort"
-    assert rows["steepest_100m_grp_rank"]["label"].startswith("Steepest 100 m: steeper than 99% of the 143 runs")
-    assert last["label"].startswith("Steepest tenth: steeper than 0% of the 8 runs")    # the gentlest is steeper than none
+    assert rows["slope_p90_grp_rank"]["label"] == ("Steepest tenth: steeper than 81% of the 143 runs and run areas in and around "
+                                                  "this resort")
+    assert rows["steepest_100m_grp_rank"]["label"].startswith("Steepest 100 m: steeper than 99% of the 143 runs and run areas")
+    assert last["label"].startswith("Steepest tenth: steeper than 0% of the 8 runs and run areas")       # it is the gentlest
     strip = rows["p90_grade_pct"]["strip"]
     assert strip["bars"][0] == {"from": pytest.approx(100 / 9), "to": pytest.approx(290 / 9)} and strip["bars"][2] is None
     assert strip["at"] == pytest.approx(45.6 / 0.9) and rows["length_m"]["strip"] is None
@@ -246,7 +248,7 @@ def test_the_notes_of_a_resort(tmp_path):
           say({named:false,label:"Runs near 45.12, -110.50"},[]),
           say({nearby:12,others:["Brighton Resort, UT","Solitude, UT"]},[...Array(12).fill(run("held_back")),run("unrated"),
             run("freeride"),run("freeride"),run("dropped"),run("test_in")],[1,2,3]),
-          say({nearby:1},[run("held_back"),run("test_out"),run("test_in")]),say({},[run("held_back",1,false)])]
+          say({nearby:1},[run("held_back"),run("test_out"),run("test_in")]),say({},[run("held_back",1,false)]),say({},[],[1])]
           .map(notes=>notes.map(note=>(note.banner?"! ":"")+note.text))))""")
     ground = "Where the ground is cut away, no heights were fetched; it is not flat."
     coarse = "! Most runs here rest at least partly on heights that are 30 m apart: short steep pitches are missing."
@@ -257,14 +259,18 @@ def test_the_notes_of_a_resort(tmp_path):
     assert got[5] == [
         "! 1 run here belongs to the final test. Look, but do not tune the model from what you see here.", ground,
         "12 runs are kept for the final test: their ratings and predictions are held back.",
-        "The model compares these runs with those of the whole area: this resort; Brighton Resort, UT; Solitude, UT.",
+        "The model compares a run with all runs and run areas of these resorts together: this resort; Brighton Resort, UT; "
+        "Solitude, UT.",
         "1 run has no official rating.", "2 runs are mapped as freeride, which is not a step on the scale.",
-        "1 run is left out of the modeling; choose it to see why.", "3 runs are mapped only as areas; the models rate lines.",
+        "1 run is left out of the modeling; choose it to see why.",
+        "3 runs are mapped only as areas. The models rate run areas too, but this page shows ratings and predictions of lines "
+        "only.",
         "12 runs have no resort name in OpenStreetMap and are shown here because this is the nearest resort."]
     assert got[6][0].startswith("! 2 runs here belong to the final test.")
     assert got[6][2:] == [held, "1 run has no resort name in OpenStreetMap and is shown here because this is the nearest resort."]
     look = "Look, but do not tune the model from what you see here."
     assert got[7] == [f"! 1 run here belongs to the final test. {look}", ground, held]          # a resort that no model saw
+    assert got[8][1].startswith("1 run is mapped only as an area. The models rate run areas too")
 
 
 # ---------------------------------------------------------------- the height profile
@@ -608,7 +614,7 @@ def test_what_moving_over_a_run_shows(tmp_path):
     assert got == [["Mine", "Official rating: intermediate", "Candidate 2 (F5): advanced"],
                    ["Unnamed", "Official rating: held back"],
                    ["X", "Official rating: none", "Candidate 2 (F5): expert"], ["Y", "Left out of the modeling"],
-                   ["Z", "Mapped as an area: no prediction"]]
+                   ["Z", "Mapped as an area: rating and prediction are not shown"]]
 
 
 # ---------------------------------------------------------------- the address
@@ -687,11 +693,22 @@ def test_the_page_has_the_panel_and_its_notes():
     html = html_of()
     assert all(f'id="{name}"' in html for name in ("panel", "profile", "tiles", "evidence", "list", "note"))
     for words in ("no heights were fetched", "do not tune the model", "kept for the final test", "too few runs to judge",
-                  "What this run looks like", "compares these runs with those of the whole area",
+                  "What this run looks like", "compares a run with all runs and run areas of these resorts together",
                   "The model never saw this resort", "The model trained on other runs of this resort"):
         assert words in html
     assert ("Harder (higher) = the most probable class of the model is above the official rating; easier (lower) = below it. "
             "Within 1 and within 2 include the runs rated the same.") in re.sub(r"\s+", " ", html)
+
+
+def test_the_page_says_what_it_counts():
+    """Its shares are about lines and those of the dashboard about areas too, so a reader must know why they differ."""
+    html = re.sub(r"\s+", " ", html_of())
+    assert ("These shares, the table and the list below are about runs mapped as lines. The dashboard counts run areas too, so "
+            "its shares differ from these.") in html
+    assert "of the development runs of each class that are mapped as lines" in html.replace('" + `', "").replace('" + "', "")
+    texts = " ".join([html, *(text for _, _, text in rs.KINDS.values()), *(label for label, _, _ in rs.FIGURES.values())])
+    assert not re.search("rate lines|only rate|rate only", texts) and "among the runs around" not in texts
+    assert rs.KINDS["area"][2].endswith("The models rate this area, but this page shows ratings and predictions of lines only.")
 
 
 def test_the_page_holds_no_control_character_and_the_sorted_column_an_arrow():
@@ -1204,7 +1221,7 @@ def test_the_panel_says_all_about_a_run(tmp_path):
     assert seen["odds"][1] == [["100", ""], ["100", "official"], ["700", ""], ["100", ""]] and len(seen["odds"]) == 3
     assert said[5] == "The models disagree with each other: two say Intermediate, one says Advanced."
     assert said[6].endswith("matched the official rating in 62% of 3,410 runs.") and said[7] == "What this run looks like"
-    assert "steeper than 45% of the 20 runs in and around this resort" in said[8] and "Length 280 m" in said[8]
+    assert "steeper than 45% of the 20 runs and run areas in and around this resort" in said[8] and "Length 280 m" in said[8]
     assert "Steepest tenth, along the run 20% grade (11°)" in said[8]
     assert seen["strips"] == ["easy: 10% grade (6°) to 29% grade (16°); intermediate: 18% grade (10°) to 44% grade (24°); "
                               "advanced: 29% grade (16°) to 65% grade (33°); expert: 39% grade (21°) to 90% grade (42°)"]
@@ -1233,7 +1250,8 @@ def test_the_panel_of_the_other_kinds_of_runs(tmp_path):
     assert unrated["parts"][3] == "Official: none. Model: Expert." and "Outlined" not in unrated["parts"][4]
     assert unrated["parts"][6] == UNCHECKED
     assert len(area["parts"]) == 3 and area["parts"][0] == "Bowl"
-    assert area["parts"][2] == "Mapped as an area Mapped as an area without a centre line. The models only rate lines."
+    assert area["parts"][2] == ("Mapped as an area Mapped as an area without a centre line. The models rate this area, but this "
+                                "page shows ratings and predictions of lines only.")
     assert area["profile"] is False and area["warnings"] == ""
 
 
@@ -1288,7 +1306,7 @@ def test_one_way_differences_of_a_large_resort(tmp_path):
         notes: TAGS.note.text });""", "#resort=w1", index, {"w1": made_up_resort("w1", many)})
     assert seen["tiles"][:2] == ["Same rating 67% (20 of 30 runs)", "Rated harder 33% (10 of 30 runs)"]
     assert seen["text"] == "Most differences here go one way. The resort may simply rate softer than others."
-    assert "whole area: this resort; Brighton, UT." in seen["notes"] and "called after a mapped place" in seen["notes"]
+    assert "together: this resort; Brighton, UT." in seen["notes"] and "called after a mapped place" in seen["notes"]
 
 
 @needs_jsc

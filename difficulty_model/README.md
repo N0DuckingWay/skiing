@@ -16,7 +16,7 @@ The scripts read the outputs of `osm_data/elevation.py` and `osm_data/run_featur
 | 2 | `clean_dataset.py` | Repairs, flags or drops doubtful runs, lists them for review with OSM links, and sets the test runs aside |
 | 3 | `train_models.py` | Chooses predictors, tunes the models and fixes the three candidates, without looking at the test runs |
 | 4 | `evaluate_models.py` | Scores the candidates once on both sets of test runs |
-| 5 | `resort_viewer.py` | Draws every resort in 3D with its runs, each with its official rating beside what the models predict |
+| 5 | `resort_viewer.py` | Draws every resort in 3D with its runs, each run line with its official rating beside what the models predict |
 | 6 | `model_dashboard.py` | Puts all results on one HTML page |
 | 7 | `process_pages.py` | Writes the pages that document every step |
 
@@ -85,7 +85,7 @@ Reads `difficulty_dataset.csv`, and the run lines and run areas of `ski_nature_m
 | `difficulty_cleaning_review.csv/.html` | Every run that was dropped, repaired, only scored, merged from different ratings, or kept although it lies along a longer run, with links to openstreetmap.org |
 | `difficulty_same_ground_review.csv/.html` | Every pair of runs on the same ground (see below), which must be on the same side of a split: both runs with links to openstreetmap.org, the metres of the line inside the area or, for two areas, the percent of the smaller one that both have, the resort, the group, the trail and the split. It never shows a rating |
 
-Until the final test of these runs is done (`candidates.json` says so), `difficulty_cleaning_review` leaves out the ratings of the test runs, and of dropped runs in the groups of test runs, because such a run may be a test run mapped twice. The column `rating_note` marks these rows. Run the script again after the final test: it then puts the ratings in. If the dataset is built again and the modelled runs or their splits are no longer the same, the ratings are left out again, because some of the test runs were never tested. When only the review files are to be written again, or one of them is missing, the dataset and `difficulty_cleaning.json` stay as they are.
+Until the final test of these runs is done (`candidates.json` says so), `difficulty_cleaning_review` leaves out the ratings of the test runs, and of dropped runs in the groups of test runs, because such a run may be a test run mapped twice. The column `rating_note` marks these rows. Only that a dropped run is rated freeride is still shown, because that is no rating on the scale. Run the script again after the final test: it then puts the ratings in. If the dataset is built again and the modelled runs or their splits are no longer the same, the ratings are left out again, because some of the test runs were never tested. When only the review files are to be written again, or one of them is missing, the dataset and `difficulty_cleaning.json` stay as they are.
 
 | Added column | Meaning |
 |---|---|
@@ -245,7 +245,9 @@ So the difference between the two rows shows what fitting without the other runs
 When the runs allow no fit, the figures are missing and `note` says why; the log says it too. The file has no rows when `model_config.py` changed since the candidates were frozen, because such refits would say nothing about them.
 
 ## Step 5: the 3D page (`resort_viewer.py`)
-Draws every resort in 3D with its ground, runs, run areas and lifts, and sets the official rating of each run beside what the three candidates predict. It only shows predictions that steps 3 and 4 stored; it fits and predicts nothing.
+Draws every resort in 3D with its ground, runs, run areas and lifts, and sets the official rating of each run line beside what the three candidates predict. It only shows predictions that steps 3 and 4 stored; it fits and predicts nothing.
+
+**The page is about runs mapped as lines.** The models rate run areas like any other run, but here a run that is mapped only as an area is an outline with a name, without rating and prediction. So only run lines count for the shares of a resort, for the usual range of each figure and for how often predictions as sure as the one shown were right. The shares differ from those of the dashboard, which counts areas too. Only the rank of a run beside its neighbours, and how many these are, count lines and areas; the page then says "runs and run areas".
 
 It reads heights, as `elevation.py` does. So activate the conda env before you run it (`conda activate coding-projects`; it sets `PROJ_NETWORK=ON`), and make sure that `cdn.proj.org` can be reached. Otherwise heights on USGS data differ by up to 0.3 m.
 
@@ -262,19 +264,20 @@ PROJ_NETWORK=ON python difficulty_model/resort_viewer.py --data-dir "/Users/zdho
 
 The folder `resorts/` must stay beside the page, or the page has nothing to show. The links from and to the other two pages work as long as all three stay in one folder.
 
-**Test runs stay hidden until the final test.** Until the final test of the present candidates is finished, neither the page nor its files hold the rating of a test run or a prediction for it. A dropped run whose group holds such test runs shows no rating either, because it may be one of them mapped a second time; its panel says so.
+**Test runs stay hidden until the final test.** Until the final test of the present candidates is finished, neither the page nor its files hold the rating of a test run or a prediction for it. A dropped run whose group holds such test runs, lines or areas, shows no rating either, because it may be one of them mapped a second time; its panel says so. This is stricter than the review files of step 2, which still say of a dropped run that it is rated freeride.
 
 The script stops and leaves the old files as they are, among others:
 
 - when the map or the heights changed since step 1: run the steps again from step 1 first;
 - when step 1 ran again and step 2 did not, so that the runs are those of an older dataset: run `clean_dataset.py` first;
+- when the results of the final test are not complete (`metrics.json`, `predictions_all_runs.csv` and `test_predictions.csv`), or the shares counted on the page are not those of the run lines in the stored predictions;
 - when fewer than half of the points of a resort's runs have known ground below them. Then the heights could not be read, most likely because `cdn.proj.org` was out of reach.
 
 | Option | What it does |
 |---|---|
 | `--quick` | Works on the results of the smoke test in `model/quick/`, which mean nothing. The real test runs stay hidden there for good |
 | `--resorts TEXT ...` | Builds only the resorts whose label contains one of the texts, for a quick look. They get a page of their own, `difficulty_model_resorts_part.html`, with its files in `resorts_part/`; the full page stays as it is |
-| `--report` | Prints what a build would hold: the runs by kind, and the resorts with coarse ground. Writes nothing |
+| `--report` | Prints what a build would hold: the run lines by kind, how many runs are mapped only as areas, and the resorts with coarse ground. Writes nothing |
 | `--force` | Builds everything again. Without it, files that are up to date are left alone, and when only the code of the page changed, only the page is written again |
 
 **In a full build, run steps 5, 6 and 7 in this order.** The dashboard and the process pages warn when the 3D page shows other models than the present candidates, or was built before their final test.

@@ -78,7 +78,9 @@ KINDS = {   # kind of run -> (what a comparison with its rating is worth: "dev",
                  "Mapped as freeride, which is a type of terrain and not a step between easy and expert. The model was not "
                  "trained on such runs."),
     "dropped": ("", "Left out", "Left out of the modeling:"),       # the page adds the rule that dropped it
-    "area": ("", "Mapped as an area", "Mapped as an area without a centre line. The models only rate lines."),
+    "area": ("", "Mapped as an area",
+             "Mapped as an area without a centre line. The models rate this area, but this page shows ratings and predictions of "
+             "lines only."),
 }
 WARNINGS = {    # code -> what to be careful about, in the order in which a run's warnings are listed
     "tiny_group": "No comparison with neighbouring runs: too few runs here.",
@@ -104,9 +106,9 @@ FIGURES = {     # column of the dataset -> (label, unit, decimals shown; None = 
     "along_over_30_pct": ("Share over 30°, along the run", "%", 0),
     "slope_over_40_pct": ("Share over 40°, ground slope", "%", 0),
     "along_over_40_pct": ("Share over 40°, along the run", "%", 0),
-    "slope_p90_grp_rank": ("Rank among the runs around it, steepest tenth (1 = steepest)", "", 2),
-    "steepest_100m_grp_rank": ("Rank among the runs around it, steepest 100 m (1 = steepest)", "", 2),
-    "grp_n_runs": ("Runs in and around this resort", "", 0),
+    "slope_p90_grp_rank": ("Rank among the runs and run areas around it, steepest tenth (1 = steepest)", "", 2),
+    "steepest_100m_grp_rank": ("Rank among the runs and run areas around it, steepest 100 m (1 = steepest)", "", 2),
+    "grp_n_runs": ("Runs and run areas in and around this resort", "", 0),
     "vertical_m": ("Vertical", "m", 0),
     "length_m": ("Length", "m", 0),
     "ele_max": ("Highest point", "m", 0),

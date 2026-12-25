@@ -6,14 +6,20 @@ lies on. A browser may not read other files from a page opened from disk, but it
 file is a script of three lines that stores one JSON object (read_js reads it back). resort_shapes.py says
 what a resort is and which shape everything has; resort_page.py holds the text of the page.
 
+The page rates runs mapped as lines only. A run that is mapped only as an area is an outline with a name,
+although the models rate it like any other run. So every count, share, range and band of the page is about
+lines. Only two figures of a line come from all runs, areas included: its rank in its group and the size of
+the group (clean_dataset.py).
+
 This script only reads predictions that train_models.py and evaluate_models.py stored. It never fits a
 model and never predicts.
 
 The test lock: until the final test of the frozen candidates is finished (tests_open), no file holds the
 rating of a run of the test sets, a prediction for it or anything that gives them away. They are taken out
 as soon as the dataset is read (hide_ratings), because a value in a file can be read whatever the page
-shows. Every dropped run whose group holds such runs loses its rating too, whatever rule dropped it: it may
-be a test run mapped a second time (drawn_twice). In a quick run the real test sets stay closed for good.
+shows. Every dropped run whose group holds such runs, lines or areas, loses its rating too, whatever rule
+dropped it: it may be a test run mapped a second time (drawn_twice). In a quick run the real test sets stay
+closed for good.
 
 Output (in <data-dir>/model/):
     resorts/index.js          every resort, and what all resorts share: the kinds of run, the figures, what
@@ -159,8 +165,8 @@ def input_files(data: Path, quick: bool) -> dict[str, Path]:
     for path, step in (needed | {folder / tm.model_file(name): training for name in tm.MODEL_NAMES}).items():
         if not path.exists():
             sys.exit(f"Missing {path}. Run {step} first.")
-    optional = (folder / ALL_RUNS_NAME, folder / "metrics.json", (out / INPUT_NAME).with_suffix(".json"), out / STATES_NAME,
-                dem / MANIFEST_NAME)
+    optional = (folder / ALL_RUNS_NAME, folder / ev.PREDICTIONS_NAME, folder / "metrics.json",
+                (out / INPUT_NAME).with_suffix(".json"), out / STATES_NAME, dem / MANIFEST_NAME)
     return {f"{path.parent.name}/{path.name}": path for path in (*needed, *(path for path in optional if path.exists()))}
 
 
@@ -280,7 +286,8 @@ def tests_open(folder: Path, frozen: dict, data_path: Path, quick: bool) -> bool
     if quick or not ev.was_scored(frozen):
         return False
     metrics = read_json(folder / "metrics.json") or {}
-    if (metrics.get("candidates_md5") != frozen["candidates_md5"] or not (folder / ALL_RUNS_NAME).exists()
+    if (metrics.get("candidates_md5") != frozen["candidates_md5"]
+            or not all((folder / name).exists() for name in (ALL_RUNS_NAME, ev.PREDICTIONS_NAME))
             or metrics.get("inputs") != ev.input_signatures(folder, data_path)):
         sys.exit("The test results are missing or belong to another training; run evaluate_models.py again.")
     return True
@@ -290,7 +297,7 @@ def drawn_twice(df: pd.DataFrame, held: pd.Series) -> pd.Series:
     """Find the runs that may be a held-back run mapped a second time.
 
     Args:
-        df: The runs, with group_id and status.
+        df: All runs, lines and areas, with group_id and status: the held-back run can be an area.
         held: Whether each run is held back, with the index of df.
 
     Returns:
@@ -301,25 +308,28 @@ def drawn_twice(df: pd.DataFrame, held: pd.Series) -> pd.Series:
     return (df["status"] == "dropped") & df["group_id"].isin(df.loc[held, "group_id"])
 
 
-def hide_ratings(df: pd.DataFrame, opened: bool) -> pd.DataFrame:
+def hide_ratings(df: pd.DataFrame) -> pd.DataFrame:
     """Take out the ratings that nobody may see yet.
 
+    This is stricter than the review files of the cleaning (clean_dataset.hide_ratings), which still say of a dropped
+    run that it is freeride. That is no rating on the scale, but the page has no need to say it.
+
     Args:
-        df: The runs, with kind and RATING_COLUMNS.
-        opened: Whether the final test is finished.
+        df: The runs, with kind, twin and RATING_COLUMNS.
 
     Returns:
-        A copy of df in which RATING_COLUMNS are empty for the held-back runs and, before the end of the final
-        test, for the dropped runs that may repeat one (drawn_twice).
+        A copy of df in which RATING_COLUMNS are empty for the held-back runs and for the dropped runs that may
+        repeat one (twin). Once the final test is finished there are neither.
     """
-    held = df["kind"] == "held_back"
-    if not opened:
-        held = held | drawn_twice(df, held)
+    held = (df["kind"] == "held_back") | df["twin"]
     return df.assign(**{column: df[column].mask(held) for column in RATING_COLUMNS})
 
 
 def read_runs(data_path: Path, quick: bool, opened: bool) -> pd.DataFrame:
-    """Read the dataset without the ratings that nobody may see yet.
+    """Read the runs mapped as lines, without the ratings that nobody may see yet.
+
+    Everything that depends on the other runs of a group is worked out before the run areas are left out: the test runs
+    of a group can all be areas, and so can the runs that the models learned from there.
 
     Args:
         data_path: difficulty_model_data.csv.
@@ -327,11 +337,19 @@ def read_runs(data_path: Path, quick: bool, opened: bool) -> pd.DataFrame:
         opened: Whether the final test is finished (tests_open).
 
     Returns:
-        Every run, dropped ones too, with the column kind added (resort_shapes.KINDS).
+        Every run line, dropped ones too, numbered from 0, with four more columns:
+          kind: a key of resort_shapes.KINDS.
+          twin: whether its rating is taken out because the run may repeat a held-back one (drawn_twice).
+          seen: whether its group has development runs, on which the models were trained.
+          near_tests: whether its group has runs of the test sets by their split. self_checks finds out with it, and without
+            kind and twin, which ratings must not be in a file.
     """
     df = mc.read_table(data_path).copy()        # copy: a table from a wide CSV lies in pieces, and pandas warns when it grows
     df["kind"] = rs.run_kinds(df, ev.test_set_labels(df, quick), quick, opened)
-    return hide_ratings(df, opened)
+    df["twin"] = drawn_twice(df, df["kind"] == "held_back")
+    for column, own in (("seen", df["kind"] == "dev_unseen"), ("near_tests", df["split"].isin(list(mc.TEST_SETS)))):
+        df[column] = df["group_id"].isin(df.loc[own, "group_id"])
+    return hide_ratings(df)[df["is_area"] == 0].reset_index(drop=True)
 
 
 # ---------------------------------------------------------------- predictions
@@ -385,7 +403,7 @@ def usual_ranges(df: pd.DataFrame) -> dict[str, list[list[float | None]]]:
     """Say which figures are usual for each class.
 
     Args:
-        df: Development runs, with y and RANGE_FIGURES.
+        df: Development runs mapped as lines, with y and RANGE_FIGURES.
 
     Returns:
         For each figure one pair per class: the 10th and the 90th percentile over its runs, None without runs.
@@ -400,7 +418,7 @@ def trust_bands(y: np.ndarray, proba: np.ndarray) -> list[dict]:
     """Count how often a model is right when it is about this sure.
 
     Args:
-        y: The rating of each development run.
+        y: The rating of each development run that is mapped as a line.
         proba: The probabilities a candidate gives them.
 
     Returns:
@@ -791,24 +809,22 @@ def run_facts(df: pd.DataFrame, proba: np.ndarray, nearby: pd.Series) -> dict[st
 
     Returns:
         osm_key -> the fields of the run in its file, all but l. c and p are None for a run that some candidate has
-        no prediction for. twin says that the rating is kept back because the run may repeat a held-back one (drawn_twice).
+        no prediction for. seen and twin are the columns of read_runs.
     """
     predicted = np.isfinite(proba).all(axis=(0, 2))
     given, chances = [None] * len(df), [None] * len(df)
     classes = np.stack([mm.hard_class(own[predicted]) for own in proba], axis=1)    # from the probabilities before rounding
     for i, own, thousandths in zip(np.flatnonzero(predicted), classes, np.rint(1000 * proba[:, predicted]).swapaxes(0, 1)):
         given[i], chances[i] = own.tolist(), thousandths.astype(int).tolist()
-    trained_on = set(df.loc[df["kind"] == "dev_unseen", "group_id"])
-    facts, twins = {}, drawn_twice(df, df["kind"] == "held_back")
-    for row, own, thousandths, codes, twin in zip(df.to_dict("records"), given, chances,
-                                                  rs.run_warnings(df, nearby, df["kind"]), twins.tolist()):
+    facts = {}
+    for row, own, thousandths, codes in zip(df.to_dict("records"), given, chances, rs.run_warnings(df, nearby, df["kind"])):
         pieces = (text(row["merged_ids"]) or "").split(";")
         facts[row["osm_key"]] = {
             "k": row["osm_key"], "n": text(row["name"]),
             "at": [round(row["lat"], PLACE_DIGITS), round(row["lon"], PLACE_DIGITS)], "kind": row["kind"],
             "y": None if pd.isna(row["y"]) else int(row["y"]), "raw": text(row["difficulty_raw"]), "c": own, "p": thousandths,
-            "f": [short(row[column]) for column in rs.FIGURES], "w": codes, "seen": row["group_id"] in trained_on,
-            "drop": text(row["drop_rule"]), "twin": twin, "also": text(row["label_conflict_values"]),
+            "f": [short(row[column]) for column in rs.FIGURES], "w": codes, "seen": row["seen"],
+            "drop": text(row["drop_rule"]), "twin": row["twin"], "also": text(row["label_conflict_values"]),
             "m": pieces if len(pieces) > 1 else None}
     return facts
 
@@ -856,12 +872,12 @@ def shared_facts(frozen: dict, df: pd.DataFrame, proba: np.ndarray) -> dict:
 
     Args:
         frozen: The content of candidates.json.
-        df: All runs (read_runs), also those of resorts that are not built.
+        df: All run lines (read_runs), also those of resorts that are not built.
         proba: Their probabilities (run_predictions).
 
     Returns:
         A part of index.js: candidates_md5, frozen_at, classes, models, kinds, warnings, drops, figures, ranges and
-        trust. The last two are worked out from development runs only.
+        trust. The last two are worked out from the development runs mapped as lines only.
     """
     rated = (df["kind"] == "dev_unseen").to_numpy() & np.isfinite(proba).all(axis=(0, 2))
     return {
@@ -939,23 +955,26 @@ def share_counts(runs: list[dict]) -> dict[str, dict[str, np.ndarray]]:
     return counts
 
 
-def stored_counts(oof: pd.DataFrame, stand_ins: set[str], metrics: dict | None) -> dict[str, dict[str, np.ndarray]]:
+def stored_counts(oof: pd.DataFrame, tested: pd.DataFrame | None, lines: set[str],
+                  stand_ins: set[str]) -> dict[str, dict[str, np.ndarray]]:
     """Take the counts that the files must agree with from the results of the training and of the final test.
+
+    They are counted here from the stored predictions, because the counts in metrics.json include the run areas.
 
     Args:
         oof: The table of oof_predictions.csv.
+        tested: The table of test_predictions.csv, or None if no test runs are shown.
+        lines: osm_key of all run lines.
         stand_ins: osm_key of the development runs that a quick run tests on.
-        metrics: The content of metrics.json, or None if no test runs are shown.
 
     Returns:
-        The same as share_counts, without "test" when metrics is None.
+        The same as share_counts, without "test" when tested is None.
     """
-    own, counts = oof[~oof["osm_key"].isin(stand_ins)], {}
+    sources, counts = {"dev": oof[~oof["osm_key"].isin(stand_ins)]} | ({} if tested is None else {"test": tested}), {}
     for name in ev.CANDIDATES:
-        rows = own[own["model"] == name]
-        counts[name] = {"dev": mm.confusion(rows["y"].to_numpy(int), rows[ev.PROBA].to_numpy())}
-        if metrics is not None:
-            counts[name]["test"] = np.sum([metrics["confusion"][test_set][name] for test_set in mc.TEST_SETS.values()], axis=0)
+        own = {evidence: table[(table["model"] == name) & table["osm_key"].isin(lines)] for evidence, table in sources.items()}
+        counts[name] = {evidence: mm.confusion(rows["y"].to_numpy(int), rows[ev.PROBA].to_numpy())
+                        for evidence, rows in own.items()}
     return counts
 
 
@@ -969,7 +988,7 @@ def share_problems(counts: dict, stored: dict) -> list[str]:
     Returns:
         One message for each candidate and kind of evidence whose shares (model_metrics.match_shares) differ.
     """
-    sources, problems = {"dev": "oof_predictions.csv", "test": "metrics.json"}, []
+    sources, problems = {"dev": "oof_predictions.csv", "test": ev.PREDICTIONS_NAME}, []
     for name, by_evidence in stored.items():
         for evidence, right in by_evidence.items():
             ours, theirs = (list(mm.match_shares(np.asarray(table)).values()) for table in (counts[name][evidence], right))
@@ -985,7 +1004,8 @@ def self_checks(shapes: list[dict], entries: list[dict], df: pd.DataFrame, opene
     Args:
         shapes: What file_shapes read back.
         entries: The resorts of the index.
-        df: All runs (read_runs). Which of them are test runs is worked out again from split, not from kind.
+        df: All run lines that have heights (read_runs). Which ratings must not be in a file is worked out again from split,
+            status and near_tests, not from kind and twin.
         opened: Whether the final test is finished.
         full: Whether the files are those of all resorts.
         sizes: The size of each file in bytes.
@@ -994,19 +1014,22 @@ def self_checks(shapes: list[dict], entries: list[dict], df: pd.DataFrame, opene
         Failure messages (empty if all is well).
     """
     table, fails = pd.DataFrame(shapes), []
-    runs = table[table["what"] == "runs"]
+    runs, areas = (table[table["what"] == what] for what in ("runs", "areas"))
 
     def expect(wrong: pd.Series, keys: pd.Series, words: str) -> None:
         """Note a failure if wrong is true for one of the keys."""
         if wrong.any():
             fails.append(f"{words}: {example(keys[wrong])}")
 
-    held = df["split"].isin(list(mc.TEST_SETS)) & (not opened)
-    secret = runs["k"].isin(df.loc[held | drawn_twice(df, held), "osm_key"]) | (runs["kind"] == "held_back")
+    closed = (df["split"].isin(list(mc.TEST_SETS)) | (df["status"] == "dropped") & df["near_tests"]) & (not opened)
+    secret = runs["k"].isin(df.loc[closed, "osm_key"]) | (runs["kind"] == "held_back")
     tells = runs[list(SECRET_FIELDS)].notna().any(axis=1) | runs["w"].map(lambda codes: "mixed_rating" in codes).astype(bool)
     expect(secret & tells, runs["k"], "a run held back for the final test shows a rating or a prediction")
     expect(runs["kind"].isin(["test_out", "test_in"]) & (not opened), runs["k"],
            "the final test is not finished, but a test run is shown")
+    more = areas.drop(columns=["file", "what", "k", "n", "at", "drawn"]).notna().any(axis=1)
+    expect(more, areas["k"], "a run area shows more than its name and place")
+    expect(~runs["k"].isin(df["osm_key"]), runs["k"], "a run that is no run line of the dataset")
     times = df["osm_key"].map(runs["k"].value_counts()).fillna(0)
     expect(times > 1, df["osm_key"], "in more than one file")
     if full:
@@ -1145,7 +1168,9 @@ def print_report(scenes: dict, kinds: pd.Series, target: Path, part: bool) -> No
     """
     resorts, areas = scenes["resorts"], scenes["areas"]
     runs = [key for entry in resorts.index for key in scenes["runs"][entry]]
-    print(f"{len(resorts):,} resorts, {len(runs):,} runs, {areas['entry'].isin(resorts.index).sum():,} runs mapped only as areas")
+    shown = int(areas["entry"].isin(resorts.index).sum())
+    print(f"{len(resorts):,} resorts, {len(runs):,} run lines, {shown:,} "
+          f"{'run mapped only as an area' if shown == 1 else 'runs mapped only as areas'}")
     for kind, n in kinds[runs].value_counts().reindex(rs.KINDS).dropna().items():
         print(f"  {kind:<14}{int(n):>8,}")
     steps = {row["label"]: lay_out_entry(scenes, entry, no_heights)["grid"]["step"] for entry, row in resorts.iterrows()}
@@ -1202,10 +1227,12 @@ def main(argv: list[str] | None = None) -> None:
 
     df = read_runs(data_path, quick, opened)
     if metrics is not None and metrics["candidates_md5"] != frozen["candidates_md5"]:
-        metrics = None          # the results of earlier candidates, and predictions_all_runs.csv holds theirs
-    has_all = metrics is not None and (folder / ALL_RUNS_NAME).exists()
+        metrics = None          # the results of earlier candidates, and the predictions beside them are theirs
     oof = mc.read_table(folder / "oof_predictions.csv")
-    proba, failures = run_predictions(df, oof, mc.read_table(folder / ALL_RUNS_NAME) if has_all else None)
+    results = [folder / name for name in (ALL_RUNS_NAME, ev.PREDICTIONS_NAME)]
+    has_all = metrics is not None and all(path.exists() for path in results)
+    all_runs, tested = (mc.read_table(path) if has_all else None for path in results)
+    proba, failures = run_predictions(df, oof, all_runs)
     stop_on_failures(failures)
     scenes = read_scenes(out, df, args.resorts)
     if args.report:
@@ -1227,7 +1254,8 @@ def main(argv: list[str] | None = None) -> None:
         failures = self_checks(shapes, entries, df[~df["osm_key"].isin(scenes["unmeasured"])], opened, not part, sizes)
         if not part:
             stand_ins = set(df.loc[df["kind"] == "pretend_test", "osm_key"])
-            failures += share_problems(counts, stored_counts(oof, stand_ins, metrics if opened or (quick and has_all) else None))
+            failures += share_problems(counts, stored_counts(oof, tested if opened or quick else None, set(df["osm_key"]),
+                                                             stand_ins))
         stop_on_failures(failures)
         shutil.rmtree(target, ignore_errors=True)
         tmp.rename(target)

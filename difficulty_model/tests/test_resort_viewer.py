@@ -1,6 +1,7 @@
 """Tests of resort_viewer.py: what the data files hold, and that nothing about a held-back test run gets into them.
 
-The tests run on a small made-up data folder (make_viewer_dir): twelve runs on a tilted plane. Its results are made up as well.
+The tests run on a small made-up data folder (make_viewer_dir): twelve run lines and two run areas on a tilted plane. Its results
+are made up as well.
 Only test_the_readers_take_what_the_scripts_write takes what the scripts really write, from quick_model_dir (conftest.py).
 
     python -m pytest difficulty_model/tests/test_resort_viewer.py
@@ -49,6 +50,10 @@ RUNS = pd.DataFrame([       # metres east and north of the corner of the plane; 
     columns=["osm_key", "group_id", "resort", "status", "split", "drop_rule", "difficulty_raw"])
 EAST = {"w1": 20, "w2": 45, "w3": 60, "w4": 70, "w5": 30, "w6": 35, "w7": 55, "w8": 400, "w9": 410, "w10": 480, "w11": 590,
         "w12": 402}         # Alpha lies within 70 m of the west edge; w11 lies over 500 m from every run of Alpha
+AREAS = pd.DataFrame([      # the run areas, rows of the dataset like the lines; w95 lies around w2, and w96 has no line
+    ("w95", "g0", "Alpha", "model", "dev", None, "expert"), ("w96", "g0", "Alpha", "model", "test_in", None, "easy")],
+    columns=RUNS.columns)
+STAND_INS = {"w2": "out", "w95": "out"}         # the pretend test runs of a quick run
 SECRET = ("y", "raw", "also", "c", "p")
 
 
@@ -68,21 +73,33 @@ def square(west, south, east, north):
     return shapely.transform(box, fx.to_lonlat, interleaved=False)
 
 
+OUTLINES = {"w95": square(40, 250, 50, 350), "w96": square(5, 250, 15, 350)}        # of the run areas
+
+
+def pretend(df, quick):
+    """ev.test_set_labels with the pretend test runs of these tests."""
+    return df["osm_key"].map(STAND_INS if quick else {}).fillna("")
+
+
 @functools.cache
 def some_rows():
-    """Twelve rows with every column of the real dataset."""
-    return make_model_frame().iloc[:len(RUNS)].reset_index(drop=True)
+    """A row with every column of the real dataset for each run."""
+    return make_model_frame().iloc[:len(RUNS) + len(AREAS)].reset_index(drop=True)
 
 
 def make_dataset(lines, ratings, rows):
-    """The twelve runs as difficulty_model_data.csv has them; ratings and rows as in make_viewer_dir."""
-    rated = RUNS.assign(difficulty_raw=[ratings.get(key, raw) for key, raw in zip(RUNS["osm_key"], RUNS["difficulty_raw"])])
+    """The lines and then the areas as difficulty_model_data.csv has them; ratings and rows as in make_viewer_dir."""
+    runs = pd.concat([RUNS, AREAS], ignore_index=True)
+    rated = runs.assign(difficulty_raw=[ratings.get(key, raw) for key, raw in zip(runs["osm_key"], runs["difficulty_raw"])])
     label = pd.Series([mc.normalize_label(raw)[0] for raw in rated["difficulty_raw"]])
-    own_lines = [lines[key] for key in RUNS["osm_key"]]
-    middle = shapely.get_coordinates(shapely.line_interpolate_point(own_lines, 0.5, normalized=True))
-    mixed, is_w2 = RUNS["osm_key"].isin(["w4", "w12"]), RUNS["osm_key"] == "w2"
+    own_lines, is_area = [lines[key] for key in RUNS["osm_key"]], runs["osm_key"].isin(AREAS["osm_key"])
+    middle = shapely.get_coordinates([*shapely.line_interpolate_point(own_lines, 0.5, normalized=True),
+                                      *shapely.centroid(list(OUTLINES.values()))])
+    mixed, is_w2 = runs["osm_key"].isin(["w4", "w12"]), runs["osm_key"] == "w2"
     table = some_rows().assign(
-        **rated, feature_id=RUNS["osm_key"], name=[f"Run {key}" for key in RUNS["osm_key"]],
+        **rated, feature_id=runs["osm_key"].mask(is_area), name=[f"Run {key}" for key in runs["osm_key"]],
+        is_area=is_area.astype(int), mapped_as=np.where(is_area, "area", "line"),
+        area_on_line=(runs["osm_key"] == "w95").astype(int),
         y=label.map(mc.TARGET_MAP), y6=label.map(dict(zip(mc.TARGET6_ORDER, range(6)))), lat=middle[:, 1], lon=middle[:, 0],
         country="US", dem_source="usgs-1m", label_conflict=mixed.astype(int), mixed_sources=is_w2.astype(int),
         label_conflict_values=np.where(mixed, "advanced;expert", None), merged_ids=np.where(is_w2, "w2;w202", None))
@@ -109,7 +126,7 @@ def make_maps(data_dir, lines):
                                                                     in (lines["w1"], *lifts.values())]),
         "multipolygons": gpd.GeoDataFrame({
             "osm_id": None, "osm_way_id": ["95", "96"], "name": [None, "The Bowl"], "piste_name": None, "piste_type": "downhill",
-            "landuse": None, "other_tags": None}, geometry=[square(40, 250, 50, 350), square(5, 250, 15, 350)]),
+            "landuse": None, "other_tags": None}, geometry=list(OUTLINES.values())),
         "other_relations": gpd.GeoDataFrame({"name": ["A trail"], "type": ["route"], "other_tags": ["{'route': 'hiking'}"]},
                                             geometry=[shapely.GeometryCollection([shapely.Point(fx.to_lonlat(fx.X0, fx.Y0))])]),
         "points": gpd.GeoDataFrame({"name": ["Test Peak", "A tree"], "natural": ["peak", "tree"]},
@@ -147,34 +164,35 @@ def write_training(folder, data_path, candidates, refreeze=False):
 
 
 def write_results(folder, data_path, df, oof, quick):
-    """What evaluate_models.py leaves behind: a prediction for every run that is not dropped, and the counts on the test runs."""
+    """What evaluate_models.py leaves behind: a prediction for every run that is not dropped, and those of the test runs again."""
     runs = df[df["status"] != "dropped"]
-    test_set = runs["osm_key"].map({"w2": "out"} if quick else {"w4": "in", "w8": "out", "w9": "out"}).fillna("").to_numpy()
+    test_set = (pretend(runs, True) if quick else runs["split"].map(mc.TEST_SETS).fillna("")).to_numpy()
     fitted_on = ((runs["split"] == "dev") & (test_set == "")).to_numpy()
     table = runs[["osm_key", "feature_id", "status", "split"]].assign(prediction_type=np.where(fitted_on, "oof", "final"))
-    confusion = {"out": {}, "in": {}}
+    tested = []
     for i, name in enumerate(ev.CANDIDATES):
         proba = chances(runs, 100 + i)
         proba[fitted_on] = oof[oof["model"] == name].set_index("osm_key").loc[runs["osm_key"][fitted_on], ev.PROBA]
         table[[f"{name}_{column}" for column in ev.PROBA]] = proba
         table[f"{name}_class"], table[f"{name}_score"] = mm.hard_class(proba), mm.expected_score(proba)
-        for where, counts in confusion.items():
-            counts[name] = mm.confusion(runs["y"][test_set == where].astype(int), proba[test_set == where]).tolist()
+        own = runs.loc[test_set != "", ["osm_key", "group_id", "y"]].assign(model=name, test_set=test_set[test_set != ""])
+        tested.append(own.assign(**dict(zip(ev.PROBA, proba[test_set != ""].T))))
     table.to_csv(folder / "predictions_all_runs.csv", index=False)
+    pd.concat(tested).to_csv(folder / "test_predictions.csv", index=False)
     frozen = json.loads((folder / "candidates.json").read_text())
     (folder / "metrics.json").write_text(json.dumps({
-        "candidates_md5": frozen["candidates_md5"], "inputs": ev.input_signatures(folder, data_path), "confusion": confusion}))
+        "candidates_md5": frozen["candidates_md5"], "inputs": ev.input_signatures(folder, data_path)}))
 
 
 def make_viewer_dir(tmp_path, state="closed", quick=False, ratings={}, rows={}):
-    """Write a small data folder: twelve runs, two run areas and two lifts on a tilted plane of 600 by 600 m.
+    """Write a small data folder: twelve run lines, two run areas and two lifts on a tilted plane of 600 by 600 m.
 
     Args:
         tmp_path: The data folder to fill.
         state: How far the final test is: "closed" (never opened), "crashed" (opened and not completed), "open"
             (completed, with results) or "refrozen" (as open, then other candidates were frozen).
-        quick: Whether the training and its results are those of a --quick run, with w2 as pretend test run.
-        ratings: osm_key -> another rating than that of RUNS.
+        quick: Whether the training and its results are those of a --quick run, with STAND_INS as pretend test runs.
+        ratings: osm_key -> another rating than that of RUNS or AREAS.
         rows: osm_key -> other values for some columns of its row in the dataset.
 
     Returns:
@@ -275,7 +293,7 @@ def test_after_the_opening_test_runs_show_the_stored_prediction(tmp_path):
 def test_a_quick_build_never_shows_a_real_test_run(tmp_path, monkeypatch):
     data_dir = make_viewer_dir(tmp_path, "open", quick=True)     # a real quick run records no opening; here only --quick protects
     monkeypatch.setattr(ev, "test_set_labels",
-                        lambda df, quick: df["osm_key"].map({"w2": "out"} if quick else {"w8": "out"}).fillna(""))
+                        lambda df, quick: pretend(df, True) if quick else df["osm_key"].map({"w8": "out"}).fillna(""))
     index, _, runs = built(data_dir, "--quick")
     stored = pd.read_csv(data_dir / "model" / "quick" / "predictions_all_runs.csv").set_index("osm_key")
     assert not index["opened"] and index["quick"]
@@ -289,13 +307,102 @@ def test_a_quick_build_never_shows_a_real_test_run(tmp_path, monkeypatch):
     assert runs["w2"]["c"] is None and sum(entry["test"] for entry in index["resorts"]) == 0
 
 
+# ---------------------------------------------------------------- run areas: rated by the models, but not shown with a rating
+
+DROPPED = {"status": "dropped", "split": None, "drop_rule": "R05"}         # what a dropped run has in the dataset
+MIXED = {"label_conflict": 1, "label_conflict_values": "advanced;expert"}
+
+
+@pytest.mark.parametrize("state", ["closed", "open"])
+def test_run_areas_in_the_dataset_change_nothing_about_the_lines(tmp_path, state):
+    """Only the lines are read, with the same kinds, marks and hidden ratings as in a dataset without areas."""
+    path, opened = make_viewer_dir(tmp_path, state) / "model" / tm.DATA_NAME, state == "open"
+    own = rv.read_runs(path, quick=False, opened=opened)
+    assert list(own["osm_key"]) == list(RUNS["osm_key"]) and list(own.index) == list(range(len(RUNS)))
+    table = pd.read_csv(path)
+    table[table["is_area"] == 0].to_csv(tmp_path / "lines.csv", index=False)
+    pd.testing.assert_frame_equal(own, rv.read_runs(tmp_path / "lines.csv", quick=False, opened=opened))
+
+
+@pytest.mark.parametrize("state", ["closed", "crashed", "refrozen", "open"])
+def test_a_held_back_area_keeps_the_ratings_of_the_dropped_runs_around_it_back(tmp_path, state):
+    """w10 may be the same run as w96, the only held-back run of its group, mapped a second time."""
+    data_dir = make_viewer_dir(tmp_path, state, rows={"w96": {"group_id": "g2", "split": "test"}, "w10": DROPPED | MIXED})
+    _, _, runs = built(data_dir)
+    if state == "open":
+        assert (runs["w10"]["y"], runs["w10"]["raw"], runs["w10"]["also"]) == (1, "intermediate", "advanced;expert")
+        assert not runs["w10"]["twin"] and "mixed_rating" in runs["w10"]["w"]
+    else:
+        assert all(runs["w10"][field] is None for field in SECRET)
+        assert runs["w10"]["twin"] and "mixed_rating" not in runs["w10"]["w"]
+
+
+def areas_as_known(df, *_):
+    """run_kinds with a mistake: every area passes for a development run."""
+    return real_kinds(df, *_).mask(df["is_area"] == 1, "dev_unseen")
+
+
+real_kinds = rv.rs.run_kinds
+
+
+@pytest.mark.parametrize("module, name, mistake", [
+    (rv.rs, "run_kinds", areas_as_known), (rv, "drawn_twice", lambda df, held: held & False)])
+def test_the_checks_find_a_dropped_run_beside_a_held_back_area(tmp_path, monkeypatch, capsys, module, name, mistake):
+    """They look for the test runs of a group in the split of all runs, not in the kinds and not among the lines alone."""
+    data_dir = make_viewer_dir(tmp_path, rows={"w96": {"group_id": "g2", "split": "test"}, "w10": DROPPED,
+                                               "w7": {"status": "score_only", "split": None, "drop_rule": None},
+                                               "w12": {"status": "score_only", "split": None, "drop_rule": None}})
+    monkeypatch.setattr(module, name, mistake)
+    with pytest.raises(SystemExit, match="Self-checks failed; no files written"):
+        rv.main(["--data-dir", str(data_dir)])
+    assert "held back for the final test shows a rating or a prediction: w10\n" in capsys.readouterr().out
+    assert not list((data_dir / "model").glob("*resorts*"))
+
+
+def test_the_models_know_a_resort_when_they_trained_on_a_run_area_there(tmp_path):
+    """w10 is without a rating. Its group has no other line, and in the first folder an area among the development runs."""
+    unrated = {"status": "score_only", "split": None}
+    folders = [make_viewer_dir(tmp_path / name, ratings={"w10": None}, rows=rows | {"w10": unrated})
+               for name, rows in (("a", {"w95": {"group_id": "g2"}}), ("b", {}))]
+    assert [built(folder)[2]["w10"]["seen"] for folder in folders] == [True, False]
+
+
+@pytest.mark.parametrize("state", ["closed", "crashed", "refrozen", "open"])
+def test_nothing_about_a_run_area_but_its_name_and_place_is_in_a_file(tmp_path, state):
+    """Neither its rating, nor a prediction for it, nor whether it shares ground with a line."""
+    other = {"y6": 3, "area_on_line": 0, "group_id": "g0"} | MIXED
+    folders = [make_viewer_dir(tmp_path / "a", state),
+               make_viewer_dir(tmp_path / "b", state, ratings={"w95": "easy", "w96": "advanced"},
+                               rows={"w95": other, "w96": other | {"area_on_line": 1}})]
+    if state in ("open", "refrozen"):
+        for name in ("predictions_all_runs.csv", "test_predictions.csv"):       # other predictions for the areas, too
+            table = pd.read_csv(folders[1] / "model" / name)
+            table.loc[table["osm_key"].isin(AREAS["osm_key"]), [c for c in table if re.search(r"p[0-3]$", c)]] = 0.25
+            table.to_csv(folders[1] / "model" / name, index=False)
+    (index, files, runs), (index_b, _, _) = [built(folder) for folder in folders]
+    (area,) = (area for file in files for area in file["areas"])
+    assert not set(AREAS["osm_key"]) & set(runs) and set(area) == {"k", "n", "at", "l"}
+    assert (area["k"], area["n"]) == ("w96", "The Bowl")
+    assert {k for k in index if index[k] != index_b[k]} <= {"built", "frozen_at", "candidates_md5"}
+    texts = [{path.name: path.read_text() for path in (folder / "model" / "resorts").glob("w*.js")} for folder in folders]
+    assert texts[0] == texts[1] and len(texts[0]) == 4
+    everything = "".join(path.read_text() for path in (folders[0] / "model" / "resorts").glob("*"))
+    assert "w95" not in everything and "area_on_line" not in everything and "is_area" not in everything
+    manifests = [json.loads((folder / "model" / "resorts" / "manifest.json").read_text()) for folder in folders]
+    assert {k for k in manifests[0] if manifests[0][k] != manifests[1][k]} <= {
+        "inputs", "candidates_md5", "frozen_at", "started", "finished", "bytes"}
+    assert manifests[0]["runs"] == 12 == sum(manifests[0]["runs_by_kind"].values()) and manifests[0]["areas_shown"] == 1
+
+
+# ---------------------------------------------------------------- the checks before anything is written
+
 def known_class(df, *_):
     """run_kinds with a mistake: the runs of the test sets pass for development runs."""
     return pd.Series(np.where(df["status"] == "model", "dev_unseen", "dropped"), index=df.index)
 
 
 @pytest.mark.parametrize("module, name, mistake, words", [
-    (rv, "hide_ratings", lambda df, opened: df, "held back for the final test shows a rating"),
+    (rv, "hide_ratings", lambda df: df, "held back for the final test shows a rating"),
     (rv.rs, "run_kinds", known_class, "held back for the final test shows a rating"),
     (rv.rs, "run_kinds", lambda df, *_: known_class(df).mask(df["split"] == "test_in", "test_in"),
      "the final test is not finished")])
@@ -326,9 +433,14 @@ def change_oof(folder, **changes):
 
 
 def miscount(folder):
-    confusion = json.loads((folder / "metrics.json").read_text())["confusion"]
-    confusion["out"]["candidate_2"][2][3] += 1
-    change_json(folder / "metrics.json", confusion=confusion)
+    """test_predictions.csv with another prediction by candidate_2 for w8 than predictions_all_runs.csv has."""
+    def column_of_next(i):
+        own = ev.PROBA[(i + 1) % len(ev.PROBA)]
+        return lambda t: t[ev.PROBA[i]].mask((t["osm_key"] == "w8") & (t["model"] == "candidate_2"), t[own])
+
+    path = folder / "test_predictions.csv"
+    table = pd.read_csv(path)
+    table.assign(**{column: column_of_next(i)(table) for i, column in enumerate(ev.PROBA)}).to_csv(path, index=False)
 
 
 def steeper(t):
@@ -345,7 +457,8 @@ def steeper(t):
     ("open", lambda f: change_table(f / "predictions_all_runs.csv",
                                     candidate_2_p0=lambda t: t["candidate_2_p0"].mask(t["osm_key"] == "w1", 0.9)),
      "out-of-fold for w1"),                                      # says that it is, but oof_predictions.csv has another one
-    ("open", miscount, "the test shares of candidate_2"),
+    ("open", miscount, "the test shares of candidate_2 are not those of test_predictions.csv"),
+    ("open", lambda f: (f / "test_predictions.csv").unlink(), "evaluate_models.py"),
     ("open", lambda f: change_json(f / "metrics.json", candidates_md5="other"), "evaluate_models.py"),
     ("open", lambda f: (f / "metrics.json").unlink(), "evaluate_models.py"),
     ("open", lambda f: (f / "predictions_all_runs.csv").unlink(), "evaluate_models.py"),
@@ -449,6 +562,9 @@ def row_of(shapes, key):
 @pytest.mark.parametrize("change, message", [
     (lambda shapes, entries: row_of(shapes, "w7").update(raw="easy"),
      "a run held back for the final test shows a rating or a prediction: w7"),       # it was dropped, but not by R11
+    (lambda shapes, entries: row_of(shapes, "w96").update(y=0), "a run area shows more than its name and place: w96"),
+    (lambda shapes, entries: row_of(shapes, "w96").update(area_on_line=0), "a run area shows more than its name and place: w96"),
+    (lambda shapes, entries: shapes.append(row_of(shapes, "w1") | {"k": "w95"}), "a run that is no run line of the dataset: w95"),
     (lambda shapes, entries: shapes.append(row_of(shapes, "w5") | {"file": "w8.js"}), "in more than one file: w5"),
     (lambda shapes, entries: shapes.remove(row_of(shapes, "w5")), "in no file: w5"),
     (lambda shapes, entries: row_of(shapes, "w96").update(drawn=False), "no line, or a coordinate is missing: w96"),
@@ -621,13 +737,15 @@ def test_lines_without_any_height_are_left_out_and_counted(tmp_path):
 
 @pytest.mark.parametrize("state, quick", [("closed", False), ("open", False), ("open", True)])
 def test_counts_in_the_index_equal_the_stored_results(tmp_path, monkeypatch, state, quick):
+    """The stored tables hold the run areas too, which the page does not count."""
     data_dir = make_viewer_dir(tmp_path, state, quick)
     if quick:
-        monkeypatch.setattr(ev, "test_set_labels", lambda df, quick: df["osm_key"].map({"w2": "out"}).fillna(""))
+        monkeypatch.setattr(ev, "test_set_labels", pretend)
     index, _, _ = built(data_dir, *["--quick"] * quick)
-    folder = mc.model_dir(data_dir, quick)
+    folder, lines = mc.model_dir(data_dir, quick), RUNS["osm_key"]
     oof = pd.read_csv(folder / "oof_predictions.csv")
-    own = oof[~oof["osm_key"].isin(["w2"] if quick else [])]                # in quick mode w2 is a test run
+    own = oof[oof["osm_key"].isin(lines) & ~oof["osm_key"].isin(STAND_INS if quick else [])]
+    assert "w95" in set(oof["osm_key"])
     for m, name in enumerate(ev.CANDIDATES):
         rows = own[own["model"] == name]
         predicted = rows[["p0", "p1", "p2", "p3"]].to_numpy()
@@ -635,9 +753,12 @@ def test_counts_in_the_index_equal_the_stored_results(tmp_path, monkeypatch, sta
         assert sum(band["n"] for band in index["trust"][m]) == len(rows) == sum(e["dev"] for e in index["resorts"])
         assert sum(band["same"] for band in index["trust"][m]) == sum(e["same"]["dev"][m] for e in index["resorts"])
         if state == "open":
-            confusion = json.loads((folder / "metrics.json").read_text())["confusion"]
-            assert sum(e["same"]["test"][m] for e in index["resorts"]) == sum(np.trace(confusion[s][name]) for s in ("out", "in"))
-            assert sum(e["test"] for e in index["resorts"]) == sum(np.sum(confusion[s][name]) for s in ("out", "in"))
+            tested = pd.read_csv(folder / "test_predictions.csv")
+            rows = tested[(tested["model"] == name) & tested["osm_key"].isin(lines)]
+            assert sum(e["same"]["test"][m] for e in index["resorts"]) == (
+                rows[["p0", "p1", "p2", "p3"]].to_numpy().argmax(axis=1) == rows["y"]).sum()
+            assert sum(e["test"] for e in index["resorts"]) == len(rows) == (1 if quick else 3)
+            assert len(rows) < (tested["model"] == name).sum()
 
 
 def test_a_band_of_certainty_holds_its_lower_limit():
@@ -657,7 +778,9 @@ def test_the_readers_take_what_the_scripts_write(quick_model_dir):
     """Everywhere else the results are made up here, with the columns and names that resort_viewer.py expects."""
     folder, data_path = mc.model_dir(quick_model_dir, quick=True), mc.model_dir(quick_model_dir) / tm.DATA_NAME
     df = rv.read_runs(data_path, quick=True, opened=False).assign(dem_source="usgs-1m")      # the made-up dataset lacks this one
-    oof, all_runs = (mc.read_table(folder / name) for name in ("oof_predictions.csv", rv.ALL_RUNS_NAME))
+    names = ("oof_predictions.csv", rv.ALL_RUNS_NAME, ev.PREDICTIONS_NAME)
+    oof, all_runs, tested = (mc.read_table(folder / name) for name in names)
+    assert not set(oof["osm_key"]) <= set(df["osm_key"]) and not set(tested["osm_key"]) <= set(df["osm_key"])     # areas as well
     proba, failures = rv.run_predictions(df, oof, all_runs)
     assert failures == [] and {"dev_unseen", "pretend_test", "unrated", "freeride", "held_back"} == set(df["kind"])
     needed = df["kind"].isin(["dev_unseen", *rv.FINAL_KINDS]).to_numpy()
@@ -665,7 +788,7 @@ def test_the_readers_take_what_the_scripts_write(quick_model_dir):
 
     counts = rv.share_counts(list(rv.run_facts(df, proba, pd.Series(False, index=df.index)).values()))
     stand_ins = set(df.loc[df["kind"] == "pretend_test", "osm_key"])
-    stored = rv.stored_counts(oof, stand_ins, json.loads((folder / "metrics.json").read_text()))
+    stored = rv.stored_counts(oof, tested, set(df["osm_key"]), stand_ins)
     assert rv.share_problems(counts, stored) == []
     for name in ev.CANDIDATES:                                                 # and nothing is compared with nothing
         assert {evidence: int(np.sum(own)) for evidence, own in stored[name].items()} == {
@@ -678,7 +801,8 @@ def test_what_a_run_is_compared_with_never_uses_a_test_run(tmp_path):
     table = mc.read_table(tmp_path / "open" / "model" / "difficulty_model_data.csv").set_index("osm_key")
     row = table.loc[["w3", "w11"], "length_m"]                               # the easy ones
     assert before["ranges"]["length_m"][0] == pytest.approx([np.percentile(row, 10), np.percentile(row, 90)])
-    assert "gladed" not in before["ranges"] and before["ranges"]["length_m"][3] == [None, None]      # no expert development run
+    assert "gladed" not in before["ranges"]
+    assert before["ranges"]["length_m"][3] == [None, None]                   # the only expert development run is an area
 
 
 # ---------------------------------------------------------------- names, credits, ground
@@ -728,7 +852,8 @@ def test_report_says_what_a_build_would_write(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(rv.rs, "FINE_STEP_M", 5)                             # every ground is coarser than that
     rv.main(["--data-dir", str(data_dir), "--report"])
     text = capsys.readouterr().out
-    assert "4 resorts, 12 runs" in text and re.search(r"held_back\s+3\b", text) and "Alpha, USA: 10 m" in text
+    assert "4 resorts, 12 run lines, 1 run mapped only as an area" in text
+    assert re.search(r"held_back\s+3\b", text) and "Alpha, USA: 10 m" in text
     assert "index.js" in text and not (data_dir / "model" / "resorts").exists()
     assert "difficulty_model_resorts.html" in text and not list((data_dir / "model").glob("*.html"))
 
@@ -759,7 +884,7 @@ def test_the_page_is_built_again_on_its_own(tmp_path, monkeypatch):
     ("open", True, r"real test sets stay closed\.")])
 def test_the_page_says_how_far_the_final_test_is(tmp_path, monkeypatch, state, quick, words):
     if quick:
-        monkeypatch.setattr(ev, "test_set_labels", lambda df, quick: df["osm_key"].map({"w2": "out"}).fillna(""))
+        monkeypatch.setattr(ev, "test_set_labels", pretend)
     data_dir = make_viewer_dir(tmp_path, state, quick)
     built(data_dir, *["--quick"] * quick)
     page = mc.model_dir(data_dir, quick) / "difficulty_model_resorts.html"
