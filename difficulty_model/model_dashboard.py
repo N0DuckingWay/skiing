@@ -25,8 +25,8 @@ and the largest misses link to their runs in the 3D page (viewer_link). These ar
 one. When the 3D page there was built for other candidates, or before their final test, the page says so
 (viewer_problem).
 
-Results of other candidates than the frozen ones are no results: load_artifacts sets them aside
-(drop_other_candidates), and what would be shown from them is a gap that says so.
+Results of other candidates than the frozen ones, or of nobody knows whose, are no results: load_artifacts
+sets them aside (drop_other_candidates), and what would be shown from them is a gap that says so.
 
 This module is also the home of what all pages of the model share (PAGES): the colours, the stylesheet
 (PAGE_CSS), the light and the dark theme (THEME_JS), the bar at the top (top_bar), and the words that say how
@@ -480,6 +480,45 @@ def top_bar(current: str) -> str:
             '<button type="button" class="theme" id="theme">Light or dark</button></nav>')
 
 
+def first_without_md5(*files: tuple[str, dict]) -> str:
+    """Find a file that does not say which candidates it is about, so that it can't be compared with another.
+
+    Args:
+        *files: The name and the content of each file.
+
+    Returns:
+        "<name> has no candidates_md5" for the first one without it, or "" when all have it.
+    """
+    return next((f"{name} has no candidates_md5" for name, content in files if content.get("candidates_md5") is None), "")
+
+
+def way_out(problem: str, frozen: dict, quick: bool) -> str:
+    """Say what is wrong with the files of a training and how to mend it (evaluate_models.refusal).
+
+    Args:
+        problem: What is wrong, without a full stop.
+        frozen: The content of candidates.json. Uses openings: once there is one, training again is no way out.
+        quick: Whether these are the results of a quick run.
+
+    Returns:
+        One or more sentences with their full stops.
+    """
+    return ev.refusal(problem, frozen, train_command(quick)).removesuffix(".") + "."
+
+
+def was_tested(frozen: dict) -> bool:
+    """Tell whether the frozen candidates were scored on the test runs (evaluate_models.was_scored).
+
+    Args:
+        frozen: The content of candidates.json.
+
+    Returns:
+        True when the last opening was for them and was completed; False also when nobody can tell, because the file has no
+        candidates_md5.
+    """
+    return not first_without_md5(("candidates.json", frozen)) and ev.was_scored(frozen)
+
+
 def results_problem(frozen: dict | None, metrics: dict | None) -> str:
     """Say so when the test results are not those of the frozen candidates.
 
@@ -493,9 +532,9 @@ def results_problem(frozen: dict | None, metrics: dict | None) -> str:
     """
     if frozen is None or metrics is None:
         return ""
-    for name, content in (("metrics.json", metrics), ("candidates.json", frozen)):
-        if content.get("candidates_md5") is None:
-            return f"Nobody can tell which models the test numbers are about, because {name} has no candidates_md5."
+    unknown = first_without_md5(("metrics.json", metrics), ("candidates.json", frozen))
+    if unknown:
+        return f"Nobody can tell which models the test numbers are about, because {unknown}."
     if metrics["candidates_md5"] == frozen["candidates_md5"]:
         return ""
     return ("The test numbers come from an earlier freeze: metrics.json was made for other candidates than those now in "
@@ -517,14 +556,19 @@ def viewer_problem(frozen: dict | None, manifest: dict | None, metrics: dict | N
         quick: Whether these are the results of a quick run, whose 3D page always holds the real test runs back.
 
     Returns:
-        What is wrong and how to mend it, or "" when the two belong together or one of them is missing.
+        What is wrong and how to mend it, or "" when the two belong together or one of them is missing. Two that can't be
+        compared, because one has no candidates_md5, never count as belonging together.
     """
     if frozen is None or manifest is None:
         return ""
-    again = "Run difficulty_model/resort_viewer.py again."
+    again, unknown = "Run difficulty_model/resort_viewer.py again.", "Nobody can tell which models the 3D page shows, because"
+    if lost := first_without_md5(("candidates.json", frozen)):
+        return way_out(f"{unknown} {lost}", frozen, quick)      # resort_viewer.py can't start without it either
+    if lost := first_without_md5((VIEWER_RECORD, manifest)):
+        return f"{unknown} {lost}. {again}"
     if manifest["candidates_md5"] != frozen["candidates_md5"]:
         return f"The 3D page shows other models than this page. {again}"
-    tested = not quick and metrics is not None and not results_problem(frozen, metrics) and ev.was_scored(frozen)
+    tested = not quick and metrics is not None and not results_problem(frozen, metrics) and was_tested(frozen)
     if tested and not manifest.get("opened", True):
         return f"The 3D page was built before the final test and still holds back the test runs. {again}"
     return ""
@@ -538,13 +582,19 @@ def training_problem(frozen: dict | None, development: dict | None) -> str:
         development: The content of development.json, or None. Uses candidates_md5 and quick.
 
     Returns:
-        What is wrong and how to mend it (evaluate_models.refusal), or "" when the two belong together or one of them is
-        missing.
+        What is wrong and how to mend it (way_out), or "" when the two belong together or one of them is missing. Two that
+        can't be compared, because one has no candidates_md5, never count as belonging together.
     """
-    if frozen is None or development is None or development["candidates_md5"] == frozen["candidates_md5"]:
+    if frozen is None or development is None:
         return ""
-    return ev.refusal("development.json and candidates.json do not belong together, because they are from different trainings",
-                      frozen, train_command(development["quick"])).removesuffix(".") + "."
+    unknown = first_without_md5(("candidates.json", frozen), ("development.json", development))
+    if unknown:
+        problem = f"Nobody can tell whether development.json and candidates.json are from the same training, because {unknown}"
+    elif development["candidates_md5"] != frozen["candidates_md5"]:
+        problem = "development.json and candidates.json do not belong together, because they are from different trainings"
+    else:
+        return ""
+    return way_out(problem, frozen, development["quick"])
 
 
 def data_problem(frozen: dict | None, development: dict | None, metrics: dict | None, signature: list[int] | None) -> str:
@@ -575,7 +625,7 @@ def data_problem(frozen: dict | None, development: dict | None, metrics: dict | 
     else:
         if quick:
             advice = f"Run difficulty_model/evaluate_models.py --quick again. {same}nothing else is needed."
-        elif ev.was_scored(frozen):
+        elif was_tested(frozen):
             advice = (f"Run difficulty_model/evaluate_models.py --final-test again. If {ev.PREDICTIONS_NAME} is missing, "
                       "restore it first, because without it the test sets would be opened again. "
                       f"{same}nothing else is needed: it works on from the stored predictions and does not open the test sets "
@@ -583,8 +633,8 @@ def data_problem(frozen: dict | None, development: dict | None, metrics: dict | 
         else:
             advice = (f"Run difficulty_model/evaluate_models.py without --final-test: it opens nothing. {same}it finds no "
                       "fault with the models, and they can be tested as they are.")
-        way_out = ev.refusal(problem, frozen, training).removeprefix(f"{problem}; ").removesuffix(".")
-        advice += f" Only if the modelled runs changed, {way_out}."
+        last_resort = way_out(problem, frozen, quick).removeprefix(f"{problem}; ")
+        advice += f" Only if the modelled runs changed, {last_resort}"
     return (f"{problem}. {advice} Until then, what the page says about the data can be about other runs than the results, and "
             "groups go by their id alone, because every build of the dataset numbers them anew.")
 
@@ -605,10 +655,12 @@ def opening_words(frozen: dict, metrics: dict | None, quick: bool) -> str:
     openings = frozen["openings"]
     if not openings:
         return "The test sets have not been opened yet"
+    last = openings[-1]["opened_at"][:10]
+    if unknown := first_without_md5(("candidates.json", frozen)):
+        return f"The test sets were opened on {last}, but nobody can tell for which candidates, because {unknown}"
     if openings[-1]["candidates_md5"] != frozen["candidates_md5"]:
         return "The test sets were opened for earlier candidates; those shown here are not tested yet"
-    last = openings[-1]["opened_at"][:10]
-    if not ev.was_scored(frozen) or metrics is None or results_problem(frozen, metrics):
+    if not was_tested(frozen) or metrics is None or results_problem(frozen, metrics):
         return f"The test sets were opened on {last}, but the results are not finished"
     return "The test sets were opened " + (f"{len(openings)} times, last on {last}" if len(openings) > 1 else f"on {last}")
 
@@ -623,11 +675,12 @@ def freeze_line(frozen: dict | None, metrics: dict | None, quick: bool) -> str:
 
     Returns:
         For example "Models frozen 2026-12-23, 1a2b3c4d. The test sets have not been opened yet." The code is the start
-        of candidates_md5.
+        of candidates_md5; when the file has none, the line says so in its place.
     """
     if frozen is None:
         return "No trained models yet."
-    return (f"Models frozen {frozen['frozen_at'][:10]}, {frozen['candidates_md5'][:8]}. "
+    code = first_without_md5(("candidates.json", frozen)) or frozen["candidates_md5"][:8]
+    return (f"Models frozen {frozen['frozen_at'][:10]}, {code}. "
             f"{opening_words(frozen, metrics, quick)}.")
 
 
@@ -776,12 +829,16 @@ def drop_other_candidates(art: dict) -> dict:
     Returns:
         A copy with other_candidates (name -> a text that says why and what to run). The artifacts named there are None: all
         results of evaluate_models.py when metrics.json is that of other candidates or does not say whose it is
-        (results_problem), and WITH_CANDIDATES when development.json is from another training (training_problem).
+        (results_problem), and WITH_CANDIDATES when development.json is from another training or nobody can tell
+        (training_problem). When it is candidates.json that does not say whose it is, both are set aside, and the way out is
+        that of a training (way_out), because evaluate_models.py can't test such candidates.
     """
     aside = dict(art.get("other_candidates", {}))
     problem = results_problem(art["candidates"], art["metrics"])
     if problem:
-        text = f"{problem} Run {command(art, 'evaluate_models.py')} to test these."
+        text = (way_out(problem.removesuffix("."), art["candidates"], art["quick"])
+                if first_without_md5(("candidates.json", art["candidates"])) else
+                f"{problem} Run {command(art, 'evaluate_models.py')} to test these.")
         aside |= dict.fromkeys(EVALUATION_FILES, text)
     problem = training_problem(art["candidates"], art["development"])
     if problem:
@@ -831,7 +888,7 @@ def command(art: dict, script: str) -> str:
         return train_command(art["quick"])
     if script != "evaluate_models.py" or art["quick"]:
         return f"difficulty_model/{script}{' --quick' if script == 'evaluate_models.py' else ''}"
-    scored = art["candidates"] is not None and ev.was_scored(art["candidates"])
+    scored = art["candidates"] is not None and was_tested(art["candidates"])
     return (f"difficulty_model/{script} --final-test " +
             ("(which works on from the stored predictions)" if scored else
              "(which opens the test sets, so run it only once the models are final)"))
@@ -1419,8 +1476,9 @@ def model_cards(art: dict) -> list[dict]:
         (out, in). Without metrics.json there are no rows, and empty says why.
     """
     families, board, metrics = candidate_families(art), leaderboard_rows(art), art["metrics"]
+    aside = art["other_candidates"].get("metrics")
     empty = ("results of an older evaluate_models.py" if "metrics" in art["outdated"] else "not evaluated yet"
-             if "metrics" not in art["other_candidates"] else
+             if aside is None else aside if first_without_md5(("candidates.json", art["candidates"])) else
              f"the test results on file belong to other candidates; run {command(art, 'evaluate_models.py')}")
 
     def rows(model: str) -> list[dict]:
@@ -4561,7 +4619,7 @@ def shared_misses_part(art: dict) -> dict:
                       "classes<extra></extra>"))
     which = (f"The {BIAS_BARS} resorts at each end" if len(drawn) < len(large) else "Each bar is a resort")
     chart = describe(
-        fig, f"Resorts rated harder or easier than the model expects, {name}", f"{which}, with its number of test runs"
+        fig, f"Resorts that rate harder or easier than the model expects, {name}", f"{which}, with its number of test runs"
         + (f"; only those with {BIAS_MIN_RUNS} or more" if len(large) < len(rows) else "") + ". Right of 0 (red) the resort "
         "rates its runs harder than the model expects from their terrain, left of 0 (blue) easier. A tenth is a tenth of a "
         "class.",
@@ -4848,7 +4906,8 @@ def provenance_part(art: dict) -> dict:
             f"{TEST_SETS[name].lower()} {seed}" for name, seed in bootstrap["seeds"].items()),
         "Training finished": development.get("finished"), "Evaluation finished": metrics.get("finished")}
     inputs = {name: found for source in (dataset, development, metrics) for name, found in source.get("inputs", {}).items()}
-    openings = [opening | {"mine": opening["candidates_md5"] == frozen["candidates_md5"]}
+    md5 = frozen.get("candidates_md5")                          # without it nobody can tell whose an opening was
+    openings = [opening | {"mine": None if md5 is None else opening["candidates_md5"] == md5}
                 for opening in frozen.get("openings", [])]
     missing = [gap(art, name, what) for name, what in (
         ("candidates", "The freeze"), ("development", "Seeds and library versions"), ("metrics", "The test evaluation"),

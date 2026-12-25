@@ -654,12 +654,15 @@ def test_the_banners_are_those_of_the_dashboard(copy_of_quick, monkeypatch):
 def test_a_record_that_lacks_what_a_banner_asks_for_does_not_stop_the_build(quick_model_dir, monkeypatch, caplog):
     monkeypatch.setattr(pt, "STEPS", (STEP["test"],))
     records = pp.load_records(quick_model_dir, quick=True) | {pp.VIEWER: {}}
-    for name, lost in ((pp.CANDIDATES, "candidates_md5"), (pp.CANDIDATES, "frozen_at"), (pp.CANDIDATES, "openings"),
-                       (pp.TRAINING, "candidates_md5"), (pp.RESULTS, "candidates_md5"), (pp.RESULTS, "inputs")):
+    for name, lost, said in ((pp.CANDIDATES, "candidates_md5", ("quick", "training", "viewer")),
+                             (pp.CANDIDATES, "frozen_at", ("quick", "viewer")), (pp.CANDIDATES, "openings", ("quick", "viewer")),
+                             (pp.TRAINING, "candidates_md5", ("quick", "training", "viewer")),
+                             (pp.RESULTS, "candidates_md5", ("quick", "viewer")), (pp.RESULTS, "inputs", ("quick", "viewer"))):
         caplog.clear()
         html = pp.render(records | {name: {key: value for key, value in records[name].items() if key != lost}})
-        assert pp.page_problems(html) == [] and list(banners_of(html)) == [md.BANNER_TITLES["quick"]]
-        assert "candidates_md5" in caplog.text                  # the record of the 3D page has none
+        assert pp.page_problems(html) == [] and list(banners_of(html)) == [md.BANNER_TITLES[about] for about in said]
+        assert "no candidates_md5" in banners_of(html)[md.BANNER_TITLES["viewer"]]          # the record of the 3D page has none
+        assert ("a record lacks 'frozen_at'" in caplog.text) == (lost == "frozen_at")
 
 
 @pytest.mark.parametrize("name", ["metrics.json", "candidates.json"])
@@ -682,7 +685,9 @@ def test_results_of_unknown_candidates_do_not_stop_the_build(copy_of_quick, monk
     monkeypatch.setattr(pt, "STEPS", (STEP["test"],))
     frozen = json.loads((folder / "candidates.json").read_text())
     (folder / "candidates.json").write_text(json.dumps({key: own for key, own in frozen.items() if key != "candidates_md5"}))
-    assert pt.WORDS["opening_unknown"] in rebuilt()
+    html = rebuilt()
+    assert "candidates.json has no candidates_md5. Smoke test with pretend test runs" in html
+    assert md.BANNER_TITLES["training"] in banners_of(html)
 
 
 def test_conventions(tmp_path):

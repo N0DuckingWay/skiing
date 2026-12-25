@@ -1845,7 +1845,7 @@ WORDS: dict[str, str] = {
     "versions_note": "The models were trained with these. Load the saved models with the same ones.",
     "times_title": "How long each step took",
     "times_note": "Each record holds the times of the last run of its script. For metrics.json that can be a run that worked on "
-                  "from the saved predictions; the page about the test says when the test runs were opened.",
+                  "from the saved predictions. Once the test runs were opened, the page about the test says when.",
     "all_commands_title": "All commands, in order",
     "all_commands_note": "Each needs the results of those before it. A step that is started again does nothing while its files, "
                          "settings and code are the same. The exception is the download, which fetches what has changed on the "
@@ -2115,7 +2115,7 @@ CHECKED: dict[str, str] = {
     "train_models.py": "fe9b92e0a80c324a1726e0a2b0f24827",
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
     "evaluate_models.py": "858bbed69828119943b42c30bcc99f52",
-    "model_dashboard.py": "f227a4b03d4116c8304793f1dbf35de1",
+    "model_dashboard.py": "18d94410b5ef8357f6d55950c13f84dc",
     "resort_viewer.py": "4149ccb8be72b7125c92eb9b4560839c",
     "resort_shapes.py": "97efd5ff8e7850a483c9eeca858d1ddc",
     "resort_page.py": "f1cf2f6f154f9f285de633e77b237bbe",

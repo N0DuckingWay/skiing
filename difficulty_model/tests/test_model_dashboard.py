@@ -883,6 +883,72 @@ def test_outdated_results_of_other_candidates_are_theirs_all_the_same(built, los
     assert md.BANNER_TITLES["results"] in visible(path.read_text(encoding="utf-8"))
 
 
+def lose_md5(file):
+    """Take candidates_md5 out of a JSON file."""
+    content = json.loads(file.read_text())
+    del content["candidates_md5"]
+    file.write_text(json.dumps(content))
+
+
+@pytest.mark.parametrize("quick", [True, False])
+@pytest.mark.parametrize("name, opened, aside, advice", [
+    ("candidates.json", False, (*md.EVALUATION_FILES, *md.WITH_CANDIDATES), "run difficulty_model/train_models.py"),
+    ("candidates.json", True, (*md.EVALUATION_FILES, *md.WITH_CANDIDATES), "restore what was there at the freeze"),
+    ("development.json", False, md.WITH_CANDIDATES, "run difficulty_model/train_models.py")])
+def test_files_that_do_not_say_whose_they_are_do_not_stop_the_page(built, capsys, name, opened, aside, advice, quick):
+    """Without candidates_md5 nobody can tell what belongs together, so it counts as that of others, and the page says so."""
+    data_dir, path = built
+    folder, options = path.parent, ["--quick"]
+    if not quick:                                               # the quick results in the place of a full run
+        folder, options = data_dir / "model", []
+        for file in path.parent.glob("*.*"):
+            shutil.copy(file, folder / file.name)
+    frozen = json.loads((folder / "candidates.json").read_text())
+    openings = [OPENING | {"candidates_md5": frozen["candidates_md5"]}] if opened else []
+    (folder / "candidates.json").write_text(json.dumps(frozen | {"openings": openings}))
+    lose_md5(folder / name)
+    art = md.load_artifacts(folder)
+    assert {key for key in md.ARTIFACTS if art[key] is None} == set(aside) == set(art["other_candidates"])
+    told = f"{name} has no candidates_md5"
+    assert all(told in text and advice in text for text in art["other_candidates"].values())
+    assert not any("--final-test" in text for text in art["other_candidates"].values())     # it could not test these models
+
+    md.main(["--data-dir", str(data_dir), *options])
+    html = md.html.unescape(visible((folder / md.OUTPUT_NAME).read_text(encoding="utf-8")))
+    lost = name == "candidates.json"                            # then the test results are nobody's as well
+    assert md.BANNER_TITLES["training"] in html and (md.BANNER_TITLES["results"] in html) == lost
+    assert told in html and advice in html
+    assert f"Models frozen {frozen['frozen_at'][:10]}" in html
+    assert (frozen["candidates_md5"][:8] in html) == (not lost)
+    if lost and not quick:
+        assert ("nobody can tell for which candidates" if opened else "have not been opened yet") in html
+    for section_name in RESULT_SECTIONS if lost else ("development", "candidates"):
+        assert any(told in text for text in gaps(section(art, section_name))), section_name
+    for card in section(art, "summary")["cards"] if lost else []:
+        assert card["rows"] == [] and told in card["empty"] and advice in card["empty"]
+    if opened:
+        assert texts(table(section(art, "provenance"), "Openings of the test sets"), "Of the present candidates") == [md.DASH]
+
+    capsys.readouterr()
+    md.main(["--data-dir", str(data_dir), *options, "--report"])
+    printed = capsys.readouterr().out
+    assert f"WARNING: {md.BANNER_TITLES['training']}." in printed and told in printed and advice in printed
+
+
+def test_a_3d_page_that_does_not_say_whose_it_is_is_announced(built):
+    data_dir, path = built
+    record = path.parent / md.VIEWER_RECORD
+    record.parent.mkdir()
+    record.write_text(json.dumps({"opened": False}))
+    build(data_dir)
+    html = visible(path.read_text(encoding="utf-8"))
+    assert md.BANNER_TITLES["viewer"] in html and f"{md.VIEWER_RECORD} has no candidates_md5" in html
+    frozen, shown_there = {"candidates_md5": "now", "openings": []}, {"candidates_md5": "now"}
+    assert md.viewer_problem(frozen, {}, None, False).endswith("Run difficulty_model/resort_viewer.py again.")
+    unknown = md.viewer_problem({"openings": []}, shown_there, None, False)     # that script needs the candidates too
+    assert "candidates.json has no candidates_md5; run difficulty_model/train_models.py again." in unknown
+
+
 def test_development_figures_of_another_training_stand_beside_no_candidate(art):
     """The new leaderboard may lack what the old candidates need, so what needs both says so instead of an error."""
     board = [row | {"valid": False, "rps": None} for row in art["development"]["leaderboard"]]
@@ -2240,7 +2306,7 @@ def test_runs_without_a_name_beside_named_ones_go_by_that_resort(art, unnamed):
             for m, found in art["metrics"]["group_bias"].items()}
     errors = section(changed(art, "metrics", group_bias=bias), "errors")
     assert texts(table(errors, "Every resort of the out-of-resort test"), "Resort") == [words]
-    assert list(figure(errors, "Resorts rated harder").layout.yaxis.ticktext) == [f"{words} (40)"]
+    assert list(figure(errors, "Resorts that rate harder").layout.yaxis.ticktext) == [f"{words} (40)"]
     assert md.group_table(art).loc[group, "name"] == resort         # the group as a whole has the name of the resort
 
 
@@ -2250,7 +2316,7 @@ def test_the_habits_of_an_unnamed_group_go_by_its_place(art, unnamed):
     bias = {m: found | {"rows": [r for r in found["rows"] if r["unit"] != group] + [row]}
             for m, found in art["metrics"]["group_bias"].items()}
     errors = section(changed(art, "metrics", group_bias=bias), "errors")
-    chart, resorts = figure(errors, "Resorts rated harder"), table(errors, "Every resort of the out-of-resort test")
+    chart, resorts = figure(errors, "Resorts that rate harder"), table(errors, "Every resort of the out-of-resort test")
     assert f"{place} (40)" in chart.layout.yaxis.ticktext and len(set(chart.data[0].y)) == len(chart.data[0].y)
     assert [place, 40, group] in [list(entry) for entry in chart.data[0].customdata]
     assert dict(zip(texts(resorts, "Resort"), texts(resorts, "Group, if it has no name")))[place] == group
@@ -2326,11 +2392,11 @@ def test_largest_misses_link_to_the_map(art):
 def test_bias_of_resorts_is_the_rating_less_the_score(art):
     errors, name = section(art, "errors"), md.model_name(art, f"candidate_{art['candidates']['recommended']}")
     stored = art["metrics"]["group_bias"][f"candidate_{art['candidates']['recommended']}"]
-    [bars] = figure(errors, "Resorts rated harder").data
+    [bars] = figure(errors, "Resorts that rate harder").data
     assert sorted(bars.x) == pytest.approx(sorted(row["mean_residual"] for row in stored["rows"]), abs=1e-4)
     red, blue = md.ACCENT, "#257de0"
     assert list(bars.marker.color) == [red if x > 0 else blue for x in bars.x] and {red, blue} == set(bars.marker.color)
-    assert name in figure(errors, "Resorts rated harder").layout.meta["title"]
+    assert name in figure(errors, "Resorts that rate harder").layout.meta["title"]
     shared = step(errors, "What the misses of a resort have in common")
     assert "opposite sign" in shared["text"] and "that the predictors miss" in shared["text"]
     assert not any("habit" in shown(art, name).lower() for name in ("summary", "errors"))
