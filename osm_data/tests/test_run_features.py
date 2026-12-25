@@ -18,6 +18,7 @@ from shapely.geometry import LineString, Point, box
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import elevation as el  # noqa: E402
 import run_features as rf  # noqa: E402
 
 CRS = 32618
@@ -201,23 +202,94 @@ def test_tree_points_count_for_forest_near_only():
     assert share(res, "inside", "forest") == 0
 
 
+def run_row(geom, **changes) -> gpd.GeoDataFrame:
+    """One run line without any elevation figure, as read_runs gives it.
+
+    Args:
+        geom: Its line (EPSG:4326).
+        **changes: Columns with another value than here.
+
+    Returns:
+        The table of runs, with one row.
+    """
+    row = {"layer": "lines", "osm_key": "w1", "kind": "run", "measure": "length", "name": "A", "resort": None, "gladed": None,
+           "length_2d_m": 800.0, "area_m2": np.nan} | dict.fromkeys(rf.ELEVATION_COLUMNS) | changes
+    return gpd.GeoDataFrame([row], geometry=[geom], crs=4326)
+
+
+def amounts_of(res) -> pd.DataFrame:
+    """The amounts of one batch, as measure_all gives them.
+
+    Args:
+        res: What measure_batch returned.
+
+    Returns:
+        One row per run: total and covered (metres or square metres), n_samples, and per type of
+        feature the amounts inside and near it.
+    """
+    return pd.DataFrame({"total": res.total, "n_samples": res.n_samples, "covered": res.covered}
+                        | {f"{t.name}_inside": res.inside[t.name] for t in rf.TYPES}
+                        | {f"{t.name}_near": res.near[t.name] for t in rf.TYPES})
+
+
 def test_build_table_shares_and_checks():
-    run_rows = gpd.GeoDataFrame({
-        "layer": ["lines"], "osm_key": ["w1"], "kind": ["run"], "measure": ["length"], "name": ["A"],
-        "resort": [None], "gladed": [None], "length_2d_m": [800.0], "area_m2": [np.nan],
-        **{c: [None] for c in rf.ELEVATION_COLUMNS}}, geometry=[LineString([(0, 0), (1, 0)])], crs=4326)
+    run_rows = run_row(LineString([(0, 0), (1, 0)]), slope_over_30_pct=12.5, along_over_30_pct=7.5)
     res = rf.measure_batch(runs(("w1", LineString([(100, 200), (900, 200)]))),
                            features(forest("w9", box(0, 0, 1000, 500))))
-    amounts = pd.DataFrame({"total": res.total, "n_samples": res.n_samples, "covered": res.covered}
-                           | {f"{t.name}_inside": res.inside[t.name] for t in rf.TYPES}
-                           | {f"{t.name}_near": res.near[t.name] for t in rf.TYPES})
+    amounts = amounts_of(res)
     table = rf.build_table(run_rows, amounts)
     assert table.loc[0, "forest_inside_pct"] == 100
     assert table.loc[0, "unmapped_pct"] == 0
     assert "water_inside_pct" in table and "cliff_inside_pct" in table
     assert "lift_inside_pct" not in table           # near-only types have no inside column
+    assert table.loc[0, "slope_over_30_pct"] == 12.5
+    assert table.loc[0, "along_over_30_pct"] == 7.5
+    assert list(table)[-17:] == [*el.BAND_COLUMNS, "elevation_flags"]
     fails = rf.self_checks(table, amounts, 1)
     assert fails == ["no run has an elevation row (is ski_elevation.gpkg from this merged GeoPackage?)"]
+
+
+def test_band_columns_are_copied():
+    assert {"mapped_as", "path_length_m"} <= set(rf.ELEVATION_COLUMNS)
+    assert rf.ELEVATION_COLUMNS[-17:] == [*el.BAND_COLUMNS, "flags"]
+
+
+def test_table_says_line_or_area_right_after_the_kind():
+    line, shape = LineString([(0, 0), (800, 0)]), box(0, 0, 100, 100)
+    for row, geom, mapped_as in ((run_row(line, mapped_as="line"), line, "line"),
+                                 (run_row(shape, mapped_as="area", kind="run_area", measure="area", area_m2=10_000.0), shape, "area")):
+        table = rf.build_table(row, amounts_of(rf.measure_batch(runs(("w1", geom)), rf.empty_features(CRS))))
+        assert list(table)[:5] == ["layer", "osm_key", "kind", "mapped_as", "measure"] and list(table).count("mapped_as") == 1
+        assert table.loc[0, "mapped_as"] == mapped_as
+
+
+def test_run_area_keeps_its_steepness():
+    shape = box(0, 0, 100, 100)
+    figures = {"path_length_m": 95.5, "descent_m": 31.0} | {c: float(k) for k, c in enumerate(el.BAND_COLUMNS)}
+    row = run_row(shape, layer="multipolygons", kind="run_area", measure="area", mapped_as="area", length_2d_m=np.nan,
+                  area_m2=10_000.0, flags="path_wide", **figures)
+    table = rf.build_table(row, amounts_of(rf.measure_batch(runs(("w1", shape)), rf.empty_features(CRS))))
+    assert table.loc[0, list(figures)].to_dict() == figures and table.loc[0, "elevation_flags"] == "path_wide"
+    assert np.isnan(table.loc[0, "length_m"])           # its path is not its length
+    assert list(table)[-18:] == ["path_length_m", *el.BAND_COLUMNS, "elevation_flags"]
+
+
+def test_old_elevation_file_gets_a_clear_message():
+    old = pd.DataFrame({"layer": ["lines"], "osm_key": ["w1"]})
+    with pytest.raises(SystemExit, match="Run osm_data/elevation.py first"):
+        rf.check_elevation_columns(old)
+    # read_runs checks before it reads anything: the merged GeoPackage named here doesn't exist.
+    with pytest.raises(SystemExit, match="Run osm_data/elevation.py first"):
+        rf.read_runs(Path("no_such.gpkg"), old)
+
+
+def test_only_the_missing_elevation_columns_are_named():
+    complete = pd.DataFrame(columns=["layer", "osm_key", *rf.ELEVATION_COLUMNS])
+    rf.check_elevation_columns(complete)            # a current file passes
+    with pytest.raises(SystemExit) as stop:
+        rf.check_elevation_columns(complete.drop(columns=["slope_over_30_pct", "along_10_20_pct"]))
+    assert str(stop.value) == ("ski_elevation.gpkg has no slope_over_30_pct, along_10_20_pct. "
+                               "Run osm_data/elevation.py first.")
 
 
 def test_feature_sql_reads_each_layer_once_with_flags():

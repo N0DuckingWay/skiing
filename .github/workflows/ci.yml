@@ -97,9 +97,10 @@ jobs:
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
 
-  # Only the OSM scripts in osm_data/ are Python code here. The rule set is
-  # pinned (syntax errors, import placement, pyflakes) so a newer ruff release
-  # cannot start failing CI on its own default rules.
+  # The Python code is in osm_data/ (the OSM pipeline) and difficulty_model/
+  # (the run difficulty model). The rule set is pinned (syntax errors, import
+  # placement, pyflakes) so a newer ruff release cannot start failing CI on its
+  # own default rules.
   lint:
     name: Lint (ruff)
     needs: gate
@@ -113,10 +114,11 @@ jobs:
       - name: Install ruff
         run: pip install ruff
       - name: Run ruff
-        run: python3 -m ruff check --isolated --select E4,E9,F osm_data/
+        run: python3 -m ruff check --isolated --select E4,E9,F osm_data/ difficulty_model/
 
-  # There is no pytest suite yet, so this job only checks that every script
-  # compiles. Swap it for pytest once tests exist.
+  # This job only checks that every script compiles. The pytest suites in
+  # osm_data/tests and difficulty_model/tests are run locally: they need the
+  # geospatial and modeling packages, which this job does not install.
   test:
     name: Test (compile check)
     needs: gate
@@ -128,4 +130,4 @@ jobs:
         with:
           python-version: "3.11"
       - name: Compile scripts
-        run: python3 -m compileall -q osm_data
+        run: python3 -m compileall -q osm_data difficulty_model

@@ -8,8 +8,11 @@ Reads <data-dir>/out/ski_nature_merged.gpkg and <data-dir>/out/ski_elevation.gpk
                               run route relations and run areas; no geometry), keyed by
                               layer + osm_key like way_elevation. For each feature type
                               the share of the run inside it (<type>_inside_pct) and near
-                              it (<type>_near_pct), unmapped_pct, and the run's elevation
-                              figures copied from way_elevation.
+                              it (<type>_near_pct), unmapped_pct, whether it is mapped as
+                              a line or as an area (mapped_as), and its elevation figures
+                              copied from way_elevation, with its share in each steepness
+                              band (of the length of a line, of the ground or the path of
+                              an area).
                               layer run_feature_links: one row per run, feature type and
                               OSM feature: how much of the run is inside or near that
                               feature (metres for lines, square metres for areas).
@@ -68,8 +71,8 @@ from common import (
     write_json,
 )
 from download_dem import osm_key, read_ski_ways
-from elevation import file_signature, transformer, utm_epsg
-from load_database import LIFT_TYPES
+from elevation import BAND_COLUMNS, file_signature, transformer, utm_epsg
+from load_database import ELEVATION_NAME, LIFT_TYPES
 from merge_features import map_link, osm_link, write_csv
 
 # ---------------------------------------------------------------- rules
@@ -175,11 +178,12 @@ FEATURE_LAYERS = ["multipolygons", "lines", "points"]
 # Which layer of other runs each kind of run is compared with.
 OTHER_RUN_LAYER = {"length": "lines", "area": "multipolygons"}
 
-# Elevation columns copied from way_elevation (flags is renamed elevation_flags).
-ELEVATION_COLUMNS = ["ele_start", "ele_end", "ele_min", "ele_max", "ele_mean", "drop_m", "ascent_m", "descent_m",
+# Columns copied from way_elevation. mapped_as stands beside kind in the table and flags is renamed elevation_flags.
+ELEVATION_COLUMNS = ["mapped_as", "ele_start", "ele_end", "ele_min", "ele_max", "ele_mean", "drop_m", "ascent_m", "descent_m",
                      "length_3d_m", "avg_grade_pct", "max_grade_pct", "p90_grade_pct", "slope_mean_deg",
                      "slope_p90_deg", "slope_max_deg", "cross_p90_deg", "aspect_main_deg", "aspect_main",
-                     "aspect_spread", "dem_source", "dem_res_m", "share_1m", "vertical_datum", "flags"]
+                     "aspect_spread", "dem_source", "dem_res_m", "share_1m", "vertical_datum", "path_length_m",
+                     *BAND_COLUMNS, "flags"]
 
 
 def rules() -> dict:
@@ -208,6 +212,20 @@ def inside_types() -> list[str]:
 
 # ---------------------------------------------------------------- reading
 
+def check_elevation_columns(elevation: pd.DataFrame) -> None:
+    """Stop if the elevation table was written by an older elevation.py that lacks some columns.
+
+    Args:
+        elevation: The way_elevation table.
+
+    Raises:
+        SystemExit: If any of ELEVATION_COLUMNS is missing, naming the missing ones.
+    """
+    missing = [c for c in ELEVATION_COLUMNS if c not in elevation.columns]
+    if missing:
+        sys.exit(f"{ELEVATION_NAME} has no {', '.join(missing)}. Run osm_data/elevation.py first.")
+
+
 def read_runs(src: Path, elevation: pd.DataFrame) -> gpd.GeoDataFrame:
     """Read every downhill run (lines, route relations, areas) with its elevation row.
 
@@ -218,7 +236,11 @@ def read_runs(src: Path, elevation: pd.DataFrame) -> gpd.GeoDataFrame:
     Returns:
         A GeoDataFrame (EPSG:4326) with columns layer, osm_key, kind, measure ("length"
         or "area"), name, gladed and the way_elevation columns, one row per run.
+
+    Raises:
+        SystemExit: If the way_elevation table lacks a column (see check_elevation_columns).
     """
+    check_elevation_columns(elevation)
     ways = read_ski_ways(src)
     runs = ways[ways["kind"].isin(RUN_KINDS)].reset_index(drop=True)
     runs["measure"] = np.where(runs["kind"] == "run_area", "area", "length")
@@ -713,13 +735,14 @@ def build_table(runs: gpd.GeoDataFrame, amounts: pd.DataFrame) -> pd.DataFrame:
         amounts: The per-run amounts from measure_all.
 
     Returns:
-        One row per run: identity, length/area, shares per type, unmapped_pct and the
-        elevation columns.
+        One row per run: identity (mapped_as after kind), length/area, shares per type,
+        unmapped_pct and the other ELEVATION_COLUMNS.
     """
     total = amounts["total"].to_numpy()
     is_line = (runs["measure"] == "length").to_numpy()
     table = pd.DataFrame({
-        "layer": runs["layer"], "osm_key": runs["osm_key"], "kind": runs["kind"], "measure": runs["measure"],
+        "layer": runs["layer"], "osm_key": runs["osm_key"], "kind": runs["kind"], "mapped_as": runs["mapped_as"],
+        "measure": runs["measure"],
         "name": runs["name"], "resort": runs["resort"], "gladed": runs["gladed"],
         "length_m": np.where(is_line, runs["length_2d_m"], np.nan).round(1),
         "area_m2": np.where(~is_line, runs["area_m2"], np.nan).round(1),
@@ -732,7 +755,8 @@ def build_table(runs: gpd.GeoDataFrame, amounts: pd.DataFrame) -> pd.DataFrame:
         table[f"{t.name}_near_pct"] = pct(amounts[f"{t.name}_near"].to_numpy(), total)
     table["unmapped_pct"] = np.round(100 - pct(amounts["covered"].to_numpy(), total), 1)
     for c in ELEVATION_COLUMNS:
-        table["elevation_flags" if c == "flags" else c] = runs[c].to_numpy()
+        if c != "mapped_as":
+            table["elevation_flags" if c == "flags" else c] = runs[c].to_numpy()
     return table
 
 
