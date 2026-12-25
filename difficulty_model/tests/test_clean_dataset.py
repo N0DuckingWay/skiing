@@ -6,8 +6,10 @@ The script runs on the made-up dataset of conftest.py; no real data is used.
 Run with:  python -m pytest difficulty_model/tests
 """
 
+import html
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -26,9 +28,11 @@ import build_dataset as bd  # noqa: E402
 import clean_dataset as cd  # noqa: E402
 import evaluate_models as ev  # noqa: E402
 import model_config as mc  # noqa: E402
+import train_models as tm  # noqa: E402
 from conftest import make_model_frame  # noqa: E402
 from elevation import file_signature  # noqa: E402
 from merge_features import GEOD  # noqa: E402
+from test_resort_page import needs_jsc, run_js  # noqa: E402
 
 UTAH = (-111.5, 40.6)
 SPLIT_COLUMNS = {"trail_id", "area_on_line", "split", "cv_fold_r1", "cv_fold_r2", "cv_fold_r3"}
@@ -319,7 +323,7 @@ def test_a_run_only_scored_stays_so_when_it_lies_along_another():
 def test_review_files_list_a_kept_run_with_links_to_both(tmp_path):
     df = runs({"length_m": 300.0, "name": "Main"}, {"length_m": 280.0, "name": "Side"})
     _, review = cd.apply_rules(df, gpd.GeoSeries([line(300), line(280, east=2)], index=df["osm_key"], crs=4326))
-    cd.write_review(tmp_path / "review.csv", tmp_path / "review.html", review, "", "")
+    cd.write_review(tmp_path / "review", cd.RULES_PAGE, review, "")
     for name in ("review.csv", "review.html"):
         written = (tmp_path / name).read_text(encoding="utf-8")
         assert all(part in written for part in ("kept; flagged", "openstreetmap.org/way/0", "openstreetmap.org/way/1"))
@@ -378,13 +382,25 @@ def area_and_line(inside_m, length_m):
 @pytest.mark.parametrize(("inside_m", "length_m", "linked"), [(60, 1000, True), (40, 1000, False), (30, 50, True), (20, 50, False)])
 def test_what_counts_as_the_same_ground(inside_m, length_m, linked):
     df, geoms = area_and_line(inside_m, length_m)
-    assert cd.same_ground(df, geoms) == ([("w2", "w1")] if linked else [])
+    assert list(cd.same_ground(df, geoms)) == ([("w2", "w1")] if linked else [])
+
+
+def shared_by(*shapes, **columns):
+    """What same_ground finds among shapes that are called w0, w1, ..; polygons are run areas and lines are run lines."""
+    df = runs(*(AREA if shape.geom_type.endswith("Polygon") else {} for shape in shapes)).assign(**{"status": "model"} | columns)
+    return cd.same_ground(df, gpd.GeoSeries(list(shapes), index=df["osm_key"], crs=4326))
 
 
 def ground_of(*shapes, **columns):
-    """The pairs among shapes that are called w0, w1, ..; polygons are run areas and lines are run lines."""
-    df = runs(*(AREA if shape.geom_type.endswith("Polygon") else {} for shape in shapes)).assign(**{"status": "model"} | columns)
-    return cd.same_ground(df, gpd.GeoSeries(list(shapes), index=df["osm_key"], crs=4326))
+    """Only the pairs of shared_by."""
+    return list(shared_by(*shapes, **columns))
+
+
+def test_a_pair_comes_with_what_it_shares():
+    """The metres of the line inside the area, and for two areas the share of the smaller one that both have."""
+    square, first, second = strip(0, 200, 0, 200), line(1000, east=100, north=-940), line(300, east=50, north=50)
+    assert shared_by(square, first, second) == {("w0", "w1"): pytest.approx(60, abs=0.5), ("w0", "w2"): pytest.approx(150, abs=0.5)}
+    assert shared_by(strip(0, 100, 0, 900), strip(0, 100, -90, 110)) == {("w0", "w1"): pytest.approx(0.55, abs=0.002)}
 
 
 @pytest.mark.parametrize("inside_m, linked", [(48, True), (40, False)])
@@ -719,7 +735,7 @@ def test_model_frame_fixture_is_complete(model_frame):
 @pytest.mark.parametrize("seed", range(5))
 def test_model_frame_covers_what_the_later_scripts_look_at(seed):
     df = make_model_frame(seed=seed)
-    assert cd.self_checks(df, 660) == [] and set(mc.BLOCKS["X1"] + mc.BLOCKS["X2"]) <= set(df.columns)
+    assert cd.self_checks(df, 660, []) == [] and set(mc.BLOCKS["X1"] + mc.BLOCKS["X2"]) <= set(df.columns)
     model, dev = df[df["status"] == "model"], df[df["split"] == "dev"]
     band = np.digitize(dev["lon"], [-115, -102, -82])
     assert (dev.groupby(band)["y"].nunique() == 4).all() and set(band) == {0, 1, 2, 3}
@@ -773,7 +789,7 @@ def test_model_frame_is_what_the_rules_make_of_it(model_frame):
 
 
 def test_self_checks_pass_on_the_made_up_dataset(model_frame):
-    assert cd.self_checks(model_frame, 660) == []
+    assert cd.self_checks(model_frame, 660, []) == []
 
 
 @pytest.mark.parametrize("message, change", [
@@ -794,44 +810,69 @@ def test_self_checks_pass_on_the_made_up_dataset(model_frame):
     ("length_m", lambda df: df.assign(length_m=df["length_m"].mask(df.index == 5))),
 ])
 def test_self_checks_name_what_is_wrong(model_frame, message, change):
-    fails = cd.self_checks(change(model_frame), 660)
+    fails = cd.self_checks(change(model_frame), 660, [])
     assert fails and any(message in f for f in fails)
 
 
-def test_self_checks_find_an_area_on_another_side_than_a_line_on_its_ground(model_frame):
+@pytest.mark.parametrize("other_is_area", [0, 1])
+def test_self_checks_compare_the_two_runs_of_a_pair_themselves(model_frame, other_is_area):
+    """A trail_id that was not joined must not hide that a split divides a pair, be the other run a line or an area."""
+    apart = "on another side of a split, or in another fold, than a run on the same ground"
+    unjoined = "on another trail than a run on the same ground"
     dev = model_frame["split"] == "dev"
-    area = model_frame.index[dev & (model_frame["is_area"] == 1)][0]
-    line_ = model_frame.index[dev & (model_frame["is_area"] == 0) & (model_frame["group_id"] == model_frame.loc[area, "group_id"])][0]
-    df = model_frame.assign(trail_id=model_frame["trail_id"].mask(model_frame.index == area, model_frame.loc[line_, "trail_id"]))
-    assert cd.self_checks(df, 660) == []
-    df.loc[area, ["split", "cv_fold_r1", "cv_fold_r2", "cv_fold_r3"]] = ["test_in", np.nan, np.nan, np.nan]
-    assert f"1 run areas on another side of a split than a line on their ground, e.g. {df.loc[area, 'osm_key']}" in cd.self_checks(df, 660)
+    area = model_frame.index[dev & (model_frame["is_area"] == 1) & model_frame["name"].isna()][0]
+    group = model_frame["group_id"] == model_frame.loc[area, "group_id"]
+    other = next(i for i in model_frame.index[dev & group & (model_frame["is_area"] == other_is_area)] if i != area)
+    key, pair = model_frame.loc[area, "osm_key"], [tuple(model_frame.loc[[area, other], "osm_key"])]
+    df = model_frame.assign(trail_id=model_frame["trail_id"].mask(model_frame.index == area, model_frame.loc[other, "trail_id"]))
+    assert cd.self_checks(df, 660, pair) == []
+
+    # The trails were not joined, which divides nothing yet ..
+    assert cd.self_checks(model_frame, 660, pair) == [f"1 runs {unjoined}, e.g. {key}"]
+    # .. and now one of the two is held back. Without the pair nothing seems wrong.
+    held = model_frame.copy()
+    held.loc[area, ["split", "cv_fold_r1", "cv_fold_r2", "cv_fold_r3"]] = ["test_in", np.nan, np.nan, np.nan]
+    assert cd.self_checks(held, 660, []) == []
+    assert cd.self_checks(held, 660, pair) == [f"1 runs {unjoined}, e.g. {key}", f"1 runs {apart}, e.g. {key}"]
+    # Another fold is as bad as another set.
+    moved = df.assign(cv_fold_r2=df["cv_fold_r2"].mask(df.index == area, (df["cv_fold_r2"] + 1) % 5))
+    assert f"1 runs {apart}, e.g. {key}" in cd.self_checks(moved, 660, pair)
+
+
+def test_a_run_that_is_only_scored_is_on_no_side(model_frame):
+    dev = model_frame["split"] == "dev"
+    in_dev_group = model_frame["group_id"].isin(model_frame.loc[dev, "group_id"])
+    scored = model_frame.index[(model_frame["status"] == "score_only") & in_dev_group][0]
+    other = model_frame.index[dev & (model_frame["group_id"] == model_frame.loc[scored, "group_id"])][0]
+    df = model_frame.assign(trail_id=model_frame["trail_id"].mask(model_frame.index == scored, model_frame.loc[other, "trail_id"]))
+    assert cd.self_checks(df, 660, [tuple(df.loc[[scored, other], "osm_key"])]) == []
 
 
 def test_only_an_area_without_a_path_may_lack_what_needs_one(model_frame):
     model = model_frame["status"] == "model"
     stuck = model & model_frame["elevation_flags"].str.contains("path_straight", na=False)
     area = model & (model_frame["is_area"] == 1) & ~stuck
-    assert model_frame.loc[stuck, list(mc.PATH_PREDICTORS)].isna().all().all() and cd.self_checks(model_frame, 660) == []
+    assert model_frame.loc[stuck, list(mc.PATH_PREDICTORS)].isna().all().all() and cd.self_checks(model_frame, 660, []) == []
     for row in (model_frame.index[area][0], model_frame.index[model & (model_frame["is_area"] == 0)][0]):
         for c in mc.PATH_PREDICTORS:
-            fails = cd.self_checks(model_frame.assign(**{c: model_frame[c].mask(model_frame.index == row)}), 660)
+            fails = cd.self_checks(model_frame.assign(**{c: model_frame[c].mask(model_frame.index == row)}), 660, [])
             assert fails == ([] if c in mc.GAP_PREDICTORS else [f"1 runs to model with no {c}, e.g. {model_frame.loc[row, 'osm_key']}"])
     lacking = model_frame.assign(slope_p90_deg=model_frame["slope_p90_deg"].mask(model_frame.index == model_frame.index[stuck][0]))
-    assert len(cd.self_checks(lacking, 660)) == 1                                       # this one needs no path
+    assert len(cd.self_checks(lacking, 660, [])) == 1                                       # this one needs no path
 
 
 def test_self_checks_allow_the_known_gaps(model_frame):
     gaps = dict.fromkeys([*mc.BLOCKS["G"], "steepest_50m_deg", "sinuosity", "fall_line_ratio"], np.nan)
-    assert cd.self_checks(model_frame.assign(**gaps), 660) == []
+    assert cd.self_checks(model_frame.assign(**gaps), 660, []) == []
     unused = model_frame["length_m"].mask(model_frame["status"] == "score_only")
-    assert cd.self_checks(model_frame.assign(length_m=unused), 660) == []               # only model rows are checked
+    assert cd.self_checks(model_frame.assign(length_m=unused), 660, []) == []               # only model rows are checked
 
 
 # ---------------------------------------------------------------- the whole script
 
-FILES = ["difficulty_cleaning.json", "difficulty_cleaning_review.csv", "difficulty_cleaning_review.html",
-         "difficulty_model_data.csv"]
+REVIEW_FILES = [f"{stem}.{kind}" for stem in ("difficulty_cleaning_review", "difficulty_same_ground_review")
+                for kind in ("csv", "html")]
+FILES = ["difficulty_cleaning.json", "difficulty_model_data.csv", *REVIEW_FILES]
 
 
 @pytest.fixture(scope="module")
@@ -924,7 +965,7 @@ def test_script_writes_the_cleaned_dataset(data_dir, big_frame, model_frame, cap
     df = mc.read_table(run_script(data_dir))
     assert len(df) == len(big_frame) and df["osm_key"].tolist() == big_frame["osm_key"].tolist()
     assert set(df.columns) == set(model_frame.columns) == set(big_frame.columns) | ADDED
-    assert cd.self_checks(df, len(big_frame)) == []
+    assert cd.self_checks(df, len(big_frame), []) == []
     assert df["status"].value_counts().to_dict() == {"model": 3998, "score_only": 60, "dropped": 2}
     assert df.loc[[11, 12], "drop_rule"].tolist() == ["R04", "R05"] and df["drop_rule"].notna().sum() == 2
     dropped = df["status"] == "dropped"
@@ -972,10 +1013,104 @@ def test_review_files(data_dir):
     assert "NaN" not in page and not re.search(r"<(script|link|img)[^>]+(src|href)=", page)
 
 
-def freeze(data_dir, *openings, md5="abc"):
-    """Write a candidates.json with these openings of the test sets, each a (candidates_md5, completed_at) pair."""
+def test_script_stops_when_the_trails_of_the_pairs_were_not_joined(data_dir, monkeypatch, capsys):
+    by_name = cd.trail_ids
+    monkeypatch.setattr(cd, "trail_ids", lambda df, pairs: by_name(df, []))
+    with pytest.raises(SystemExit, match="nothing written"):
+        run_script(data_dir)
+    assert "than a run on the same ground" in capsys.readouterr().out
+    assert not [name for name in FILES if (data_dir / "model" / name).exists()]
+
+
+def review_of(data_dir, stem="difficulty_cleaning_review"):
+    """The rows of a review file, after a check that its page has the same ones, and the summary line of the page."""
+    rows = pd.read_csv(data_dir / "model" / f"{stem}.csv", keep_default_na=False)
+    page = (data_dir / "model" / f"{stem}.html").read_text(encoding="utf-8")
+    data = json.loads(re.search(r'<script id="data" type="application/json">(.*?)</script>', page, re.S).group(1))
+    assert pd.DataFrame(data["rows"]).astype(str).equals(rows.astype(str))
+    return rows, data["meta"]
+
+
+def test_the_pairs_are_listed_with_links_to_both_runs(data_dir, big_shapes):
+    df = mc.read_table(run_script(data_dir)).copy().set_index("osm_key")
+    rows, meta = review_of(data_dir, "difficulty_same_ground_review")
+    first, second = (df.loc[rows[f"osm_key_{i}"]].reset_index() for i in (1, 2))
+    recorded = json.loads(manifest_of(data_dir))
+    assert len(rows) == recorded["same_ground"]["pairs"] and f"{len(rows):,} pairs" in meta
+    assert recorded["review_rows"] == {"difficulty_cleaning_review": len(review_of(data_dir)[0]),
+                                       "difficulty_same_ground_review": len(rows)}
+    with_line = rows["mapped_as_2"] == "line"
+    assert set(rows.loc[with_line, "osm_key_1"]) == big_shapes[1] and (rows["mapped_as_1"] == "area").all()
+    assert (rows["line_inside_m"] != "").equals(with_line) and (rows["area_shared_pct"] == "").equals(with_line)
+    for i, runs_ in ((1, first), (2, second)):
+        assert (rows[f"mapped_as_{i}"] == runs_["mapped_as"]).all() and (rows[f"name_{i}"] == runs_["name"].fillna("")).all()
+        assert (rows["trail_id"] == runs_["trail_id"]).all() and (rows["group_id"] == runs_["group_id"]).all()
+        rated = runs_["split"].notna()
+        assert rated.sum() > 50 and (rows.loc[rated, "split"] == runs_.loc[rated, "split"]).all()
+        assert [link.rpartition("/")[2] for link in rows[f"osm_link_{i}"]] == [key[1:] for key in rows[f"osm_key_{i}"]]
+    assert (rows["map_link"] == first["map_link"]).all()
+
+
+@needs_jsc
+@pytest.mark.parametrize("stem, column, value", [
+    ("difficulty_cleaning_review", "rule", "R03"), ("difficulty_cleaning_review", "action", "drop"),
+    ("difficulty_same_ground_review", "mapped_as_2", "area")])
+def test_the_review_pages_show_and_filter_their_rows(data_dir, tmp_path, stem, column, value):
+    """The script of each page, in a stand-in for the document."""
+    run_script(data_dir)
+    rows, meta = review_of(data_dir, stem)
+    page = (data_dir / "model" / f"{stem}.html").read_text(encoding="utf-8")
+    data, code = re.findall(r"<script[^>]*>(.*?)</script>", page, re.S)
+    all_rows, few, text = run_js(tmp_path, f"""
+        const seen=()=>[$('count').textContent,$('body').innerHTML,$('controls').innerHTML,$('meta').textContent];
+        const all=seen();$('{column}').value='{value}';$('{column}').oninput();const few=seen();
+        $('{column}').value='';$('q').value='no such run';$('q').oninput();print(JSON.stringify([all,few,seen()]));""", f"""
+        const made={{}};const document={{getElementById:id=>made[id]??={{value:'',textContent:'',innerHTML:'',
+         insertAdjacentHTML(_,more){{this.innerHTML+=more}}}}}};
+        document.getElementById('data').textContent={json.dumps(data)};{code}""")
+    heads = re.findall("<th>(.*?)</th>", page)
+    assert all_rows[0].startswith(f"{len(rows):,} rows") and all_rows[3] == meta
+    first = re.findall("<td>(.*?)</td>", all_rows[1].split("</tr>")[0], re.S)
+    assert len(first) == len(heads) and html.escape(rows.loc[0, "map_link"]) in all_rows[1]
+    assert "undefined" not in all_rows[1] and f'<select id="{column}"' in all_rows[2] and f'<option value="{value}">' in all_rows[2]
+    assert few[0].startswith(f"{(rows[column] == value).sum():,} rows") and 0 < (rows[column] == value).sum() < len(rows)
+    assert text[:2] == ["0 rows", ""]
+
+
+def test_rows_of_pairs():
+    """An area beside a line, and beside an area without a rating; two unrated runs are on no side."""
+    df = runs({"name": "Apex", "resort": None}, AREA | {"osm_key": "r1", "name": None}, AREA, AREA).assign(
+        status=["model", "model", "score_only", "score_only"], split=["test_in", "test_in", None, None], trail_id="g0/apex")
+    rows = cd.ground_rows(df, {("r1", "w0"): 61.26, ("r1", "w2"): 0.5549, ("w2", "w3"): 1.0})
+    assert [(row["osm_key_1"], row["osm_key_2"], row["line_inside_m"], row["area_shared_pct"], row["split"]) for row in rows] == [
+        ("r1", "w0", 61.3, "", "test_in"), ("r1", "w2", "", 55.5, "test_in"), ("w2", "w3", "", 100.0, "")]
+    assert (rows[0]["name_1"], rows[0]["name_2"], rows[0]["resort"], rows[0]["group_id"]) == ("", "Apex", "X", "g0")
+    assert rows[0]["osm_link_1"] == "https://www.openstreetmap.org/relation/1"
+    assert rows[0]["osm_link_2"] == "https://www.openstreetmap.org/way/0"
+    assert cd.ground_rows(df, {("w2", "w0"): 9.0})[0]["split"] == "test_in"             # that of the run that has one
+
+
+def test_the_list_of_pairs_tells_no_rating(data_dir):
+    """Neither before nor after the final test, which changes nothing in it."""
+    path = run_script(data_dir)
+    files = [data_dir / "model" / name for name in REVIEW_FILES if "same_ground" in name]
+    before = [file.read_bytes() for file in files]
+    rows, _ = review_of(data_dir, "difficulty_same_ground_review")
+    assert not [c for c in rows if re.search("difficulty|rating|^y", c)]
+    assert not rows.astype(str).isin([*mc.TARGET6_ORDER, *mc.SCORE_ONLY_LABELS, *mc.CLASS_NAMES]).any().any()
+    freeze(data_dir, ("abc", "2027-01-03"), signature=tm.sign_data(path))
+    run_script(data_dir)
+    assert [file.read_bytes() for file in files] == before
+
+
+def freeze(data_dir, *openings, md5="abc", signature=None):
+    """Write a candidates.json with these openings of the test sets, each a (candidates_md5, completed_at) pair.
+
+    signature is that of the modelled runs the candidates were made with (None: of those in difficulty_model_data.csv).
+    """
     path = data_dir / "model" / "candidates.json"
-    path.write_text(json.dumps({"candidates_md5": md5, "candidates": [], "openings": [
+    signature = signature or tm.sign_data(path.with_name("difficulty_model_data.csv"))
+    path.write_text(json.dumps({"candidates_md5": md5, "data_signature": signature, "candidates": [], "openings": [
         {"candidates_md5": of, "opened_at": "2027-01-01", "completed_at": done} for of, done in openings]}))
     return path
 
@@ -991,14 +1126,13 @@ def test_ratings_of_test_runs_are_not_in_the_review_before_the_final_test(data_d
     changed = big_frame.assign(lifecycle=big_frame["lifecycle"].mask(big_frame.index % 50 == 20, "disused"))
     changed["difficulty_raw"] = changed["difficulty_raw"].mask(changed.index % 50 == 21, "Expert ").mask(changed.index % 50 == 22, "purple")
     changed.to_csv(path, index=False)
+    cleaned = run_script(data_dir)
     if OPENINGS[case] is not None:
         frozen = freeze(data_dir, *OPENINGS[case])
-        assert cd.final_test_done(data_dir / "model") == ev.was_scored(json.loads(frozen.read_text())) == (case == "finished")
+        assert cd.final_test_done(cleaned.parent, cleaned) == ev.was_scored(json.loads(frozen.read_text())) == (case == "finished")
     df = mc.read_table(run_script(data_dir)).set_index("osm_key")
-    rows = pd.read_csv(data_dir / "model" / "difficulty_cleaning_review.csv", keep_default_na=False)
-    page = (data_dir / "model" / "difficulty_cleaning_review.html").read_text(encoding="utf-8")
-    shown = json.loads(re.search(r'<script id="data" type="application/json">(.*?)</script>', page, re.S).group(1))
-    assert pd.DataFrame(shown["rows"]).equals(rows) and ("held back" in shown["meta"]) == (case != "finished")
+    rows, meta = review_of(data_dir)
+    assert ("held back" in meta) == (case != "finished")
 
     split, group, status = (rows["osm_key"].map(df[c]) for c in ("split", "group_id", "status"))
     test_groups = set(df.loc[df["split"].isin(["test", "test_in"]), "group_id"])
@@ -1015,6 +1149,60 @@ def test_ratings_of_test_runs_are_not_in_the_review_before_the_final_test(data_d
     for c in ("before", "after"):
         assert not rows.loc[tells, c].str.lower().str.split(";").map(lambda parts: not words.isdisjoint(parts)).any()
     assert (rows.loc[~held & (rows["rule"] == "R01"), "after"] != "").all()
+
+
+def test_a_dropped_freeride_run_has_no_rating_to_hold_back():
+    """Freeride is not on the scale, and rule R03 says it anyway. The ratings of its pieces are another matter."""
+    df = runs({"difficulty_raw": "freeride", "lifecycle": "disused", "label_conflict_values": "advanced;freeride"},
+              {"difficulty_raw": "Advanced ", "lifecycle": "disused"}, {}).assign(split=[None, None, "test"])
+    review = cd.apply_rules(df.drop(columns="split"), lines_of(df))[1]
+    df["status"] = ["dropped", "dropped", "model"]
+    told = {(row["osm_key"], row["rule"]): (row["difficulty_raw"], row["before"], row["rating_note"])
+            for row in cd.hide_ratings(review, df, shown=False)}
+    assert told == {("w0", "R03"): ("freeride", "freeride", ""), ("w0", "R05"): ("freeride", "disused", ""),
+                    ("w0", "R16"): ("", "", cd.HELD_BACK),
+                    ("w1", "R01"): ("", "", cd.HELD_BACK), ("w1", "R05"): ("", "disused", cd.HELD_BACK)}
+
+
+def test_ratings_of_runs_that_were_never_tested_stay_hidden(data_dir, big_frame):
+    """After the final test the map is read again and has other groups, so other runs are held back. Nobody has tested them."""
+    tested = mc.read_table(run_script(data_dir))
+    freeze(data_dir, ("abc", "2027-01-03"))
+    run_script(data_dir)
+    assert (review_of(data_dir)[0]["rating_note"] == "").all()
+    path = data_dir / "model" / "difficulty_dataset.csv"
+    joined = {f"g{i}": f"g{i + 1}" for i in range(0, 40, 2)}
+    big_frame.assign(group_id=big_frame["group_id"].replace(joined)).to_csv(path, index=False)
+    df = mc.read_table(run_script(data_dir))
+    held, was_held = (set(d.loc[d["split"].isin(["test", "test_in"]), "osm_key"]) for d in (df, tested))
+    rows, meta = review_of(data_dir)
+    new = rows[rows["osm_key"].isin(held - was_held) & rows["rule"].isin(["R01", "R16"])]
+    assert len(new) > 5 and (new["difficulty_raw"] == "").all() and (new["before"] == "").all() and "held back" in meta
+    assert (rows.loc[rows["osm_key"].isin(held), "difficulty_raw"] == "").all()
+
+
+def test_the_final_test_shows_the_ratings_also_when_the_dataset_is_written_again(data_dir):
+    """Run as a program, because evaluate_models.py, which it asks about the test, imports this script in turn."""
+    path = run_script(data_dir)
+    freeze(data_dir, ("abc", "2027-01-03"))
+    written = path.stat().st_mtime_ns
+    subprocess.run([sys.executable, PACKAGE_DIR / "clean_dataset.py", "--data-dir", data_dir, "--force"], check=True,
+                   capture_output=True)
+    assert path.stat().st_mtime_ns != written and (review_of(data_dir)[0]["rating_note"] == "").all()
+    assert not list(path.parent.glob("tmp_*"))
+
+
+@pytest.mark.parametrize("name", REVIEW_FILES)
+def test_a_missing_review_file_is_written_again_and_nothing_else(data_dir, name):
+    """After the final test a dataset or manifest with a new time would make train_models.py refuse and name --refreeze."""
+    path = run_script(data_dir)
+    freeze(data_dir, ("abc", "2027-01-03"))
+    run_script(data_dir)
+    read_by_training, missing = [path, path.with_name("difficulty_cleaning.json")], path.with_name(name)
+    signed, content = [file_signature(file) for file in read_by_training], missing.read_bytes()
+    missing.unlink()
+    run_script(data_dir)
+    assert [file_signature(file) for file in read_by_training] == signed and missing.read_bytes() == content
 
 
 def test_the_final_test_brings_the_ratings_into_the_review_and_changes_nothing_else(data_dir):
@@ -1053,12 +1241,12 @@ def test_second_run_does_nothing_and_a_forced_one_repeats_it(data_dir):
     assert path.stat().st_mtime_ns != written and path.read_bytes() == before
 
 
-@pytest.mark.parametrize("change", ["a review file is gone", "a setting changed", "the dataset was built again"])
+@pytest.mark.parametrize("change", ["the dataset is gone", "a setting changed", "the dataset was built again"])
 def test_what_makes_the_script_run_again(data_dir, monkeypatch, change):
     path = run_script(data_dir)
     written = path.stat().st_mtime_ns
-    if change == "a review file is gone":
-        (data_dir / "model" / "difficulty_cleaning_review.html").unlink()
+    if change == "the dataset is gone":
+        path.unlink()
     elif change == "a setting changed":
         monkeypatch.setattr(mc, "SHORT_M", 120)
         change_manifest(data_dir, rules_hash=bd.rules_hash())       # the dataset was built again with it, and is the same
@@ -1093,7 +1281,7 @@ def test_the_counts_per_rule_are_printed_when_no_split_qualifies(data_dir, big_f
 
 
 def test_failed_self_check_stops_before_writing(data_dir, monkeypatch):
-    monkeypatch.setattr(cd, "self_checks", lambda df, n_runs: ["something is off"])
+    monkeypatch.setattr(cd, "self_checks", lambda df, n_runs, pairs: ["something is off"])
     with pytest.raises(SystemExit, match="nothing written"):
         run_script(data_dir)
     assert not [name for name in FILES if (data_dir / "model" / name).exists()]

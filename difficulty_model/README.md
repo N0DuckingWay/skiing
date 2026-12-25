@@ -81,10 +81,11 @@ Reads `difficulty_dataset.csv`, and the run lines and run areas of `ski_nature_m
 | File | Contents |
 |---|---|
 | `difficulty_model_data.csv` | Every run and column of the dataset, plus the columns below |
-| `difficulty_cleaning.json` | Runs per rule, status, flag and split; lines and areas per split; how many runs are on the same ground; dropped share per class; the random seeds used |
+| `difficulty_cleaning.json` | Runs per rule, status, flag and split; lines and areas per split; how many runs are on the same ground; dropped share per class; the random seeds used; rows of the review files |
 | `difficulty_cleaning_review.csv/.html` | Every run that was dropped, repaired, only scored, merged from different ratings, or kept although it lies along a longer run, with links to openstreetmap.org |
+| `difficulty_same_ground_review.csv/.html` | Every pair of runs on the same ground (see below), which must be on the same side of a split: both runs with links to openstreetmap.org, the metres of the line inside the area or, for two areas, the percent of the smaller one that both have, the resort, the group, the trail and the split. It never shows a rating |
 
-Until the final test is done (`candidates.json` says so), the review files leave out the ratings of the test runs, and of dropped runs in the groups of test runs, because such a run may be a test run mapped twice. The column `rating_note` marks these rows. Run the script again after the final test: it then puts the ratings in and leaves the other two files as they are.
+Until the final test of these runs is done (`candidates.json` says so), `difficulty_cleaning_review` leaves out the ratings of the test runs, and of dropped runs in the groups of test runs, because such a run may be a test run mapped twice. The column `rating_note` marks these rows. Run the script again after the final test: it then puts the ratings in. If the dataset is built again and the modelled runs or their splits are no longer the same, the ratings are left out again, because some of the test runs were never tested. When only the review files are to be written again, or one of them is missing, the dataset and `difficulty_cleaning.json` stay as they are.
 
 | Added column | Meaning |
 |---|---|

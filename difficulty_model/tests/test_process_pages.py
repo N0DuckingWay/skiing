@@ -417,7 +417,7 @@ def test_records_are_found_by_their_place(tmp_path):
 
 def test_a_quick_run_has_no_dataset_of_its_own():
     assert pp.place_of("model/difficulty_cleaning.json", quick=True) == "model/difficulty_cleaning.json"
-    assert pp.place_of("model/difficulty_cleaning_review.html", quick=True) == "model/difficulty_cleaning_review.html"
+    assert all(pp.place_of(path, quick=True) == path for path in STEP["cleaning"].review)
     assert pp.place_of("model/metrics.json", quick=True) == "model/quick/metrics.json"
     assert pp.place_of("model/resorts/manifest.json", quick=True) == "model/quick/resorts/manifest.json"
     assert pp.place_of("model/metrics.json", quick=False) == "model/metrics.json"

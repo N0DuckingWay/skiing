@@ -68,7 +68,8 @@ OUTPUT_NAME = md.PAGES["process"][0]    # the page, in the folder of the results
 MAX_PAGE_MB = 4                         # a page bigger than this is not written
 FOLDERS = tuple(Path(__file__).resolve().parents[1] / name for name in ("difficulty_model", "osm_data"))      # of the scripts
 DATASET_STEMS = {"difficulty_dataset", "run_sample_features", "difficulty_model_data", "difficulty_cleaning",
-                 "difficulty_cleaning_review"}      # files in model/ that a quick run does not make anew
+                 "difficulty_cleaning_review",
+                 "difficulty_same_ground_review"}   # files in model/ that a quick run does not make anew
 CANDIDATES, TRAINING, LISTS = "model/candidates.json", "model/development.json", "model/feature_spec.json"
 SELECTION_LOG, ANALYSIS, FITS = "model/selection_log.csv", "model/variable_analysis.csv", "model/cv_results.csv"
 DATASET, CLEANING, RESULTS = "model/difficulty_dataset.json", "model/difficulty_cleaning.json", "model/metrics.json"

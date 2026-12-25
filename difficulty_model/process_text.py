@@ -617,7 +617,9 @@ STEPS: tuple[Step, ...] = (
                  "split of the next page"),
                 ("model/difficulty_cleaning.json", "the record: counts per rule, flag and split, and runs on the same ground"),
                 ("model/difficulty_cleaning_review.html", "every run that a rule changed or dropped, with links to OSM"),
-                ("model/difficulty_cleaning_review.csv", "the same as a table")),
+                ("model/difficulty_cleaning_review.csv", "the same as a table"),
+                ("model/difficulty_same_ground_review.html", "every pair of runs on the same ground, with links to OSM"),
+                ("model/difficulty_same_ground_review.csv", "the same pairs as a table")),
         manifest="model/difficulty_cleaning.json",
         settings=(Setting("LIFECYCLE_PREFIXES", "model_config"), Setting("VERY_SHORT_M", "model_config"),
                   Setting("FLAT_VERTICAL_M", "model_config"), Setting("MIN_SLOPE_SAMPLES", "model_config"),
@@ -635,7 +637,8 @@ STEPS: tuple[Step, ...] = (
                 "{model_config.GAP_PREDICTORS}, and the comparison with the group. A run area whose path got stuck may also lack "
                 "what needs a path: {model_config.PATH_PREDICTORS}.",
                 "If any of this fails, nothing is written."),
-        review=("model/difficulty_cleaning_review.html", "model/difficulty_cleaning_review.csv"),
+        review=("model/difficulty_cleaning_review.html", "model/difficulty_cleaning_review.csv",
+                "model/difficulty_same_ground_review.html", "model/difficulty_same_ground_review.csv"),
         more=(
             ("No rule looks at the rating and the terrain together", "A steep run that is rated easy may be rated wrongly, or it "
              "may just be an unusual run. Whoever drops or changes it teaches the models that there are no such runs, and makes "
@@ -661,13 +664,17 @@ STEPS: tuple[Step, ...] = (
              "too small for this, and their runs are marked instead. All runs that were not dropped count, lines and areas "
              "alike, also those of the test sets. Only their terrain is used, never their rating, and the terrain is known for "
              "every run that a model will judge."),
-            ("What the review files hold", "A line per run and rule, with the value before and after. Most rules that only set a "
-             "flag are counted and not listed. R16 is listed, and so are the runs that R11 keeps."),
+            ("What the review files hold", "The list of the rules has a line per run and rule, with the value before and after. "
+             "Most rules that only set a flag are counted and not listed. R16 is listed, and so are the runs that R11 keeps. The "
+             "list of the same ground has a line per pair: both runs, how much of the line lies in the area or how much of the "
+             "smaller area both have, and the trail and the split they are in. What the same ground is, and why such runs are "
+             "kept together, is said on the next page. That list never shows a rating."),
             ("Ratings that are not shown yet", "Nobody may see the rating of a test run before the final test is done. So until "
              "then the review files leave it out and say so in the line. The same holds for the dropped runs in a group with test "
-             "runs, because one of them may be a test run that was mapped twice. Whether the test is done is on record in "
-             "`model/candidates.json`. When the script is run again after it, it puts these ratings in and leaves the cleaned "
-             "table and the record as they are."),
+             "runs, because one of them may be a test run that was mapped twice. Whether the test is done, and with which runs, is "
+             "on record in `model/candidates.json`. When the script is run again after it, it puts these ratings in and leaves "
+             "the cleaned table and the record as they are. If the table was built anew since and other runs are in it or in the "
+             "test sets, the ratings stay out, because some of these runs were never tested."),
         )),
     Step(
         key="splits", title="Set the test runs aside", scripts=(),
@@ -691,8 +698,8 @@ STEPS: tuple[Step, ...] = (
         checks=("No group may have runs in the out-of-resort test set and in another part.",
                 "No trail may have runs in the in-resort test set and among the development runs, and every group of that test "
                 "set must have development runs as well.",
-                "No run area may be on another side than a run line on its ground.",
-                "The runs of a pair on the same ground must be in one group, or the script stops.",
+                "The two runs of every pair on the same ground must be in one group and one trail and, if both have a class, in the "
+                "same set and the same folds.",
                 "Every development run must have a fold in each repeat, and no group may be divided over two folds.",
                 "If any of this fails, nothing is written."),
         more=(
@@ -711,7 +718,8 @@ STEPS: tuple[Step, ...] = (
              "same side. A run area and a run line are on the same ground when {model_config.AREA_LINK_M} m of the line lie in "
              "the area or, if that is less, a share of {model_config.AREA_LINK_SHARE} of the line or of the longer side of the "
              "area. Two areas are when they have that share of the smaller one in common. This holds through others too: the "
-             "lines of an area belong together, and so do two runs that only an unrated run joins."),
+             "lines of an area belong together, and so do two runs that only an unrated run joins. Every pair is listed in "
+             "`model/difficulty_same_ground_review.html`, with links to OSM."),
             ("How run areas follow the lines", "The lines are divided first, as if there were no areas, so no line is held back "
              "because of an area. An area in a group of the out-of-resort set belongs to that set. In the other groups it goes "
              "where the lines on its ground are. If some of these lines are for development and others were drawn for the "
@@ -2229,7 +2237,7 @@ CHECKED: dict[str, str] = {
     "build_dataset.py": "505e1676c05377c7957a793f92c8a9b8",
     "sample_features.py": "648e4ff5d60fb6e779b413cb74a4bb4e",
     "run_groups.py": "447c64418202264e1aedf08c66d4234a",
-    "clean_dataset.py": "7340c2f25748bc882f2d9e259455863d",
+    "clean_dataset.py": "900cdd4a734759efdb18e1cfbfab5550",
     "variable_analysis.py": "f4ba1a55040f7ed96ae402e4c7d3fb98",
     "ordinal_models.py": "554738ca1b06ea94787816ecf6cbe43b",
     "train_models.py": "82d705f3b448680a85fab832b2247ed3",
@@ -2240,5 +2248,5 @@ CHECKED: dict[str, str] = {
     "resort_shapes.py": "97efd5ff8e7850a483c9eeca858d1ddc",
     "resort_page.py": "f1cf2f6f154f9f285de633e77b237bbe",
     "model_config.py": "9dc7fe20fbe500f26959c2c7deb8cc34",
-    "process_pages.py": "cceec25748bfdd0e71b201e92fcbebf7",
+    "process_pages.py": "fdef0d671aee614b5d59fbbf957e0d5f",
 }
