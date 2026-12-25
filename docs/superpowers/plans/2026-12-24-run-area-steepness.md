@@ -1332,7 +1332,7 @@ Leave the pages alone here, and run neither `train_models.py` nor `evaluate_mode
 
 - [ ] **Step 7: Record and commit**
 
-Put the measured times, sizes and counts into `CLAUDE.md` and `osm_data/README.md`, tell the owner that `backup_pre_areas/` and any `rejected_areas_*/` can be deleted, and commit.
+Put the measured times, sizes and counts into `CLAUDE.md` and `osm_data/README.md`, and commit. `backup_pre_areas/` stays until the plan for the dataset is done; then tell the owner that it and any `rejected_areas_*/` can be deleted.
 
 ```bash
 git add CLAUDE.md osm_data/README.md
