@@ -611,10 +611,11 @@ STEPS: tuple[Step, ...] = (
         why="A wrong height, or a run that no longer exists, teaches a model something false. Every such decision follows a rule "
             "that can be read here, and its effect can be checked run by run in the review files.",
         reads=(("model/difficulty_dataset.csv", "the table of the step before"),
-               ("out/ski_nature_merged.gpkg", "the lines of the runs, to find those that are mapped twice")),
+               ("out/ski_nature_merged.gpkg", "the lines and outlines of the runs, to find those that are mapped twice or lie on "
+                "the same ground")),
         writes=(("model/difficulty_model_data.csv", "the table with a status, flags, the comparison with the group, and the "
                  "split of the next page"),
-                ("model/difficulty_cleaning.json", "the record: counts per rule, flag and split"),
+                ("model/difficulty_cleaning.json", "the record: counts per rule, flag and split, and runs on the same ground"),
                 ("model/difficulty_cleaning_review.html", "every run that a rule changed or dropped, with links to OSM"),
                 ("model/difficulty_cleaning_review.csv", "the same as a table")),
         manifest="model/difficulty_cleaning.json",
@@ -631,7 +632,8 @@ STEPS: tuple[Step, ...] = (
                 "There must be as many rows as before, each with a status, and a rule must be named for exactly the runs that "
                 "were dropped.",
                 "A run for the models must have a class and all predictors. Only these may be missing: "
-                "{model_config.GAP_PREDICTORS}, and the comparison with the group.",
+                "{model_config.GAP_PREDICTORS}, and the comparison with the group. A run area whose path got stuck may also lack "
+                "what needs a path: {model_config.PATH_PREDICTORS}.",
                 "If any of this fails, nothing is written."),
         review=("model/difficulty_cleaning_review.html", "model/difficulty_cleaning_review.csv"),
         more=(
@@ -639,11 +641,16 @@ STEPS: tuple[Step, ...] = (
              "may just be an unusual run. Whoever drops or changes it teaches the models that there are no such runs, and makes "
              "every result look better than it is. So a rating that does not seem to fit the terrain is never a reason to drop "
              "or change a run."),
-            ("Runs that are mapped twice", "A run counts as a second drawing when a share of at least "
-             "{model_config.DUPLICATE_OVERLAP_SHARE} of it lies within {model_config.DUPLICATE_GAP_M} m of a longer run of its "
+            ("Runs that are mapped twice", "A run line counts as a second drawing when a share of at least "
+             "{model_config.DUPLICATE_OVERLAP_SHARE} of it lies within {model_config.DUPLICATE_GAP_M} m of a longer line of its "
              "group. For very short runs the distance is a share of {model_config.DUPLICATE_GAP_SHARE} of their own length. It "
-             "is dropped only when it has no name or the same one. With another name it is kept and flagged. Runs are compared "
-             "from the longest to the shortest, and only with runs that were kept."),
+             "is dropped only when it has no name or the same one. With another name it is kept and flagged. Lines are compared "
+             "from the longest to the shortest, and only with lines that were kept. A run area is never a second drawing: the "
+             "area and the line down it are different ways to map a run, with figures of their own, so both stay. How they are "
+             "kept together is said on the next page."),
+            ("Run areas", "The other rules hold for run areas too. An area on level ground has no way down, so R07 drops it. An "
+             "area whose path got stuck is kept, although it lacks the predictors that need a path. It has no sinuosity either, "
+             "but it does not count as a closed loop for that."),
             ("Runs that only get a prediction", "Runs without a rating and freeride runs get the status `score_only`. The rules "
              "that drop a run hold for them too. A run that was joined from several pieces has the hardest rating of them, and "
              "there freeride counts as harder than every other rating but extreme. So a run with a freeride piece counts as "
@@ -651,11 +658,16 @@ STEPS: tuple[Step, ...] = (
             ("A run beside its group", "Resorts rate their runs against each other, so it matters how steep a run is for its "
              "resort. Every run is therefore compared with the others of its group: by steepness, length and drop, and by where "
              "its top lies between the lowest and the highest point. Groups of fewer than {model_config.MIN_GROUP_RUNS} runs are "
-             "too small for this, and their runs are marked instead. All runs that were not dropped count, also those of the "
-             "test sets. Only their terrain is used, never their rating, and the terrain is known for every run that a model "
-             "will judge."),
+             "too small for this, and their runs are marked instead. All runs that were not dropped count, lines and areas "
+             "alike, also those of the test sets. Only their terrain is used, never their rating, and the terrain is known for "
+             "every run that a model will judge."),
             ("What the review files hold", "A line per run and rule, with the value before and after. Most rules that only set a "
              "flag are counted and not listed. R16 is listed, and so are the runs that R11 keeps."),
+            ("Ratings that are not shown yet", "Nobody may see the rating of a test run before the final test is done. So until "
+             "then the review files leave it out and say so in the line. The same holds for the dropped runs in a group with test "
+             "runs, because one of them may be a test run that was mapped twice. Whether the test is done is on record in "
+             "`model/candidates.json`. When the script is run again after it, it puts these ratings in and leaves the cleaned "
+             "table and the record as they are."),
         )),
     Step(
         key="splits", title="Set the test runs aside", scripts=(),
@@ -668,10 +680,19 @@ STEPS: tuple[Step, ...] = (
         settings=(Setting("N_FOLDS", "model_config"), Setting("CV_SEEDS", "model_config"),
                   Setting("FOLD_SHARE_RANGE", "model_config"), Setting("MAX_CLASS_GAP", "model_config"),
                   Setting("MIN_FOLD_CLASS_ROWS", "model_config"), Setting("MAX_SPLIT_TRIES", "model_config"),
-                  Setting("IN_RESORT_SHARE", "model_config")),
+                  Setting("IN_RESORT_SHARE", "model_config"), Setting("AREA_LINK_M", "model_config"),
+                  Setting("AREA_LINK_SHARE", "model_config")),
+        facts=(("Pairs of a run area and another run on the same ground", "same_ground.pairs"),
+               ("Run areas on the ground of a run line", "same_ground.areas_on_a_line"),
+               ("Runs in the largest set on the same ground", "same_ground.largest_set"),
+               ("Run areas for development", "splits.rows_by_mapped_as.dev.area"),
+               ("Run areas in the out-of-resort test", "splits.rows_by_mapped_as.test.area"),
+               ("Run areas in the in-resort test", "splits.rows_by_mapped_as.test_in.area")),
         checks=("No group may have runs in the out-of-resort test set and in another part.",
                 "No trail may have runs in the in-resort test set and among the development runs, and every group of that test "
                 "set must have development runs as well.",
+                "No run area may be on another side than a run line on its ground.",
+                "The runs of a pair on the same ground must be in one group, or the script stops.",
                 "Every development run must have a fold in each repeat, and no group may be divided over two folds.",
                 "If any of this fails, nothing is written."),
         more=(
@@ -683,8 +704,20 @@ STEPS: tuple[Step, ...] = (
              "in-resort set answers this with single trails, while the other trails of the same resorts are used for learning. "
              "The first is the stricter test."),
             ("What a trail is", "All runs of a group that have the same name are one trail, and a run without a name is a trail "
-             "of its own. The in-resort set is a share of {model_config.IN_RESORT_SHARE} of the trails outside the other test "
-             "set, drawn at random."),
+             "of its own. Runs on the same ground are one trail as well, so a trail can hold several names. The in-resort set is "
+             "a share of {model_config.IN_RESORT_SHARE} of the trails outside the other test set, drawn at random."),
+            ("The same ground", "Many runs are mapped both as a line and as an area. Both show the same slope, and often the same "
+             "rating. A model that learned from one and was tested on the other would know the answer, so they must be on the "
+             "same side. A run area and a run line are on the same ground when {model_config.AREA_LINK_M} m of the line lie in "
+             "the area or, if that is less, a share of {model_config.AREA_LINK_SHARE} of the line or of the longer side of the "
+             "area. Two areas are when they have that share of the smaller one in common. This holds through others too: the "
+             "lines of an area belong together, and so do two runs that only an unrated run joins."),
+            ("How run areas follow the lines", "The lines are divided first, as if there were no areas, so no line is held back "
+             "because of an area. An area in a group of the out-of-resort set belongs to that set. In the other groups it goes "
+             "where the lines on its ground are. If some of these lines are for development and others were drawn for the "
+             "in-resort test, all of them are for development, so that test has a few lines fewer than were drawn. Of the "
+             "trails without a line that has a class, the same share is drawn for the in-resort test. A group without such a "
+             "line is for development."),
             ("The folds", "The development runs are divided into {model_config.N_FOLDS} folds, again by whole groups. Each fold "
              "is held out in turn while a model learns from the others. This is done {len(model_config.CV_SEEDS)} times with "
              "different folds, called repeats, so that settings need not be chosen on the folds on which the models are compared "
@@ -1611,6 +1644,9 @@ WORDS: dict[str, str] = {
                            "one",
     "setting:SEGMENT_BANDS": "kinds of runs made from a number: the name of each band and the value that it ends below; the last "
                              "band has no end",
+    "setting:AREA_LINK_M": "a run area and a run line are on the same ground when this many metres of the line are inside the area",
+    "setting:AREA_LINK_SHARE": "for a short line or a small area this share of the line, or of the longer side of the area, is "
+                               "enough; two areas are on the same ground when they have this share of the smaller one in common",
     # heads of the columns
     "col_file": "File",
     "col_holds": "What it holds",
@@ -2011,7 +2047,7 @@ WORDS: dict[str, str] = {
     "done:flag": "flagged",
     "doubt:very_short": "Shorter than {model_config.VERY_SHORT_M} m.",
     "doubt:flat": "Less than {model_config.FLAT_VERTICAL_M} m between its highest and its lowest point.",
-    "doubt:overlaps_longer_run": "Lies along a longer run that has another name.",
+    "doubt:overlaps_longer_run": "A run line that lies along a longer line of another name.",
     "doubt:drawn_uphill": "The line does not end lower than it starts, or its parts, if it has several, climb more than they "
                           "drop: it was drawn uphill.",
     "doubt:steep_flag": "Has a grade over {elevation.STEEP_PCT}%.",
@@ -2193,7 +2229,7 @@ CHECKED: dict[str, str] = {
     "build_dataset.py": "505e1676c05377c7957a793f92c8a9b8",
     "sample_features.py": "648e4ff5d60fb6e779b413cb74a4bb4e",
     "run_groups.py": "447c64418202264e1aedf08c66d4234a",
-    "clean_dataset.py": "0718ac9c996685f42523287548e4ebd6",
+    "clean_dataset.py": "7340c2f25748bc882f2d9e259455863d",
     "variable_analysis.py": "f4ba1a55040f7ed96ae402e4c7d3fb98",
     "ordinal_models.py": "554738ca1b06ea94787816ecf6cbe43b",
     "train_models.py": "82d705f3b448680a85fab832b2247ed3",

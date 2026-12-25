@@ -64,9 +64,10 @@ def make_model_frame(n: int = 600, groups: int = 30, seed: int = 0, areas: bool 
     have too few runs for local context (block G is NaN there).
 
     AREA_SHARE of the runs of every split are run areas, two of three with a run line on their
-    ground. STRAIGHT_SHARE of them have the flag path_straight, and so no PATH_PREDICTORS and no rank
-    for their steepest 100 m. They are ordinary rows until the end, so all their other values, and all
-    those of the lines, are the same with areas=False.
+    ground (as area_on_line says; no trail is joined with that of another run for it). STRAIGHT_SHARE of
+    them have the flag path_straight, and so no PATH_PREDICTORS and no rank for their steepest 100 m.
+    They are ordinary rows until the end, so all their other values, and all those of the lines, are the
+    same with areas=False.
 
     Args:
         n: Number of rows with status "model". They come first.
@@ -197,7 +198,7 @@ def make_model_frame(n: int = 600, groups: int = 30, seed: int = 0, areas: bool 
     number = np.where(shared, position // pieces, 100 + position)
     df["name"] = pd.Series([f"{WORDS[i % len(WORDS)]} {i}" for i in number]).where(shared | (position % 2 == 0))
     df = df.join(pd.DataFrame([bd.name_keywords(name) for name in df["name"]]))
-    df["trail_id"] = cd.trail_ids(df)
+    df["trail_id"] = cd.trail_ids(df, [])
     df = df.join(rg.context_features(df))
 
     # Splits: whole groups out, then whole trails of the other groups, but never a group's first trail.
@@ -215,10 +216,10 @@ def make_model_frame(n: int = 600, groups: int = 30, seed: int = 0, areas: bool 
     # Run areas, drawn within each split with random numbers of their own, so that no other value changes.
     draw = pd.Series(np.random.default_rng([seed, 1]).permutation(total)).groupby(df["split"].fillna("none")).rank(pct=True)
     area, straight = areas & (draw <= AREA_SHARE), areas & (draw <= AREA_SHARE * STRAIGHT_SHARE)
-    df = df.assign(is_area=area.astype(int), mapped_as=np.where(area, "area", "line"),
+    df = df.assign(is_area=area.astype(int), mapped_as=np.where(area, "area", "line"), path_length_m=df["length_m"].where(area),
                    area_on_line=(area & (rows % 3 > 0)).astype(int))
     df.loc[straight, [*mc.PATH_PREDICTORS, "steepest_100m_grp_rank"]] = np.nan
-    df.loc[straight, "closed_loop"] = 1             # as rule R19 has it: no sinuosity
+    df.loc[straight, "closed_loop"] = 0             # as rule R19 has it: no path, so no loop
     df.loc[straight, "elevation_flags"] = [";".join(filter(None, [flags, "path_straight"]))
                                            for flags in df.loc[straight, "elevation_flags"].fillna("")]
     return df.copy()        # one block of memory again after all the added columns
@@ -260,19 +261,24 @@ def make_manifests(frame: pd.DataFrame) -> dict[str, dict]:
         "largest_groups": {name: [{"group_id": group, "rows": int(n), "share": float(n / size[name])}
                                   for group, n in rows.items()]
                            for name, rows in largest.items()},
-        "rows_by_split": size.to_dict()}
+        "rows_by_split": size.to_dict(),
+        "rows_by_mapped_as": {name: {kind: int((runs["mapped_as"] == kind).sum()) for kind in ("line", "area")}
+                              for name, runs in model.groupby("split")}}
+    on_line = int(frame["area_on_line"].sum())
+    ground = {"pairs": on_line, "areas_on_a_line": on_line, "largest_set": 2}
     made_up = {"inputs": {"made_up": {"path": "made up", "size": 1, "mtime_ns": 1}}}
     return {
         "difficulty_dataset.json": made_up | {
             "rules_hash": bd.rules_hash(), "input_snapshot": "2026-11-08T21:21:35Z", "rows": len(frame),
-            "rows_by_mapped_as": frame["mapped_as"].value_counts().to_dict(),
+            "rows_by_mapped_as": {kind: int((frame["mapped_as"] == kind).sum()) for kind in ("line", "area")},
             "rows_by_raw_label": frame["difficulty_raw"].fillna(bd.NO_LABEL).value_counts().to_dict(),
             "groups": {"n_groups": int(frame["group_id"].nunique()),
                        "largest_share": float(frame["group_id"].value_counts(normalize=True).max()),
                        "rebuilt": []},
             "untagged_counts": {name: int(len(frame) - frame[name].sum()) for name in ("gladed", "lit", "oneway")},
             "feature_ids_attached": True},
-        "difficulty_cleaning.json": made_up | {"rules_hash": cd.rules_hash()} | cd.summarize(frame, []) | {"splits": splits}}
+        "difficulty_cleaning.json": made_up | {"rules_hash": cd.rules_hash()} | cd.summarize(frame, []) | {
+            "same_ground": ground, "splits": splits}}
 
 
 @pytest.fixture(scope="session")

@@ -1,4 +1,5 @@
-"""Tests for clean_dataset.py: the cleaning rules, duplicate runs, the splits, the checks, and the whole script.
+"""Tests for clean_dataset.py: the cleaning rules, duplicate runs, runs on the same ground, the splits, the checks, the ratings
+that stay hidden, and the whole script.
 
 The script runs on the made-up dataset of conftest.py; no real data is used.
 
@@ -23,25 +24,20 @@ sys.path.insert(0, str(PACKAGE_DIR.parent / "osm_data"))
 
 import build_dataset as bd  # noqa: E402
 import clean_dataset as cd  # noqa: E402
+import evaluate_models as ev  # noqa: E402
 import model_config as mc  # noqa: E402
 from conftest import make_model_frame  # noqa: E402
 from elevation import file_signature  # noqa: E402
 from merge_features import GEOD  # noqa: E402
 
 UTAH = (-111.5, 40.6)
-ADDED = {"status", "drop_rule", "y", "y6", "trail_id", "split", "cv_fold_r1", "cv_fold_r2", "cv_fold_r3",
-         *mc.BLOCKS["G"], *cd.FLAGS} - {"dem_coarse", "is_road"}   # columns of the output that the input lacks
-
-
-def frame_of_lines(**sizes):
-    """make_model_frame with run lines alone: the cleaning has no rules for run areas yet and writes no area_on_line."""
-    return make_model_frame(areas=False, **sizes).drop(columns="area_on_line")
-
-
-@pytest.fixture(scope="module")
-def model_frame():
-    """The shared frame of conftest.py, with run lines alone."""
-    return frame_of_lines()
+SPLIT_COLUMNS = {"trail_id", "area_on_line", "split", "cv_fold_r1", "cv_fold_r2", "cv_fold_r3"}
+ADDED = {"status", "drop_rule", "y", "y6", *SPLIT_COLUMNS, *mc.BLOCKS["G"], *cd.FLAGS} - {
+    "dem_coarse", "is_road"}        # columns of the output that the input lacks
+AREA = {"mapped_as": "area", "path_length_m": 500.0}
+STUCK = AREA | {"elevation_flags": "path_straight", "sinuosity": np.nan, "drop_m": np.nan, "ascent_m": np.nan,
+                "descent_drawn_m": np.nan}          # an area whose path gets stuck
+LEVEL = STUCK | {"elevation_flags": None, "path_length_m": np.nan, "length_m": np.nan}
 
 
 def away(east, north, start=UTAH):
@@ -58,6 +54,7 @@ def line(length, east=0.0, north=0.0, azimuth=0):
 def runs(*rows):
     """A dataset with the columns the rules read, one good intermediate run per dict of changes."""
     good = {"name": None, "resort": "X", "group_id": "g0", "map_link": "https://www.openstreetmap.org/#map=15/40.6/-111.5",
+            "mapped_as": "line", "path_length_m": np.nan,
             "difficulty_raw": "intermediate", "merged_ids": None, "label_conflict_values": None, "lifecycle": None,
             "elevation_flags": None, "length_m": 500.0, "vertical_m": 120.0, "drop_m": 120.0, "ascent_m": 1.0,
             "descent_drawn_m": 121.0, "n_parts": 1, "n_slope_samples": 500,
@@ -229,6 +226,25 @@ def test_review_rows_say_what_changed_with_links(base, base_geoms):
     assert all(r["map_link"].startswith("https://") for r in review)
 
 
+def test_an_area_without_a_way_down_is_dropped():
+    out, review = clean(LEVEL, STUCK, AREA, {})
+    assert out["drop_rule"].fillna("").tolist() == ["R07", "", "", ""]
+    [row] = review
+    assert (row["rule"], row["osm_key"]) == ("R07", "w0") and "no way down" in row["before"]
+
+
+def test_an_area_without_a_path_is_no_loop_and_not_drawn_uphill():
+    """It has no sinuosity because it has no path. An area whose path nearly closes has none for the reason of a line."""
+    out, _ = clean(STUCK, LEVEL, AREA | {"sinuosity": np.nan}, {"sinuosity": np.nan}, AREA)
+    assert out["closed_loop"].tolist() == [0, 0, 1, 1, 0] and not out["drawn_uphill"].any()
+
+
+def test_the_review_links_an_area_that_is_a_relation():
+    _, [row] = clean(AREA | {"osm_key": "r12", "lifecycle": "disused", "merged_ids": "r12;w5"})
+    assert row["osm_link"] == "https://www.openstreetmap.org/relation/12"
+    assert row["member_links"] == "https://www.openstreetmap.org/relation/12 https://www.openstreetmap.org/way/5"
+
+
 # ---------------------------------------------------------------- duplicate runs
 
 
@@ -303,7 +319,7 @@ def test_a_run_only_scored_stays_so_when_it_lies_along_another():
 def test_review_files_list_a_kept_run_with_links_to_both(tmp_path):
     df = runs({"length_m": 300.0, "name": "Main"}, {"length_m": 280.0, "name": "Side"})
     _, review = cd.apply_rules(df, gpd.GeoSeries([line(300), line(280, east=2)], index=df["osm_key"], crs=4326))
-    cd.write_review(tmp_path / "review.csv", tmp_path / "review.html", review, "")
+    cd.write_review(tmp_path / "review.csv", tmp_path / "review.html", review, "", "")
     for name in ("review.csv", "review.html"):
         written = (tmp_path / name).read_text(encoding="utf-8")
         assert all(part in written for part in ("kept; flagged", "openstreetmap.org/way/0", "openstreetmap.org/way/1"))
@@ -334,14 +350,177 @@ def test_duplicates_are_found_at_any_place():
     assert drop_rules_of(*move)[0] == ["", "R11"]
 
 
+@pytest.mark.parametrize("name", ["Main", None, "Side"])
+@pytest.mark.parametrize("length_m", [200.0, 400.0])
+def test_an_area_is_no_second_drawing_of_a_line(name, length_m):
+    """Both ways to map a run stay, whichever is the longer, and neither is flagged."""
+    df = runs({"name": "Main", "length_m": 300.0}, AREA | {"name": name, "length_m": length_m, "path_length_m": length_m})
+    shapes = gpd.GeoSeries([line(300), strip(-20, 20, 0, 300)], index=df["osm_key"], crs=4326)
+    out, review = cd.apply_rules(df, shapes)
+    assert (out["status"] == "model").all() and not out["overlaps_longer_run"].any() and review == []
+
+
+# ---------------------------------------------------------------- the same ground
+
+
+def strip(west, east, south, north):
+    """A run area with these borders, in metres east and north of UTAH."""
+    return shapely.Polygon([away(west, south), away(east, south), away(east, north), away(west, north)])
+
+
+def area_and_line(inside_m, length_m):
+    """A square of 200 m (w2) and a straight run line (w1) of which inside_m of its length_m lie in it."""
+    df = runs({"osm_key": "w1", "length_m": length_m}, AREA | {"osm_key": "w2"}).assign(status="model")
+    return df, gpd.GeoSeries([line(length_m, east=100, north=inside_m - length_m), strip(0, 200, 0, 200)],
+                             index=["w1", "w2"], crs=4326)
+
+
+@pytest.mark.parametrize(("inside_m", "length_m", "linked"), [(60, 1000, True), (40, 1000, False), (30, 50, True), (20, 50, False)])
+def test_what_counts_as_the_same_ground(inside_m, length_m, linked):
+    df, geoms = area_and_line(inside_m, length_m)
+    assert cd.same_ground(df, geoms) == ([("w2", "w1")] if linked else [])
+
+
+def ground_of(*shapes, **columns):
+    """The pairs among shapes that are called w0, w1, ..; polygons are run areas and lines are run lines."""
+    df = runs(*(AREA if shape.geom_type.endswith("Polygon") else {} for shape in shapes)).assign(**{"status": "model"} | columns)
+    return cd.same_ground(df, gpd.GeoSeries(list(shapes), index=df["osm_key"], crs=4326))
+
+
+@pytest.mark.parametrize("inside_m, linked", [(48, True), (40, False)])
+def test_a_small_area_needs_half_its_longer_side(inside_m, linked):
+    """It is 90 m long, 4 m wide and turned by 45 degrees. A box along the compass would have sides of 66 m."""
+    small = shapely.Polygon([away(0, 0), away(63.64, 63.64), away(60.81, 66.47), away(-2.83, 2.83)])
+    start = away(-1.41 + 0.7071 * (inside_m - 500), 1.41 + 0.7071 * (inside_m - 500))
+    through = shapely.LineString([start, GEOD.fwd(*start, 45, 500)[:2]])
+    assert ground_of(small, through) == ([("w0", "w1")] if linked else [])
+
+
+@pytest.mark.parametrize("overlap_m, linked", [(110, True), (90, False)])
+def test_two_areas_are_one_when_they_share_half_of_the_smaller(overlap_m, linked):
+    large, small = strip(0, 100, 0, 900), strip(0, 100, -200 + overlap_m, overlap_m)
+    assert ground_of(small, large) == ([("w0", "w1")] if linked else [])
+
+
+def test_pairs_with_lines_come_first_and_all_are_sorted():
+    pairs = ground_of(strip(0, 100, 0, 300), strip(200, 300, 0, 300), strip(0, 100, 0, 290), line(300, east=250), line(300, east=50),
+                      line(300, east=60), line(300, east=500), strip(490, 520, 0, 300), strip(0, 90, 0, 300))
+    assert pairs == [("w0", "w4"), ("w0", "w5"), ("w1", "w3"), ("w2", "w4"), ("w2", "w5"), ("w7", "w6"), ("w8", "w4"), ("w8", "w5"),
+                     ("w0", "w2"), ("w0", "w8"), ("w2", "w8")]
+    assert ground_of(line(300), line(300)) == [] and ground_of(line(300)) == []         # two lines are the business of R11
+
+
+def test_only_runs_that_were_not_dropped_have_ground():
+    shapes = strip(0, 100, 0, 300), line(300, east=50)
+    assert ground_of(*shapes, status=["model", "score_only"]) == [("w0", "w1")]
+    assert ground_of(*shapes, status=["model", "dropped"]) == ground_of(*shapes, status=["dropped", "model"]) == []
+
+
+def test_ground_of_odd_outlines():
+    """An outline that crosses itself, a relation of two parts, a hole with a run in it, and an outline without any ground."""
+    crossed = shapely.Polygon([away(0, 0), away(100, 300), away(100, 0), away(0, 300)])
+    assert ground_of(crossed, line(300, east=80)) == [("w0", "w1")]
+    parts = shapely.MultiPolygon([strip(0, 100, 0, 100), strip(0, 100, 400, 700)])
+    assert ground_of(parts, line(300, east=50, north=400), line(280, east=50, north=110)) == [("w0", "w1")]
+    ring = strip(0, 300, 0, 300).difference(strip(100, 200, 20, 280))
+    assert ground_of(ring, line(250, east=150, north=25), line(250, east=50)) == [("w0", "w2")]
+    point = shapely.Polygon([away(0, 100)] * 3)
+    assert ground_of(point, line(300), strip(-50, 50, 0, 300)) == [("w2", "w1")]
+
+
+def test_runs_of_two_groups_are_paired_within_each_and_measured_in_its_zone():
+    """Of the last line 49 m are in the area. In the zone of the other group they would measure over 50 m."""
+    alaska = [shapely.transform(shape, lambda xy: xy + (-37.5, 20.4)) for shape in (
+        strip(0, 100, 0, 300), line(300, east=50), line(1000, east=70, north=251))]
+    pairs = ground_of(strip(0, 100, 0, 300), line(300, east=50), *alaska, group_id=["g0", "g0", "g1", "g1", "g1"])
+    assert pairs == [("w0", "w1"), ("w2", "w3")]
+
+
+def test_the_same_ground_in_two_groups_stops_the_script():
+    shapes = strip(0, 100, 0, 300), line(300, east=50)
+    with pytest.raises(SystemExit, match="w0 .*g0.* w1 .*g1"):
+        ground_of(*shapes, group_id=["g0", "g1"])
+    assert ground_of(shapes[0], line(300, east=50, north=290), group_id=["g0", "g1"]) == []     # 10 m are not the same ground
+
+
+# ---------------------------------------------------------------- trails
+
+
+def test_area_joins_the_trail_of_the_line_on_its_ground():
+    df = pd.DataFrame({"osm_key": ["w1", "w2", "w3", "w4"], "group_id": "g1", "name": ["Apex", None, "Bowl", "Cirque"]})
+    trail = cd.trail_ids(df, [("w2", "w1"), ("w2", "w3")])
+    assert trail.nunique() == 2 and trail[:3].nunique() == 1 and trail[3] not in set(trail[:3])
+    assert cd.trail_ids(df, []).nunique() == 4
+
+
+def test_joined_trails_get_the_first_of_their_ids():
+    df = pd.DataFrame({"osm_key": ["w9", "w2", "w3", "w4", "w5"], "group_id": "g1", "name": ["bowl", "Zoo", None, "ZOO", None]},
+                      index=[7, 3, 5, 1, 9])
+    trail = cd.trail_ids(df, [("w3", "w4"), ("w3", "w9")])
+    assert trail.to_dict() == {7: "g1#w3", 3: "g1#w3", 5: "g1#w3", 1: "g1#w3", 9: "g1#w5"}      # "Zoo" comes along by its name
+
+
+def test_columns_of_the_same_ground():
+    """The areas w1 and w2 lie on the run w0; w3 only shares ground with w2, and nobody with w4."""
+    df = runs({"name": "Apex"}, AREA, AREA, AREA, AREA).assign(status="model")
+    out, summary = cd.join_trails(df, [("w1", "w0"), ("w2", "w0"), ("w2", "w3")])
+    assert out["area_on_line"].tolist() == [0, 1, 1, 0, 0] and out["trail_id"].tolist() == ["g0#w1"] * 4 + ["g0#w4"]
+    assert summary == {"pairs": 3, "areas_on_a_line": 2, "largest_set": 4}
+    out, summary = cd.join_trails(df, [])
+    assert not out["area_on_line"].any() and summary == {"pairs": 0, "areas_on_a_line": 0, "largest_set": 0}
+
+
 # ---------------------------------------------------------------- splits
 
 
 def split_frame(classes, n_groups=40):
-    """Model rows in groups of 10; five rows of each group carry two names, the others none."""
+    """Model rows in groups of 10; five rows of each group carry two names, the others none. All are lines."""
     names = ["Main", "Main ", "Bowl", "bowl", "MAIN", None, None, None, " ", None]
-    return pd.DataFrame({"osm_key": [f"w{i}" for i in range(10 * n_groups)], "status": "model", "y": classes,
-                         "group_id": np.repeat([f"g{g}" for g in range(n_groups)], 10), "name": names * n_groups})
+    df = pd.DataFrame({"osm_key": [f"w{i}" for i in range(10 * n_groups)], "status": "model", "y": classes, "mapped_as": "line",
+                       "group_id": np.repeat([f"g{g}" for g in range(n_groups)], 10), "name": names * n_groups})
+    return df.assign(trail_id=cd.trail_ids(df, []))
+
+
+def splits_before_areas(df, min_class_rows, max_class_gap):
+    """The split of every run as clean_dataset.py drew it when the dataset had only lines: the same steps, written down again."""
+    model = df[df["status"] == "model"]
+    name = model["name"].fillna("").str.strip().str.lower()
+    trail = (model["group_id"] + "/" + name).where(name != "", model["group_id"] + "#" + model["osm_key"])
+    fold, _ = cd.draw_folds(model["y"], model["group_id"], mc.SEED, 0, max_class_gap, mc.MAX_SPLIT_TRIES)
+    test = model["group_id"].map(fold) == 0
+    trails = model[~test].groupby(trail)["group_id"].first().sort_index()
+    order = np.random.default_rng(mc.SEED).permutation(len(trails))
+    drawn = trails.iloc[order[:round(mc.IN_RESORT_SHARE * len(trails))]]
+    emptied = drawn[~drawn.isin(trails.drop(drawn.index))].drop_duplicates(keep="last")
+    split = pd.Series("dev", index=model.index).mask(trail.isin(drawn.index.difference(emptied.index)), "test_in").mask(test, "test")
+    return split.reindex(df.index)
+
+
+def add_areas(lines, seed):
+    """Add run areas to some lines, and run lines without a rating, with pairs drawn at random.
+
+    Every group gets five areas, one of them unrated, and two unrated lines. Each area is paired with up to two runs of its
+    group; so there are areas alone, chains of areas and lines, and rated runs that only an unrated one joins. Two more groups
+    have only areas, a third has areas and an unrated line.
+
+    Returns:
+        A (runs, pairs) tuple. The lines come first, as they were.
+    """
+    rng = np.random.default_rng(seed)
+    unrated = {"y": np.nan, "status": "score_only"}
+    rows, pairs = [], []
+    for group in [*lines["group_id"].unique(), "a0", "a1", "a2"]:
+        own = lines.loc[lines["group_id"] == group, "osm_key"].tolist()
+        new = [{"osm_key": f"{group}l{i}", "mapped_as": "line"} | unrated for i in range(0 if group in ("a0", "a1") else 2)]
+        areas = [{"osm_key": f"{group}a{i}", "mapped_as": "area", "y": float(rng.integers(4)), "status": "model"} for i in range(5)]
+        areas[0] |= unrated
+        rows += [row | {"group_id": group, "name": None} for row in new + areas]
+        others = own + [row["osm_key"] for row in new]
+        for i, area in enumerate(areas):
+            pairs += [(area["osm_key"], str(other)) for other in rng.choice(others, rng.integers(3), replace=False)] if others else []
+            pairs += [(areas[j]["osm_key"], area["osm_key"]) for j in range(i) if rng.random() < 0.1]
+    df = pd.concat([lines.drop(columns="trail_id"), pd.DataFrame(rows)], ignore_index=True)
+    return df.assign(trail_id=cd.trail_ids(df, pairs)), pairs
 
 
 @pytest.fixture
@@ -351,7 +530,7 @@ def mixed():
 
 
 def test_trail_ids(mixed):
-    trails = cd.trail_ids(mixed)
+    trails = cd.trail_ids(mixed, [])
     assert trails[:10].nunique() == 7 and trails[0] == trails[1] == trails[4] and trails[2] == trails[3]
     assert trails[0] != trails[10] and trails.nunique() == 7 * 40                       # a name counts within its group only
 
@@ -367,6 +546,84 @@ def test_splits_keep_groups_and_trails_whole(mixed):
     assert out.loc[out["split"] == "test_in", "cv_fold_r1"].isna().all()
     assert out.loc[out["split"] == "dev"].groupby("group_id")["cv_fold_r1"].nunique().max() == 1
     assert out.equals(cd.assign_splits(mixed, min_class_rows=5, max_class_gap=0.15)[0]) and len(info["seeds"]) == 4
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_lines_are_split_as_before_there_were_areas(seed):
+    lines = split_frame(np.random.default_rng(seed).integers(0, 4, 400).astype(float))
+    lines.loc[lines.index % 10 == 5, ["status", "y"]] = ["score_only", np.nan]
+    before = splits_before_areas(lines, 5, 0.15)
+    out, _ = cd.assign_splits(lines, min_class_rows=5, max_class_gap=0.15)
+    pd.testing.assert_series_equal(out["split"], before, check_names=False)
+
+    # With areas no line is newly held back, and a line leaves the in-resort set only for one on the same ground.
+    df, pairs = add_areas(lines, seed)
+    out, _ = cd.assign_splits(df, min_class_rows=5, max_class_gap=0.15)
+    now = out["split"][:len(lines)]
+    moved = now.ne(before) & before.notna()
+    assert pairs and set(before[moved]) == {"test_in"} and set(now[moved]) == {"dev"}
+    stayed = set(out.loc[now.index[(now == "dev") & (before == "dev")], "trail_id"])
+    assert set(out.loc[moved[moved].index, "trail_id"]) <= stayed
+    lines_alone, _ = cd.assign_splits(df[df["mapped_as"] == "line"].assign(trail_id=lambda d: cd.trail_ids(d, [])),
+                                      min_class_rows=5, max_class_gap=0.15)
+    pd.testing.assert_series_equal(lines_alone["split"][:len(lines)], before, check_names=False)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_runs_on_the_same_ground_are_on_one_side(seed):
+    df, pairs = add_areas(split_frame(np.random.default_rng(seed).integers(0, 4, 400).astype(float)), seed)
+    out, info = cd.assign_splits(df, min_class_rows=5, max_class_gap=0.15)
+    by_key = out.set_index("osm_key")
+    rated = by_key[by_key["status"] == "model"]
+    assert set(rated["split"]) == {"dev", "test", "test_in"} and by_key.loc[by_key["status"] != "model", "split"].isna().all()
+
+    # Follow the pairs from run to run, through unrated runs too, with nothing of trail_ids.
+    neighbours = {key: set() for key in by_key.index}
+    for a, b in [*pairs, *((a, b) for _, keys in out[out["name"].fillna("").str.strip() != ""].groupby(
+            ["group_id", out["name"].str.strip().str.lower()])["osm_key"] for a, b in zip(keys, keys[1:]))]:
+        neighbours[a].add(b)
+        neighbours[b].add(a)
+    several = through_unrated = 0
+    for start in by_key.index:
+        reached, todo = {start}, [start]
+        while todo:
+            new = neighbours[todo.pop()] - reached
+            reached |= new
+            todo += new
+        assert by_key.loc[list(reached), "trail_id"].nunique() == 1
+        sides = rated.loc[rated.index.isin(reached)]
+        assert sides["split"].nunique() <= 1 and (sides[["cv_fold_r1", "cv_fold_r2", "cv_fold_r3"]].nunique() <= 1).all()
+        several += sides["mapped_as"].nunique() > 1
+        through_unrated += start.startswith("g") and "l" in start and len(sides) > 1
+    assert several and through_unrated
+
+    # Where the areas go: with their lines, else to test in the held-out groups; a share of the other sets is drawn.
+    has_line = rated.loc[rated["mapped_as"] == "line", "group_id"].unique()
+    held_out = rated.loc[(rated["split"] == "test") & (rated["mapped_as"] == "line"), "group_id"].unique()
+    assert (rated.loc[rated["group_id"].isin(held_out), "split"] == "test").all()
+    assert (rated.loc[~rated["group_id"].isin(has_line), "split"] == "dev").all() and {"a0", "a1", "a2"}.isdisjoint(has_line)
+    alone = rated[rated["group_id"].isin(set(has_line) - set(held_out))].groupby("trail_id").filter(
+        lambda rows: (rows["mapped_as"] == "area").all()).groupby("trail_id")["split"].first()
+    assert len(alone) > 20 and (alone == "test_in").sum() == round(mc.IN_RESORT_SHARE * len(alone))
+    assert info["rows_by_mapped_as"] == {split: {kind: int(((rated["split"] == split) & (rated["mapped_as"] == kind)).sum())
+                                                 for kind in ("line", "area")} for split in ("dev", "test", "test_in")}
+    assert sum(info["rows_by_split"].values()) == len(rated) and info["fold_sizes"]["r1"] == rated["cv_fold_r1"].value_counts().sort_index().tolist()
+
+
+def test_two_runs_joined_by_an_unrated_one_are_on_the_same_side():
+    """Of a held-back trail and a development trail, the unrated area between them makes development trails of both."""
+    lines = split_frame(np.random.default_rng(0).integers(0, 4, 400).astype(float))
+    before, _ = cd.assign_splits(lines, min_class_rows=5, max_class_gap=0.15)
+    unnamed = before[before["name"].isna()]
+    held = unnamed[unnamed["split"] == "test_in"].iloc[0]
+    other = unnamed[(unnamed["split"] == "dev") & (unnamed["group_id"] == held["group_id"])].iloc[0]
+    new = {"osm_key": "r1", "group_id": held["group_id"], "mapped_as": "area", "status": "score_only"}
+    df = pd.concat([lines, pd.DataFrame([new])], ignore_index=True)
+    df["trail_id"] = cd.trail_ids(df, [("r1", held["osm_key"]), ("r1", other["osm_key"])])
+    after = cd.assign_splits(df, min_class_rows=5, max_class_gap=0.15)[0].set_index("osm_key")["split"]
+    assert after[[held["osm_key"], other["osm_key"]]].tolist() == ["dev", "dev"] and pd.isna(after["r1"])
+    rest = before.set_index("osm_key")["split"].drop(held["osm_key"])
+    pd.testing.assert_series_equal(after[rest.index], rest)
 
 
 def test_splits_stop_when_no_seed_qualifies():
@@ -436,7 +693,9 @@ def test_only_model_rows_are_split(mixed):
 
 def test_split_summary_is_ready_for_json(mixed):
     _, info = cd.assign_splits(mixed, min_class_rows=5, max_class_gap=0.15)
-    assert set(json.loads(json.dumps(info))) == {"seeds", "fold_sizes", "class_shares", "largest_groups", "rows_by_split"}
+    assert set(json.loads(json.dumps(info))) == {"seeds", "fold_sizes", "class_shares", "largest_groups", "rows_by_split",
+                                                 "rows_by_mapped_as"}
+    assert info["rows_by_mapped_as"] == {split: {"line": n, "area": 0} for split, n in info["rows_by_split"].items()}
     assert set(info["seeds"]) == set(info["fold_sizes"]) == {"test", "r1", "r2", "r3"}
     assert info["seeds"]["test"] >= mc.SEED and info["seeds"]["r2"] >= mc.CV_SEEDS[1]
     assert set(info["class_shares"]) == {"dev", "test", "test_in", "r1", "r2", "r3"} and len(info["class_shares"]["r3"]) == 5
@@ -460,7 +719,7 @@ def test_model_frame_fixture_is_complete(model_frame):
 @pytest.mark.parametrize("seed", range(5))
 def test_model_frame_covers_what_the_later_scripts_look_at(seed):
     df = make_model_frame(seed=seed)
-    assert cd.self_checks(frame_of_lines(seed=seed), 660) == [] and set(mc.BLOCKS["X1"] + mc.BLOCKS["X2"]) <= set(df.columns)
+    assert cd.self_checks(df, 660) == [] and set(mc.BLOCKS["X1"] + mc.BLOCKS["X2"]) <= set(df.columns)
     model, dev = df[df["status"] == "model"], df[df["split"] == "dev"]
     band = np.digitize(dev["lon"], [-115, -102, -82])
     assert (dev.groupby(band)["y"].nunique() == 4).all() and set(band) == {0, 1, 2, 3}
@@ -498,17 +757,15 @@ def test_model_frame_has_run_areas_in_every_split(seed):
     gaps = [*mc.PATH_PREDICTORS, "steepest_100m_grp_rank"]
     assert df.loc[no_path, gaps].isna().all().all()
     pd.testing.assert_frame_equal(df[~area], lines[~area], check_dtype=False)          # a line is what it is without areas
-    pd.testing.assert_frame_equal(
-        df.drop(columns=["is_area", "mapped_as", "area_on_line", "elevation_flags", "closed_loop", *gaps]),
-        lines.drop(columns=["is_area", "mapped_as", "area_on_line", "elevation_flags", "closed_loop", *gaps]))
+    about_areas = ["is_area", "mapped_as", "path_length_m", "area_on_line", "elevation_flags", "closed_loop", *gaps]
+    pd.testing.assert_frame_equal(df.drop(columns=about_areas), lines.drop(columns=about_areas))
 
 
 def test_model_frame_is_what_the_rules_make_of_it(model_frame):
     """The made-up statuses, ratings and flags are the ones the rules give, so later tests see consistent data."""
     raw = model_frame.drop(columns=ADDED)
     out, _ = cd.apply_rules(raw, lines_of(raw))
-    assert set(out.columns) == set(model_frame.columns) - set(mc.BLOCKS["G"]) - {"trail_id", "split", "cv_fold_r1", "cv_fold_r2",
-                                                                                "cv_fold_r3"}
+    assert set(out.columns) == set(model_frame.columns) - set(mc.BLOCKS["G"]) - SPLIT_COLUMNS
     pd.testing.assert_frame_equal(out, model_frame[out.columns], check_dtype=False)
 
 
@@ -541,6 +798,29 @@ def test_self_checks_name_what_is_wrong(model_frame, message, change):
     assert fails and any(message in f for f in fails)
 
 
+def test_self_checks_find_an_area_on_another_side_than_a_line_on_its_ground(model_frame):
+    dev = model_frame["split"] == "dev"
+    area = model_frame.index[dev & (model_frame["is_area"] == 1)][0]
+    line_ = model_frame.index[dev & (model_frame["is_area"] == 0) & (model_frame["group_id"] == model_frame.loc[area, "group_id"])][0]
+    df = model_frame.assign(trail_id=model_frame["trail_id"].mask(model_frame.index == area, model_frame.loc[line_, "trail_id"]))
+    assert cd.self_checks(df, 660) == []
+    df.loc[area, ["split", "cv_fold_r1", "cv_fold_r2", "cv_fold_r3"]] = ["test_in", np.nan, np.nan, np.nan]
+    assert f"1 run areas on another side of a split than a line on their ground, e.g. {df.loc[area, 'osm_key']}" in cd.self_checks(df, 660)
+
+
+def test_only_an_area_without_a_path_may_lack_what_needs_one(model_frame):
+    model = model_frame["status"] == "model"
+    stuck = model & model_frame["elevation_flags"].str.contains("path_straight", na=False)
+    area = model & (model_frame["is_area"] == 1) & ~stuck
+    assert model_frame.loc[stuck, list(mc.PATH_PREDICTORS)].isna().all().all() and cd.self_checks(model_frame, 660) == []
+    for row in (model_frame.index[area][0], model_frame.index[model & (model_frame["is_area"] == 0)][0]):
+        for c in mc.PATH_PREDICTORS:
+            fails = cd.self_checks(model_frame.assign(**{c: model_frame[c].mask(model_frame.index == row)}), 660)
+            assert fails == ([] if c in mc.GAP_PREDICTORS else [f"1 runs to model with no {c}, e.g. {model_frame.loc[row, 'osm_key']}"])
+    lacking = model_frame.assign(slope_p90_deg=model_frame["slope_p90_deg"].mask(model_frame.index == model_frame.index[stuck][0]))
+    assert len(cd.self_checks(lacking, 660)) == 1                                       # this one needs no path
+
+
 def test_self_checks_allow_the_known_gaps(model_frame):
     gaps = dict.fromkeys([*mc.BLOCKS["G"], "steepest_50m_deg", "sinuosity", "fall_line_ratio"], np.nan)
     assert cd.self_checks(model_frame.assign(**gaps), 660) == []
@@ -556,26 +836,48 @@ FILES = ["difficulty_cleaning.json", "difficulty_cleaning_review.csv", "difficul
 
 @pytest.fixture(scope="module")
 def big_frame():
-    """A dataset as build_dataset.py writes it, large enough for 50 runs of every class in each fold."""
-    df = frame_of_lines(n=4000, groups=80).drop(columns=ADDED)
+    """A dataset as build_dataset.py writes it, large enough for 50 runs of every class in each fold. One area is a relation."""
+    df = make_model_frame(n=4000, groups=80).drop(columns=ADDED)
     df.loc[[10, 11], "difficulty_raw"] = ["Intermediate ", "purple"]
     df.loc[12, ["lifecycle", "name"]] = ["disused", "</script><b>Main & Co</b>"]     # a name must not break the review page
+    assert not df.loc[10:12, "is_area"].any()
+    df.loc[df.index[df["is_area"] == 1][0], "osm_key"] = "r7"
     return df
 
 
+@pytest.fixture(scope="module")
+def big_shapes(big_frame):
+    """The lines of lines_of, and the areas as strips in their place. Every other area reaches over the run before it.
+
+    Returns:
+        A (shapes, on_line) tuple: the shapes by osm_key, and the keys of the areas that reach over a line that is not dropped.
+    """
+    shapes, on_line = lines_of(big_frame), set()
+    area, group = big_frame["is_area"] == 1, big_frame["group_id"]
+    for i in big_frame.index[area]:
+        wide = i % 2 == 0 and i > 0 and group[i] == group[i - 1]
+        shapes.iloc[i] = strip(100 * i - (120 if wide else 20), 100 * i + 20, 0, 300)
+        if wide and not area[i - 1] and i - 1 not in (11, 12):
+            on_line.add(big_frame.loc[i, "osm_key"])
+    return shapes, on_line
+
+
 @pytest.fixture
-def data_dir(tmp_path, big_frame):
-    """A data folder with big_frame, its manifest, and a merged GeoPackage with a line for every run."""
+def data_dir(tmp_path, big_frame, big_shapes):
+    """A data folder with big_frame, its manifest, and a merged GeoPackage with the line or outline of every run."""
     (tmp_path / "out").mkdir()
     (tmp_path / "model").mkdir()
     merged = tmp_path / "out" / "ski_nature_merged.gpkg"
-    lines = lines_of(big_frame)
+    area, number = (big_frame["is_area"] == 1).to_numpy(), big_frame["osm_key"].str[1:]
+    relation = big_frame["osm_key"].str.startswith("r")
     tags = {"name": None, "piste_name": None, "piste_type": "downhill", "aerialway": None, "landuse": None}
-    layers = {"lines": pd.DataFrame({"osm_id": big_frame["osm_key"].str[1:]}).assign(**tags),
+    outlines = pd.DataFrame({"osm_id": number.where(relation), "osm_way_id": number.mask(relation)})[area]
+    first = {"osm_id": None, "osm_way_id": big_frame.loc[~area, "osm_key"].iloc[0][1:]}         # an area with the way id of a run
+    layers = {"lines": pd.DataFrame({"osm_id": number[~area]}).assign(**tags),
               "multilinestrings": pd.DataFrame([{"osm_id": "1"} | tags]),
-              "multipolygons": pd.DataFrame([{"osm_id": None, "osm_way_id": "1000"} | tags])}   # an area with the way id of a run
-    shapes = {"lines": lines.to_numpy(), "multilinestrings": [shapely.MultiLineString([line(9)])],
-              "multipolygons": [line(9).buffer(0.001)]}
+              "multipolygons": pd.concat([pd.DataFrame([first]), outlines], ignore_index=True).assign(**tags)}
+    shapes = {"lines": big_shapes[0][~area].to_numpy(), "multilinestrings": [shapely.MultiLineString([line(9)])],
+              "multipolygons": [strip(-5000, 5000, -5000, 5000), *big_shapes[0][area]]}
     for layer, rows in layers.items():
         pyogrio.write_dataframe(gpd.GeoDataFrame(rows, geometry=shapes[layer], crs=4326), merged, layer=layer,
                                 promote_to_multi=False)
@@ -595,6 +897,27 @@ def change_manifest(data_dir, **values):
 def run_script(data_dir, *options):
     cd.main(["--data-dir", str(data_dir), *options])
     return data_dir / "model" / "difficulty_model_data.csv"
+
+
+def test_script_keeps_areas_with_the_lines_on_their_ground(data_dir, big_frame, big_shapes, capsys):
+    df = mc.read_table(run_script(data_dir))
+    area, on_line = df["mapped_as"] == "area", df["area_on_line"] == 1
+    assert set(df.loc[on_line, "osm_key"]) == big_shapes[1] and len(big_shapes[1]) > 50 and not (on_line & ~area).any()
+    before = splits_before_areas(df[~area], mc.MIN_FOLD_CLASS_ROWS, mc.MAX_CLASS_GAP)
+    now = df.loc[~area, "split"]
+    assert set(zip(before.dropna(), now.dropna())) <= {(s, s) for s in cd.SPLITS} | {("test_in", "dev")}
+    left = df.index[on_line & (df["status"] == "model")] - 1                        # the run before each area
+    both = df.loc[left, "status"] == "model"
+    assert both.sum() > 50 and (df.loc[left, "split"].to_numpy() == df.loc[left + 1, "split"].to_numpy())[both].all()
+
+    m = json.loads(manifest_of(data_dir))
+    assert set(m["same_ground"]) == {"pairs", "areas_on_a_line", "largest_set"} and m["same_ground"]["pairs"] >= on_line.sum()
+    assert m["same_ground"]["areas_on_a_line"] == on_line.sum() and m["same_ground"]["largest_set"] >= 2
+    sizes = m["splits"]["rows_by_mapped_as"]
+    assert {split: sum(size.values()) for split, size in sizes.items()} == m["splits"]["rows_by_split"]
+    assert all(size["area"] > 0 for size in sizes.values())
+    printed = capsys.readouterr().out
+    assert "same_ground" in printed and "rows_by_mapped_as" in printed
 
 
 def test_script_writes_the_cleaned_dataset(data_dir, big_frame, model_frame, capsys):
@@ -647,6 +970,78 @@ def test_review_files(data_dir):
     assert [r["name"] for r in data["rows"] if r["rule"] == "R05"] == ["</script><b>Main & Co</b>"]
     assert len(data["rows"]) == len(rows) and set(data["rules"]) == set(cd.RULES) and "4,060 runs" in data["meta"]
     assert "NaN" not in page and not re.search(r"<(script|link|img)[^>]+(src|href)=", page)
+
+
+def freeze(data_dir, *openings, md5="abc"):
+    """Write a candidates.json with these openings of the test sets, each a (candidates_md5, completed_at) pair."""
+    path = data_dir / "model" / "candidates.json"
+    path.write_text(json.dumps({"candidates_md5": md5, "candidates": [], "openings": [
+        {"candidates_md5": of, "opened_at": "2027-01-01", "completed_at": done} for of, done in openings]}))
+    return path
+
+
+OPENINGS = {"no candidates": None, "not opened": (), "crashed": (("abc", None),), "of others": (("old", "2027-01-02"),),
+            "opened again": (("abc", "2027-01-02"), ("abc", None)), "finished": (("old", "2027-01-02"), ("abc", "2027-01-03"))}
+
+
+@pytest.mark.parametrize("case", OPENINGS)
+def test_ratings_of_test_runs_are_not_in_the_review_before_the_final_test(data_dir, big_frame, case):
+    """Nor are those of the dropped runs beside them, which may be a test run mapped twice."""
+    path = data_dir / "model" / "difficulty_dataset.csv"
+    changed = big_frame.assign(lifecycle=big_frame["lifecycle"].mask(big_frame.index % 50 == 20, "disused"))
+    changed["difficulty_raw"] = changed["difficulty_raw"].mask(changed.index % 50 == 21, "Expert ").mask(changed.index % 50 == 22, "purple")
+    changed.to_csv(path, index=False)
+    if OPENINGS[case] is not None:
+        frozen = freeze(data_dir, *OPENINGS[case])
+        assert cd.final_test_done(data_dir / "model") == ev.was_scored(json.loads(frozen.read_text())) == (case == "finished")
+    df = mc.read_table(run_script(data_dir)).set_index("osm_key")
+    rows = pd.read_csv(data_dir / "model" / "difficulty_cleaning_review.csv", keep_default_na=False)
+    page = (data_dir / "model" / "difficulty_cleaning_review.html").read_text(encoding="utf-8")
+    shown = json.loads(re.search(r'<script id="data" type="application/json">(.*?)</script>', page, re.S).group(1))
+    assert pd.DataFrame(shown["rows"]).equals(rows) and ("held back" in shown["meta"]) == (case != "finished")
+
+    split, group, status = (rows["osm_key"].map(df[c]) for c in ("split", "group_id", "status"))
+    test_groups = set(df.loc[df["split"].isin(["test", "test_in"]), "group_id"])
+    held = split.isin(["test", "test_in"]) | (status == "dropped") & group.isin(test_groups)
+    raw = rows["osm_key"].map(df["difficulty_raw"]).fillna("")
+    tells = held & (raw != "")
+    assert tells.sum() > 20 and set(rows.loc[tells, "rule"]) >= {"R01", "R04", "R05", "R16"} and (~held & (raw != "")).sum() > 20
+    if case == "finished":
+        assert (rows["difficulty_raw"] == raw).all() and (rows["rating_note"] == "").all()
+        return
+    assert (rows.loc[tells, "difficulty_raw"] == "").all() and rows.loc[tells, "rating_note"].str.contains("final test").all()
+    assert (rows.loc[~held, "difficulty_raw"] == raw[~held]).all() and (rows.loc[~held, "rating_note"] == "").all()
+    words = {*mc.TARGET6_ORDER, "purple", "expert "}
+    for c in ("before", "after"):
+        assert not rows.loc[tells, c].str.lower().str.split(";").map(lambda parts: not words.isdisjoint(parts)).any()
+    assert (rows.loc[~held & (rows["rule"] == "R01"), "after"] != "").all()
+
+
+def test_the_final_test_brings_the_ratings_into_the_review_and_changes_nothing_else(data_dir):
+    """Were the dataset or its manifest only written again, train_models.py would take its results for outdated. Once the
+    test sets were opened it then refuses to run and names --refreeze, which leads to a second look at them."""
+    path, review = run_script(data_dir), data_dir / "model" / "difficulty_cleaning_review.csv"
+    read_by_training = [path, path.with_name("difficulty_cleaning.json")]
+    freeze(data_dir)
+    signed, hidden = [file_signature(file) for file in read_by_training], review.read_text()
+    run_script(data_dir)
+    assert review.read_text() == hidden and "final test" in hidden
+    freeze(data_dir, ("abc", "2027-01-03"))
+    run_script(data_dir)
+    assert [file_signature(file) for file in read_by_training] == signed and "final test" not in review.read_text()
+    before = review.stat().st_mtime_ns
+    run_script(data_dir)
+    assert review.stat().st_mtime_ns == before
+    freeze(data_dir)                    # new candidates, which nobody has tested yet
+    run_script(data_dir)
+    assert review.read_text() == hidden and [file_signature(file) for file in read_by_training] == signed
+
+
+def test_nothing_that_is_printed_or_recorded_names_the_rating_of_a_test_run(data_dir, capsys, caplog):
+    """The manifest counts ratings per rule and part, and names no run."""
+    df = mc.read_table(run_script(data_dir))
+    told = manifest_of(data_dir) + capsys.readouterr().out + caplog.text
+    assert not [key for key in df.loc[df["split"].isin(["test", "test_in"]), "osm_key"] if re.search(rf"\b{key}\b", told)]
 
 
 def test_second_run_does_nothing_and_a_forced_one_repeats_it(data_dir):

@@ -2,7 +2,7 @@
 
 Learns how hard a downhill run is from its terrain. The training labels are the difficulty ratings mappers gave runs in OpenStreetMap; the predictors come from the files the OSM pipeline writes (slope, size, surroundings, tags). The result is three candidate models, tested on runs they never saw, and one dashboard page with every result.
 
-**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from the slope samples of each run line and run area (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), a 3D page of every resort with its runs (`resort_viewer.py`, with the shapes in `resort_shapes.py` and the text of the page in `resort_page.py`), the pages that say how it was all made (`process_pages.py`, with their words in `process_text.py`), and their tests. The final run on the real data is still to come. Step 1 puts runs that are mapped as an area into the dataset, but step 2 has no rules for them yet, so it does not work on such a dataset.
+**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from the slope samples of each run line and run area (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), a 3D page of every resort with its runs (`resort_viewer.py`, with the shapes in `resort_shapes.py` and the text of the page in `resort_page.py`), the pages that say how it was all made (`process_pages.py`, with their words in `process_text.py`), and their tests. The final run on the real data is still to come. Steps 1 and 2 know runs that are mapped as an area; the results of the later steps don't tell them apart from lines yet, and the 3D page doesn't know them.
 
 ## Requirements
 Everything is in the `coding-projects` conda env: pandas, numpy, scipy, geopandas, scikit-learn, xgboost, statsmodels, joblib, plotly, jinja2 and pytest.
@@ -76,13 +76,15 @@ The figures of a run area mean something slightly different:
 Runs within 2 km of each other, or within 25 km when they belong to the same resort, form a **group** (`group_id`): a resort with its neighbours. The distance is measured between the starts, middles and ends of the runs; for a run area these are the points of the way down it, or a point on its ground if it has none.
 
 ## Step 2: cleaning and test runs (`clean_dataset.py`)
-Reads `difficulty_dataset.csv`, and the run lines of `ski_nature_merged.gpkg` to find runs mapped twice. It stops if that file, or the code or settings of step 1 (any edit of `model_config.py` counts), changed since step 1: run step 1 again first.
+Reads `difficulty_dataset.csv`, and the run lines and run areas of `ski_nature_merged.gpkg` to find runs mapped twice and runs on the same ground. It stops if that file, or the code or settings of step 1 (any edit of `model_config.py` counts), changed since step 1: run step 1 again first.
 
 | File | Contents |
 |---|---|
 | `difficulty_model_data.csv` | Every run and column of the dataset, plus the columns below |
-| `difficulty_cleaning.json` | Runs per rule, status, flag and split; dropped share per class; the random seeds used |
+| `difficulty_cleaning.json` | Runs per rule, status, flag and split; lines and areas per split; how many runs are on the same ground; dropped share per class; the random seeds used |
 | `difficulty_cleaning_review.csv/.html` | Every run that was dropped, repaired, only scored, merged from different ratings, or kept although it lies along a longer run, with links to openstreetmap.org |
+
+Until the final test is done (`candidates.json` says so), the review files leave out the ratings of the test runs, and of dropped runs in the groups of test runs, because such a run may be a test run mapped twice. The column `rating_note` marks these rows. Run the script again after the final test: it then puts the ratings in and leaves the other two files as they are.
 
 | Added column | Meaning |
 |---|---|
@@ -91,7 +93,8 @@ Reads `difficulty_dataset.csv`, and the run lines of `ski_nature_merged.gpkg` to
 | `y`, `y6` | The rating as class 0-3, and as one of six levels (novice 0 to extreme 5) |
 | `very_short`, `short`, `very_long`, `flat`, `overlaps_longer_run`, `drawn_uphill`, `steep_flag`, `dem_coarse`, `mixed_sources`, `label_conflict`, `is_road`, `closed_loop`, `aspect_missing` | Flags, 0 or 1 (`dem_coarse` and `is_road` are in the dataset already) |
 | `slope_p90_grp_rank` and the rest of block G in `model_config.py` | How steep, long and high the run is beside the others of its group. All runs that were not dropped count, also those of the test sets. Only their terrain is used, never their rating |
-| `trail_id` | Runs of one group with the same name share it; a run without a name has its own |
+| `trail_id` | Runs of one group with the same name share it, and so do runs on the same ground (see below), so a trail can hold several names. Any other run without a name has its own |
+| `area_on_line` | 1 for a run area on the same ground as a run line, else 0 |
 | `split` | `dev`, `test` or `test_in` (see below); empty unless `status` is `model` |
 | `cv_fold_r1`, `cv_fold_r2`, `cv_fold_r3` | Fold 0-4 of each `dev` run in three repeats |
 
@@ -106,11 +109,11 @@ Applied in this order. A run is dropped by the first drop rule that matches, whe
 | R04 | has a rating that is not on the OSM list | Dropped |
 | R05 | is tagged abandoned, disused, proposed, razed or removed | Dropped |
 | R06 | is shorter than 50 m | Flag `very_short` |
-| R07 | has no heights for all or part of its length, or fewer than 5 slope samples | Dropped |
+| R07 | has no heights for all or part of it, or fewer than 5 slope samples, or is a run area with no way down it (level ground) | Dropped |
 | R08 | has less than 5 m of vertical | Flag `flat` |
 | R09 | has heights from two height datums | Dropped |
-| R10 | is steeper than 55 degrees over half its length | Dropped |
-| R11 | lies within 5 m of a longer run of its group for 90% of its length (for runs under 20 m: within a quarter of their length). A longer run that was itself dropped, by this rule or one above, does not count | No name, or the same name (small misspellings ignored): dropped as mapped twice; the longer run stays. Another name: kept, flag `overlaps_longer_run`, and listed for review as "kept; flagged" |
+| R10 | is steeper than 55 degrees over half its length (a run area: over half its ground) | Dropped |
+| R11 | is a run line within 5 m of a longer line of its group for 90% of its length (for runs under 20 m: within a quarter of their length). A longer run that was itself dropped, by this rule or one above, does not count | No name, or the same name (small misspellings ignored): dropped as mapped twice; the longer run stays. Another name: kept, flag `overlaps_longer_run`, and listed for review as "kept; flagged" |
 | R12 | is drawn uphill: its line does not end lower than it starts. The parts of a run that has several are stored in any order, so such a run counts as drawn uphill when its parts together climb more than they drop | Flag `drawn_uphill` |
 | R13 | has a grade over 100% | Flag `steep_flag` |
 | R14 | has heights from 10 m or 30 m data | Flag `dem_coarse` |
@@ -118,8 +121,10 @@ Applied in this order. A run is dropped by the first drop rule that matches, whe
 | R16 | was merged from pieces with different ratings | Flag `label_conflict`; the hardest rating is kept |
 | R17 | is 50-100 m long, or longer than 5,000 m | Flag `short` or `very_long` |
 | R18 | is also a road or path | Flag `is_road` |
-| R19 | is a closed loop, or nearly one | Flag `closed_loop` |
+| R19 | is a closed loop, or nearly one; never a run area without a path, which has no sinuosity for that reason | Flag `closed_loop` |
 | R20 | is on ground too flat to face any direction | Neutral aspect values; flag `aspect_missing` |
+
+A run area and the line down it are two ways to map a run, so neither is dropped as mapped twice. An area whose path gets stuck is kept, although it lacks the predictors that need a path.
 
 No rule compares a rating with the terrain. A steep run rated easy stays as it is, because dropping such runs would make the models look better than they are.
 
@@ -128,6 +133,15 @@ Two sets of runs are set aside before any model is fitted:
 
 - **Out-of-resort (`test`)**: about 20% of the runs, in whole groups. It shows how good a model is at a resort it never saw.
 - **In-resort (`test_in`)**: 15% of the trails at the other resorts. It shows how good a model is on new trails of a resort it knows. All pieces of a named trail are on the same side, and every group keeps at least one development run.
+
+A run area and a run line on the **same ground** are always on the same side, because a model that learned from one would know the answer for the other. They are on the same ground when 50 m of the line are inside the area or, if that is less, half of the line or half of the area's longer side. Two areas are when they share half of the smaller one. This also holds through others: all lines of one area are together, and so are two runs that only an unrated run joins.
+
+The lines are divided first, as if there were no areas, so no line is held back because of an area. Then the areas follow:
+
+- In the groups of the out-of-resort set they belong to that set.
+- In the other groups they go where the lines on their ground are. If one of these lines is for development, all runs on that ground are, so the in-resort set loses a few lines.
+- Of the areas (or sets of areas on the same ground) without a line whose status is `model`, 15% go to the in-resort set.
+- A group without such a line is for development.
 
 The other runs (`dev`) are for development. They are divided into five folds of whole groups, three times over. Each division tries one random seed after the other until every fold holds 15-25% of the runs, the share of each class is within 5 points of the overall share, and (for the development folds) every fold has at least 50 runs of each class.
 

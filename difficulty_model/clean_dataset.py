@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Clean the modeling dataset: decide what each run is used for, flag doubtful runs, set test runs aside.
 
-Reads <data-dir>/model/difficulty_dataset.csv (from build_dataset.py) and the run lines of
-<data-dir>/out/ski_nature_merged.gpkg, which are needed to find runs mapped twice. Neither is
-changed. Writes, under <data-dir>/model/:
+Reads <data-dir>/model/difficulty_dataset.csv (from build_dataset.py) and the run lines and run
+areas of <data-dir>/out/ski_nature_merged.gpkg, which are needed to find runs mapped twice and runs
+on the same ground. Neither is changed. Also reads <data-dir>/model/candidates.json, if there is
+one, but only to see whether the final test is done. Writes, under <data-dir>/model/:
 
     difficulty_model_data.csv          every run and column of the dataset, plus:
                                        status      model (has a rating and passes the rules),
@@ -14,15 +15,20 @@ changed. Writes, under <data-dir>/model/:
                                        FLAGS       0/1 columns; a flagged run is kept
                                        block G     the run beside the others of its group that are
                                                    not dropped (empty for dropped runs)
-                                       trail_id    runs of one group and name share it
+                                       trail_id    runs of one group and name share it, and so do
+                                                   all runs that same_ground joins with them
+                                       area_on_line   1 for a run area on the same ground as a run line
                                        split       dev, test (out-of-resort) or test_in
                                                    (in-resort) for runs with status model
                                        cv_fold_r1..r3   fold 0-4 of dev runs, for three repeats
                                        Read it with model_config.read_table.
-    difficulty_cleaning.json           runs per rule, status, flag and split, and the seeds used
+    difficulty_cleaning.json           runs per rule, status, flag and split, runs on the same
+                                       ground, and the seeds used
     difficulty_cleaning_review.csv     one row per run and rule that dropped it, repaired a value,
     difficulty_cleaning_review.html    took it out of modeling or found it lying along a longer run
-                                       of another name, with openstreetmap.org links
+                                       of another name, with openstreetmap.org links. Until the final
+                                       test is done they don't show the ratings of the test runs
+                                       (hide_ratings); run the script again after it.
 
 RULES lists the rules in the order they are applied; a run is dropped by the first drop rule that
 matches. No rule looks at a rating together with the terrain, so a rating that seems wrong for its
@@ -32,6 +38,11 @@ Two test sets are held out. "test" is whole groups (resorts with their neighbour
 the models are at a resort they never saw. "test_in" is whole trails at the other resorts, for how
 good they are on new trails of resorts they know. The rest is for development, divided into folds
 of whole groups three times over.
+
+A run area and the run lines on its ground show the same slope, so they are always on the same side.
+The lines are divided first, as if there were no areas, and the areas follow them. So no line is held
+back because of an area. A line that shares ground with a development line leaves the in-resort test
+set, and that is all that changes for lines.
 
 Typical usage example:
 
@@ -52,6 +63,8 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import shapely
+from scipy.sparse import coo_array
+from scipy.sparse.csgraph import connected_components
 from sklearn.model_selection import GroupKFold
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "osm_data"))
@@ -66,6 +79,7 @@ from common import (  # noqa: E402
     human_size,
     log,
     now_iso,
+    polygonal,
     read_json,
     setup_logging,
     tmp_path,
@@ -83,11 +97,13 @@ RULES = {  # rule -> (what it does to a run, which runs it applies to), in the o
     "R04": ("drop", "unknown rating"),
     "R05": ("drop", "not in use: tagged abandoned, disused, proposed, razed or removed"),
     "R06": ("flag", f"shorter than {mc.VERY_SHORT_M} m"),
-    "R07": ("drop", f"heights missing for all or part of it, or fewer than {mc.MIN_SLOPE_SAMPLES} slope samples"),
+    "R07": ("drop", f"heights missing for all or part of it, fewer than {mc.MIN_SLOPE_SAMPLES} slope samples, or a run area with "
+                    "no way down it"),
     "R08": ("flag", f"less than {mc.FLAT_VERTICAL_M} m of vertical"),
     "R09": ("drop", "heights from two height datums"),
-    "R10": ("drop", f"steeper than {mc.MAX_MEDIAN_SLOPE_DEG} degrees over half its length"),
-    "R11": ("drop", "lies along a longer run of its group and has no name or the same one (with another name: kept and flagged)"),
+    "R10": ("drop", f"steeper than {mc.MAX_MEDIAN_SLOPE_DEG} degrees over half its length (a run area: over half its ground)"),
+    "R11": ("drop", "a run line that lies along a longer one of its group and has no name or the same one (with another name: kept "
+                    "and flagged)"),
     "R12": ("flag", "drawn uphill"),
     "R13": ("flag", "a grade over 100%"),
     "R14": ("flag", "some heights from 10 m or 30 m data"),
@@ -95,7 +111,7 @@ RULES = {  # rule -> (what it does to a run, which runs it applies to), in the o
     "R16": ("flag", "merged from pieces with different ratings (the hardest is kept)"),
     "R17": ("flag", f"{mc.VERY_SHORT_M}-{mc.SHORT_M} m long, or over {mc.VERY_LONG_M:,} m"),
     "R18": ("flag", "also a road or path"),
-    "R19": ("flag", "closed or nearly closed loop (no sinuosity)"),
+    "R19": ("flag", "closed or nearly closed loop (no sinuosity); never a run area without a path"),
     "R20": ("repair", "no main direction because the ground is flat: aspect set to neutral values"),
 }
 FLAGS = {  # flag column (0 or 1) -> the rule that sets it
@@ -104,7 +120,13 @@ FLAGS = {  # flag column (0 or 1) -> the rule that sets it
     "is_road": "R18", "closed_loop": "R19", "aspect_missing": "R20"}
 STATUSES = ("model", "score_only", "dropped")   # what a run is used for: fitting and testing, only a prediction, nothing
 SPLITS = ("dev", "test", "test_in")             # parts of the runs with status model
+LAYER_OF = {"line": "lines", "area": "multipolygons"}   # where the merged GeoPackage has the shape of a run, by mapped_as
 LARGEST_GROUPS = 5                              # groups listed per split in the manifest
+CANDIDATES_NAME = "candidates.json"             # file of train_models.py that also records every look at the test sets
+TELLS_RATING = ("R01", "R04", "R16")            # rules whose "before" and "after" in the review say what the rating is (so does
+                                                # R03, but only of freeride runs, which are never test runs)
+HELD_BACK = "held back until the final test"    # rating_note of a review row without its rating
+RATINGS_TAG = '<meta name="test-ratings" content="{}">'     # in the review page: "shown" or "held back" (ratings of test runs)
 
 
 def rules() -> dict:
@@ -125,8 +147,29 @@ def osm_page(key: str) -> str:
     return osm_link({"w": "way", "r": "relation"}[key[0]], key[1:])
 
 
+def has_flag(df: pd.DataFrame, *names: str) -> pd.Series:
+    """Whether elevation.py gave each run any of these flags (elevation_flags holds them, with ; between)."""
+    return pd.Series([not set(names).isdisjoint((text(flags) or "").split(";")) for flags in df["elevation_flags"]],
+                     index=df.index, dtype=bool)
+
+
+def group_zones(df: pd.DataFrame, geoms: gpd.GeoSeries) -> dict[str, int]:
+    """Choose the UTM zone in which the runs of each group are measured.
+
+    Args:
+        df: The runs: osm_key and group_id.
+        geoms: Their shapes in EPSG:4326, by osm_key.
+
+    Returns:
+        The EPSG code of the zone in which the middle of the group lies, by group_id.
+    """
+    borders = geoms.loc[df["osm_key"]].bounds.groupby(df["group_id"].to_numpy())
+    low, high = borders[["minx", "miny"]].min(), borders[["maxx", "maxy"]].max()
+    return {group: utm_epsg(*middle) for group, middle in zip(low.index, (low.to_numpy() + high.to_numpy()) / 2)}
+
+
 def find_overlaps(df: pd.DataFrame, geoms: gpd.GeoSeries) -> tuple[pd.Series, pd.Series]:
-    """Find the runs that lie along a longer run of their group, and which of them are that run mapped twice (rule R11).
+    """Find the run lines that lie along a longer one of their group, and which of them are that run mapped twice (rule R11).
 
     A run lies along another when at least DUPLICATE_OVERLAP_SHARE of it is within
     DUPLICATE_GAP_M of it, or within DUPLICATE_GAP_SHARE of its own length if that is less, so
@@ -139,8 +182,8 @@ def find_overlaps(df: pd.DataFrame, geoms: gpd.GeoSeries) -> tuple[pd.Series, pd
     table counts as the longer.
 
     Args:
-        df: The runs to compare: osm_key, group_id, name and length_m.
-        geoms: The run lines in EPSG:4326, by osm_key.
+        df: The run lines to compare: osm_key, group_id, name and length_m.
+        geoms: The shapes of these and maybe other runs in EPSG:4326, by osm_key.
 
     Returns:
         A (longer, duplicate) tuple of two columns with the index of df. longer is the osm_key
@@ -183,7 +226,7 @@ def apply_rules(df: pd.DataFrame, geoms: gpd.GeoSeries) -> tuple[pd.DataFrame, l
 
     Args:
         df: The dataset of build_dataset.py, with a unique index.
-        geoms: The run lines in EPSG:4326, by osm_key.
+        geoms: The run lines in EPSG:4326, by osm_key. Those of the run areas may be there too; they are not used.
 
     Returns:
         A (runs, review) tuple. runs is df with the added columns status, drop_rule, y, y6 and
@@ -196,14 +239,9 @@ def apply_rules(df: pd.DataFrame, geoms: gpd.GeoSeries) -> tuple[pd.DataFrame, l
     raw = df["difficulty_raw"]
     label, reading = (pd.Series(values, index=df.index, dtype="str")
                       for values in zip(*map(mc.normalize_label, raw)))
-    pipeline_flags = [set((text(flags) or "").split(";")) for flags in df["elevation_flags"]]
     # copy() puts the columns read from the CSV in one block of memory; adding to them is slow otherwise.
     out = df.copy().assign(status="model", drop_rule=pd.Series(np.nan, index=df.index, dtype="str"))
     review = []
-
-    def flagged(*names: str) -> pd.Series:
-        """Whether elevation.py gave the run any of these flags."""
-        return pd.Series([not flags.isdisjoint(names) for flags in pipeline_flags], index=df.index)
 
     def note(rule: str, where: pd.Series, before: pd.Series | str, after: pd.Series | str, action: str | None = None) -> None:
         """Add a review row for every run where `where` is True; action is that of the rule unless given."""
@@ -229,13 +267,15 @@ def apply_rules(df: pd.DataFrame, geoms: gpd.GeoSeries) -> tuple[pd.DataFrame, l
         note(rule, where, raw.fillna(""), "score_only")
     drop("R04", reading == "unknown", raw)
     drop("R05", df["lifecycle"].notna(), df["lifecycle"])
-    samples = df["n_slope_samples"].fillna(0)
-    drop("R07", flagged("no_data", "partial_data") | (samples < mc.MIN_SLOPE_SAMPLES),
-         [f"{n:.0f} slope samples; flags: {text(flags) or 'none'}" for n, flags in zip(samples, df["elevation_flags"])])
-    drop("R09", flagged("mixed_datum"), df["vertical_datum"])
+    samples, area = df["n_slope_samples"].fillna(0), df["mapped_as"] == "area"
+    no_way_down = area & df["path_length_m"].isna()
+    drop("R07", has_flag(df, "no_data", "partial_data") | (samples < mc.MIN_SLOPE_SAMPLES) | no_way_down,
+         [f"{n:.0f} slope samples; flags: {text(flags) or 'none'}{'; no way down' if level else ''}"
+          for n, flags, level in zip(samples, df["elevation_flags"], no_way_down)])
+    drop("R09", has_flag(df, "mixed_datum"), df["vertical_datum"])
     drop("R10", df["slope_p50_deg"] > mc.MAX_MEDIAN_SLOPE_DEG,
          [f"median slope {slope:.1f} degrees" for slope in df["slope_p50_deg"]])
-    longer, duplicate = find_overlaps(out[out["status"] != "dropped"], geoms)
+    longer, duplicate = find_overlaps(out[(out["status"] != "dropped") & ~area], geoms)
     longer, duplicate = longer.reindex(df.index), duplicate.reindex(df.index, fill_value=False)
     overlaps = longer.notna() & ~duplicate
     names = dict(zip(df["osm_key"], df["name"]))
@@ -249,33 +289,119 @@ def apply_rules(df: pd.DataFrame, geoms: gpd.GeoSeries) -> tuple[pd.DataFrame, l
 
     length = df["length_m"]
     # The parts of a run are stored in any order, so for several parts drop_m and the flag uphill can compare the wrong ends.
-    uphill = (flagged("uphill") | (df["drop_m"] <= 0)).where(~(df["n_parts"] > 1), df["ascent_m"] > df["descent_drawn_m"])
+    uphill = (has_flag(df, "uphill") | (df["drop_m"] <= 0)).where(~(df["n_parts"] > 1), df["ascent_m"] > df["descent_drawn_m"])
+    no_path = no_way_down | has_flag(df, "path_straight")       # an area without a path has no sinuosity, but it is no loop
     flags = {
         "very_short": length < mc.VERY_SHORT_M, "flat": df["vertical_m"] < mc.FLAT_VERTICAL_M,
-        "overlaps_longer_run": overlaps, "drawn_uphill": uphill, "steep_flag": flagged("steep"),
-        "dem_coarse": flagged("coarse"), "mixed_sources": flagged("mixed_sources"), "label_conflict": conflict,
+        "overlaps_longer_run": overlaps, "drawn_uphill": uphill, "steep_flag": has_flag(df, "steep"),
+        "dem_coarse": has_flag(df, "coarse"), "mixed_sources": has_flag(df, "mixed_sources"), "label_conflict": conflict,
         "short": (length >= mc.VERY_SHORT_M) & (length < mc.SHORT_M), "very_long": length > mc.VERY_LONG_M,
-        "closed_loop": df["sinuosity"].isna(), "aspect_missing": level}     # is_road is in the dataset already
+        "closed_loop": df["sinuosity"].isna() & ~no_path, "aspect_missing": level}     # is_road is in the dataset already
     out.loc[level, ["northness", "eastness", "aspect_spread"]] = [0.0, 0.0, 1.0]
     levels = {name: i for i, name in enumerate(mc.TARGET6_ORDER)}
     return out.assign(y=label.map(mc.TARGET_MAP), y6=label.map(levels),
                       **{name: where.astype(int) for name, where in flags.items()}), review
 
 
-# ---------------------------------------------------------------- splits
+# ---------------------------------------------------------------- runs on the same ground
 
-def trail_ids(df: pd.DataFrame) -> pd.Series:
+def same_ground(df: pd.DataFrame, geoms: gpd.GeoSeries) -> list[tuple[str, str]]:
+    """Find the run areas that lie on the same ground as a run line or as another run area.
+
+    An area and a line share ground when AREA_LINK_M of the line are inside the area or, if that
+    is less, AREA_LINK_SHARE of the line or of the longer side of the area (of the smallest
+    rectangle around it, however it is turned). Two areas do when they have AREA_LINK_SHARE of
+    the smaller one in common. Two lines are never a pair; for them there is rule R11.
+
+    Args:
+        df: The runs: osm_key, group_id, mapped_as and status. Dropped runs have no part in this;
+            runs that are only scored do, because they can join two others.
+        geoms: The shapes of the runs in EPSG:4326, by osm_key.
+
+    Returns:
+        A list of (osm_key, osm_key) tuples: first the pairs of an area and a line, in this
+        order, then the pairs of two areas, the alphabetically first area before the other. Both
+        parts are sorted.
+
+    Raises:
+        SystemExit: If the runs of a pair are in different groups. They could end up on
+            different sides of a split then.
+    """
+    kept = df[df["status"] != "dropped"].sort_values("osm_key")
+    key, group, is_area = (kept[c].to_numpy() for c in ("osm_key", "group_id", "mapped_as"))
+    is_area, shapes = is_area == "area", geoms.loc[key]
+    area, other = shapely.STRtree(shapes.to_numpy()).query(shapes.to_numpy()[is_area])     # those whose boxes touch
+    area = np.flatnonzero(is_area)[area]
+    once = ~is_area[other] | (area < other)             # of two areas only one way round, and none with itself
+    area, other = area[once], other[once]
+    zone, pairs = pd.Series(group[area]).map(group_zones(kept, geoms)).to_numpy(), []
+    for epsg in np.unique(zone):
+        a, b = area[zone == epsg], other[zone == epsg]
+        used, place = np.unique(np.concatenate([a, b]), return_inverse=True)
+        ground = np.array([polygonal(shapely.make_valid(shape)) if is_area[i] else shape
+                           for i, shape in zip(used, shapes.iloc[used].to_crs(epsg))], dtype=object)
+        # An outline without any ground is None now. All its measures are NaN, so it shares ground with nothing.
+        first, second = np.split(ground[place], 2)
+        shared, lines = shapely.intersection(first, second), ~is_area[b]
+        around = shapely.get_exterior_ring(shapely.oriented_envelope(first))
+        corners = [shapely.get_point(around, k) for k in range(3)]
+        longer_side = np.maximum(shapely.distance(corners[0], corners[1]), shapely.distance(corners[1], corners[2]))
+        enough = np.where(lines, np.minimum(mc.AREA_LINK_M, mc.AREA_LINK_SHARE * np.minimum(shapely.length(second), longer_side)),
+                          mc.AREA_LINK_SHARE * np.minimum(shapely.area(first), shapely.area(second)))
+        size = np.where(lines, shapely.length(shared), shapely.area(shared))
+        linked = (size > 0) & (size >= enough)
+        pairs += zip(~lines[linked], a[linked], b[linked])
+    for _, a, b in pairs:
+        if group[a] != group[b]:
+            sys.exit(f"{key[a]} (group {group[a]}) and {key[b]} (group {group[b]}) are on the same ground but in different groups, so "
+                     f"a split could divide them. Look at them on the map, and at GROUP_LINK_M in model_config.py.")
+    return [(key[a], key[b]) for _, a, b in sorted(pairs)]
+
+
+def trail_ids(df: pd.DataFrame, pairs: list[tuple[str, str]]) -> pd.Series:
     """Name the trail each run belongs to.
 
     Args:
         df: The runs: osm_key, group_id and name.
+        pairs: The runs on the same ground (same_ground).
 
     Returns:
         One text per run. Runs of one group whose names are the same (ignoring capitals and
-        surrounding spaces) share it; a run without a name is a trail of its own.
+        surrounding spaces) share it; a run without a name is a trail of its own. All trails that
+        pairs join, directly or through others, have the alphabetically first of their ids.
     """
     name = df["name"].fillna("").str.strip().str.lower()
-    return (df["group_id"] + "/" + name).where(name != "", df["group_id"] + "#" + df["osm_key"])
+    own = (df["group_id"] + "/" + name).where(name != "", df["group_id"] + "#" + df["osm_key"])
+    number, ids = pd.factorize(own, sort=True)
+    a, b = np.array(pairs, dtype=object).reshape(-1, 2).T
+    a, b = (pd.Series(number, index=df["osm_key"]).loc[ends].to_numpy() for ends in (a, b))
+    joined = connected_components(coo_array((np.ones(len(a)), (a, b)), shape=(len(ids), len(ids))), directed=False)[1]
+    first = pd.Series(range(len(ids))).groupby(joined).transform("min").to_numpy()
+    return pd.Series(ids[first[number]], index=df.index, dtype=own.dtype)
+
+
+def join_trails(df: pd.DataFrame, pairs: list[tuple[str, str]]) -> tuple[pd.DataFrame, dict]:
+    """Add the columns that say which runs belong together.
+
+    Args:
+        df: The runs: osm_key, group_id, name, mapped_as and status.
+        pairs: The runs on the same ground (same_ground).
+
+    Returns:
+        A (runs, summary) tuple. runs is df with the added columns trail_id (trail_ids) and
+        area_on_line, which is 1 for a run area that shares ground with a run line. summary is
+        for the manifest: pairs (their number), areas_on_a_line, and largest_set (the runs, but
+        for dropped ones, of the largest trail with a pair in it; 0 without pairs).
+    """
+    lines = set(df.loc[df["mapped_as"] == "line", "osm_key"])
+    on_line = df["osm_key"].isin([area for area, other in pairs if other in lines])
+    out = df.assign(trail_id=trail_ids(df, pairs), area_on_line=on_line.astype(int))
+    joined = out.loc[out["osm_key"].isin([area for area, _ in pairs]), "trail_id"]
+    sizes = out.loc[(out["status"] != "dropped") & out["trail_id"].isin(joined), "trail_id"].value_counts()
+    return out, {"pairs": len(pairs), "areas_on_a_line": int(on_line.sum()), "largest_set": int(sizes.max()) if len(sizes) else 0}
+
+
+# ---------------------------------------------------------------- splits
 
 
 def draw_folds(y: pd.Series, group: pd.Series, first_seed: int, min_class_rows: int, max_class_gap: float,
@@ -315,6 +441,12 @@ def draw_folds(y: pd.Series, group: pd.Series, first_seed: int, min_class_rows: 
              f"with the seeds {first_seed} to {first_seed + max_tries - 1}.")
 
 
+def draw_share(trails: pd.Series, share: float) -> pd.Series:
+    """Draw this share of the trails (a Series by trail_id) at random, with SEED. The order of the trails does not matter."""
+    trails = trails.sort_index()
+    return trails.iloc[np.random.default_rng(mc.SEED).permutation(len(trails))[:round(share * len(trails))]]
+
+
 def draw_trails(trails: pd.Series, share: float) -> pd.Index:
     """Draw the trails of the in-resort test set at random, with SEED.
 
@@ -326,8 +458,7 @@ def draw_trails(trails: pd.Series, share: float) -> pd.Index:
         The trails drawn. Where every trail of a group was drawn, the last one is given back,
         so that the group is not without development runs.
     """
-    trails = trails.sort_index()        # the draw must not depend on the order of the runs
-    drawn = trails.iloc[np.random.default_rng(mc.SEED).permutation(len(trails))[:round(share * len(trails))]]
+    drawn = draw_share(trails, share)
     emptied = drawn[~drawn.isin(trails.drop(drawn.index))]
     return drawn.index.difference(emptied.drop_duplicates(keep="last").index)
 
@@ -341,9 +472,20 @@ def assign_splits(df: pd.DataFrame, min_class_rows: int = mc.MIN_FOLD_CLASS_ROWS
     the trails of the other groups. What is left is for development and gets a fold in each of
     three repeats, again of whole groups.
 
+    The run lines are divided first and alone, by their names, so that areas have no say in which
+    lines are held back. Then:
+
+    - An area in a group of the out-of-resort test set belongs to that set.
+    - In the other groups a trail with a development line is for development as a whole. This is the
+      one way in which a line can change sides: another trail may have been drawn for the in-resort
+      set and share ground with it. A trail whose lines were all drawn stays in that set, with its
+      areas.
+    - Of the trails without a line to model, a share is drawn for the in-resort test set as well.
+    - A group without a line to model is for development.
+
     Args:
-        df: The runs: osm_key, group_id, name, status and y. Only those with status "model" are
-            divided.
+        df: The runs: osm_key, group_id, name, mapped_as, trail_id, status and y. Only those with
+            status "model" are divided.
         min_class_rows: Runs of each class that every development fold must hold.
         max_class_gap: Largest difference allowed between a class's share of a fold and its
             share of all runs divided.
@@ -351,29 +493,37 @@ def assign_splits(df: pd.DataFrame, min_class_rows: int = mc.MIN_FOLD_CLASS_ROWS
         in_resort_share: Share of the trails outside the out-of-resort test set that is held out.
 
     Returns:
-        A (runs, summary) tuple. runs is df with the added columns trail_id, split and
-        cv_fold_r1, cv_fold_r2, cv_fold_r3 (empty where they don't apply). summary is ready for
-        a JSON manifest. Its keys "test", "r1", "r2" and "r3" stand for the division that gave
-        the out-of-resort test set (its fold 0) and the three repeats: seeds (the one used for
-        each), fold_sizes (runs per fold of each), class_shares (share of each class in every
-        split, and in every fold of each repeat), largest_groups (per split, the groups with the
-        most runs: group_id, rows and share of the split) and rows_by_split.
+        A (runs, summary) tuple. runs is df with the added columns split and cv_fold_r1,
+        cv_fold_r2, cv_fold_r3 (empty where they don't apply). summary is ready for a JSON
+        manifest. Its keys "test", "r1", "r2" and "r3" stand for the division that gave the
+        out-of-resort test set (its fold 0) and the three repeats: seeds (the one used for
+        each), fold_sizes (runs per fold of each; groups without a line to model are in no fold
+        of "test"), class_shares (share of each class in every split, and in every fold of each
+        repeat), largest_groups (per split, the groups with the most runs: group_id, rows and
+        share of the split), rows_by_split and rows_by_mapped_as (the same for lines and areas).
 
     Raises:
         SystemExit: If no seed gives folds that are alike enough.
     """
-    model = df[df["status"] == "model"].assign(trail_id=trail_ids)
-    fold, seed = draw_folds(model["y"], model["group_id"], mc.SEED, 0, max_class_gap, max_tries)
+    model = df[df["status"] == "model"]
+    lines, trail = model[model["mapped_as"] == "line"], model["trail_id"]
+    fold, seed = draw_folds(lines["y"], lines["group_id"], mc.SEED, 0, max_class_gap, max_tries)
     folds, seeds = {"test": model["group_id"].map(fold)}, {"test": seed}
-    inside = model[folds["test"] != 0]
-    drawn = draw_trails(inside.groupby("trail_id")["group_id"].first(), in_resort_share)
-    split = pd.Series("test", index=model.index).where(folds["test"] == 0, "dev").mask(model["trail_id"].isin(drawn), "test_in")
+    inside = lines[folds["test"][lines.index] != 0]
+    by_name = trail_ids(inside, [])         # the trails as they are without areas; with those of trail_id other lines would be drawn
+    drawn = draw_trails(inside["group_id"].groupby(by_name).first(), in_resort_share)
+    dev_lines = inside.index[~by_name.isin(drawn)]
+    with_line, with_dev_line = trail.isin(trail[inside.index]), trail.isin(trail[dev_lines])
+    alone = model[(folds["test"] > 0) & ~with_line]             # a group without a line has no fold and is not in here
+    drawn_alone = draw_share(alone.groupby("trail_id")["group_id"].first(), in_resort_share).index
+    test_in = (with_line & ~with_dev_line) | trail.isin(drawn_alone)
+    split = pd.Series("dev", index=model.index).mask(test_in, "test_in").mask(folds["test"] == 0, "test")
     dev = model[split == "dev"]
     for repeat, first_seed in enumerate(mc.CV_SEEDS, start=1):
         fold, seed = draw_folds(dev["y"], dev["group_id"], first_seed, min_class_rows, max_class_gap, max_tries)
         folds[f"r{repeat}"], seeds[f"r{repeat}"] = dev["group_id"].map(fold), seed
     repeats = [name for name in folds if name != "test"]
-    out = df.assign(trail_id=trail_ids(df), split=split.reindex(df.index),
+    out = df.assign(split=split.reindex(df.index),
                     **{f"cv_fold_{name}": folds[name].reindex(df.index).astype(float) for name in repeats})
 
     def class_shares(rows: pd.Series) -> dict[str, float]:
@@ -393,7 +543,8 @@ def assign_splits(df: pd.DataFrame, min_class_rows: int = mc.MIN_FOLD_CLASS_ROWS
                         | {name: [class_shares(rows) for _, rows in dev["y"].groupby(folds[name])] for name in repeats},
         "largest_groups": {name: [{"group_id": group, "rows": int(n), "share": float(n / size[name])}
                                   for (_, group), n in largest[[name]].items()] for name in size.index},
-        "rows_by_split": size.to_dict()}
+        "rows_by_split": size.to_dict(),
+        "rows_by_mapped_as": {name: {kind: int((rows == kind).sum()) for kind in LAYER_OF} for name, rows in by_split["mapped_as"]}}
 
 
 # ---------------------------------------------------------------- summary and checks
@@ -445,9 +596,9 @@ def self_checks(df: pd.DataFrame, n_runs: int) -> list[str]:
     """
     fails = []
 
-    def fail(bad: pd.Series, what: str) -> None:
+    def fail(bad: pd.Series, what: str, runs: str = "runs") -> None:
         if bad.any():
-            fails.append(f"{bad.sum():,} runs {what}, e.g. {df.loc[bad.idxmax(), 'osm_key']}")
+            fails.append(f"{bad.sum():,} {runs} {what}, e.g. {df.loc[bad.idxmax(), 'osm_key']}")
 
     status, split, group, trail = (df[c] for c in ("status", "split", "group_id", "trail_id"))
     model, dev, test_in = status == "model", split == "dev", split == "test_in"
@@ -462,21 +613,70 @@ def self_checks(df: pd.DataFrame, n_runs: int) -> list[str]:
          "of the out-of-resort test set in a group with dev or test_in runs")
     fail(test_in & trail.isin(trail[dev]), "of the in-resort test set on a trail with development runs")
     fail(test_in & ~group.isin(group[dev]), "of the in-resort test set in a group with no development run")
+    fail(model & (df["mapped_as"] == "area") & (split.groupby(trail).transform("nunique") > 1),
+         "on another side of a split than a line on their ground", runs="run areas")
     for repeat in range(1, len(mc.CV_SEEDS) + 1):
         fold = df[f"cv_fold_r{repeat}"]
         fail(dev & fold.isna(), f"for development with no fold in repeat {repeat}")
         fail(fold.groupby(group).transform("nunique") > 1, f"in a group divided over folds of repeat {repeat}")
+    with_path = ~has_flag(df, "path_straight")
     for c in mc.ALLOWLIST:
         if c not in mc.BLOCKS["G"] and c not in mc.GAP_PREDICTORS:
-            fail(model & df[c].isna(), f"to model with no {c}")
+            fail(model & df[c].isna() & (with_path | (c not in mc.PATH_PREDICTORS)), f"to model with no {c}")
     return fails
 
 
 # ---------------------------------------------------------------- review
 
-# Template for difficulty_cleaning_review.html. __DATA__ becomes {"meta": text, "rules": rule -> text, "rows": rows}.
+def final_test_done(folder: Path) -> bool:
+    """Tell whether the final test of the present candidates is finished, so that the ratings of the test runs may be shown.
+
+    The same as evaluate_models.was_scored, which this script can't import: that script imports this one.
+
+    Args:
+        folder: The model folder.
+
+    Returns:
+        True when the last opening in candidates.json is of the candidates in it and was completed.
+        False when there are no candidates yet.
+    """
+    frozen = read_json(folder / CANDIDATES_NAME)
+    last = frozen["openings"][-1] if frozen and frozen["openings"] else {}
+    return last.get("completed_at") is not None and last["candidates_md5"] == frozen["candidates_md5"]
+
+
+def hide_ratings(review: list[dict], df: pd.DataFrame, shown: bool) -> list[dict]:
+    """Take the ratings that nobody may see yet out of the review rows.
+
+    These are the ratings of the test runs, and those of the dropped runs in a group with test runs. A
+    dropped run may be a test run mapped twice, whatever rule dropped it (resort_viewer.drawn_twice).
+
+    Args:
+        review: The review rows of apply_rules.
+        df: The finished dataset: osm_key, group_id, status and split.
+        shown: Whether all ratings may be shown, because the final test is done.
+
+    Returns:
+        The rows with one more entry, rating_note. Where a rating was taken out it is HELD_BACK,
+        difficulty_raw is empty, and so are before and after for the rules in TELLS_RATING. Else it
+        is empty and nothing changed.
+    """
+    test = df["split"].isin(["test", "test_in"])
+    beside = (df["status"] == "dropped") & df["group_id"].isin(df.loc[test, "group_id"])
+    closed = set() if shown else set(df.loc[test | beside, "osm_key"])
+    rows = []
+    for row in review:
+        hide = row["osm_key"] in closed and row["difficulty_raw"] != ""
+        emptied = ("difficulty_raw", *(("before", "after") if row["rule"] in TELLS_RATING else ())) if hide else ()
+        rows.append(row | dict.fromkeys(emptied, "") | {"rating_note": HELD_BACK if hide else ""})
+    return rows
+
+
+# Template for difficulty_cleaning_review.html. __RATINGS__ becomes RATINGS_TAG, and __DATA__ {"meta": text,
+# "rules": rule -> text, "rows": rows}.
 REVIEW_HTML = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+__RATINGS__
 <title>Difficulty dataset cleaning review</title>
 <style>
 :root{--bg:#fff;--fg:#1d1d1f;--muted:#6e6e73;--line:#e5e5ea;--accent:#0a66c2;--chip:#f2f2f7}
@@ -494,6 +694,7 @@ table{border-collapse:collapse;width:100%;margin-top:8px}
 th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
 th{font-size:12px;color:var(--muted)}
 a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+.note{color:var(--muted);font-style:italic}
 .chip{display:inline-block;padding:1px 6px;border-radius:10px;background:var(--chip);font-size:12px;margin:1px 2px 1px 0}
 </style></head><body>
 <header><h1>Difficulty dataset cleaning review</h1><div class="meta" id="meta"></div>
@@ -521,7 +722,7 @@ function render(){const f=$('rule').value,a=$('action').value,q=$('q').value.toL
  <td><span class="chip" title="${esc(D.rules[r.rule])}">${esc(r.rule)}</span></td>
  <td>${esc(r.action)}</td><td>${esc(r.name)}</td><td>${esc(r.resort)}</td>
  <td>${link(r.osm_link,r.osm_key)}</td><td>${link(r.map_link,'map')}</td>
- <td>${esc(r.difficulty_raw)}</td><td>${esc(r.before)}</td>
+ <td>${esc(r.difficulty_raw)}<span class="note">${esc(r.rating_note)}</span></td><td>${esc(r.before)}</td>
  <td>${linked(r.after)}</td><td>${linked(r.member_links)}</td></tr>`).join('');
  $('count').textContent=`${rows.length.toLocaleString()} rows`
   +(rows.length>LIMIT?` (showing the first ${LIMIT}; filter to narrow down)`:'');}
@@ -530,18 +731,20 @@ for(const id of ['rule','action','q'])$(id).oninput=render;render();
 """
 
 
-def write_review(csv_path: Path, html_path: Path, rows: list[dict], meta: str) -> None:
-    """Write the two review files.
+def write_review(csv_path: Path, html_path: Path, rows: list[dict], meta: str, ratings_tag: str) -> None:
+    """Write the two review files, the page last.
 
     Args:
         csv_path: Where the CSV goes.
         html_path: Where the page goes.
-        rows: The review rows of apply_rules.
+        rows: The review rows of hide_ratings.
         meta: Summary line for the top of the page.
+        ratings_tag: RATINGS_TAG, filled in. A later run reads from it whether the files show the
+            ratings of the test runs.
     """
     write_csv(csv_path, rows)
     data = {"meta": meta, "rules": {rule: what for rule, (_, what) in RULES.items()}, "rows": rows}
-    page = REVIEW_HTML.replace("__DATA__", json.dumps(data, ensure_ascii=False).replace("</", "<\\/"))
+    page = REVIEW_HTML.replace("__RATINGS__", ratings_tag).replace("__DATA__", json.dumps(data, ensure_ascii=False).replace("</", "<\\/"))
     tmp_path(html_path).write_text(page, encoding="utf-8")
     finish(tmp_path(html_path), html_path)
 
@@ -559,7 +762,7 @@ def print_rules(summary: dict) -> None:
 
 def print_splits(splits: dict) -> None:
     """Print the sizes and seeds of the splits (splits is the summary of assign_splits)."""
-    for name in ("rows_by_split", "seeds", "fold_sizes", "largest_groups"):
+    for name in ("rows_by_split", "rows_by_mapped_as", "seeds", "fold_sizes", "largest_groups"):
         print(f"{name}: {json.dumps(splits[name])}")
 
 
@@ -591,20 +794,26 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(f"{src.name} was not built from {merged.name} as it is now. Run difficulty_model/build_dataset.py first.")
     if built.get("rules_hash") != build_dataset.rules_hash():
         sys.exit(f"{src.name} was built with other settings or code. Run difficulty_model/build_dataset.py first.")
-    rh = rules_hash()
+    rh, shown = rules_hash(), final_test_done(folder)
     previous = read_json(manifest_path) or {}
-    if (not (args.force or args.report) and all(f.exists() for f in (dst, *review_files))
-            and previous.get("inputs") == inputs and previous.get("rules_hash") == rh):
+    fresh = (not (args.force or args.report) and all(f.exists() for f in (dst, *review_files))
+             and previous.get("inputs") == inputs and previous.get("rules_hash") == rh)
+    ratings_tag = RATINGS_TAG.format("shown" if shown else "held back")
+    if fresh and ratings_tag in review_files[1].read_text(encoding="utf-8"):
         log.info("%s is up to date (use --force to run again)", dst.name)
         return
 
     started = now_iso()
     dataset = mc.read_table(src)
-    ways = read_ski_ways(merged)
-    df, review = apply_rules(dataset, ways[ways["layer"] == "lines"].set_index("osm_key").geometry)
+    # A way can be in both layers, as a run and as the outline of something else.
+    of_runs = dataset[["osm_key"]].assign(layer=dataset["mapped_as"].map(LAYER_OF))
+    shapes = read_ski_ways(merged).merge(of_runs, on=["layer", "osm_key"]).set_index("osm_key").geometry
+    df, review = apply_rules(dataset, shapes)
     df = df.join(run_groups.context_features(df[df["status"] != "dropped"]))
     summary = summarize(df, review)
     print_rules(summary)        # before the splits: these counts help to see why there is no split when that fails
+    df, summary["same_ground"] = join_trails(df, same_ground(df, shapes))
+    print(f"same_ground: {json.dumps(summary['same_ground'])}")
     df, summary["splits"] = assign_splits(df)
     print_splits(summary["splits"])
     failures = self_checks(df, len(dataset))
@@ -620,7 +829,16 @@ def main(argv: list[str] | None = None) -> None:
     meta = (f"OSM snapshot {snapshot or 'unknown'}. {len(df):,} runs: {counts.get('model', 0):,} to model, "
             f"{counts.get('score_only', 0):,} only scored, {counts.get('dropped', 0):,} dropped. One row per run and rule; "
             f"rules that only set a flag are not listed. Links open the objects on openstreetmap.org.")
-    write_review(*review_files, review, meta)
+    review = hide_ratings(review, df, shown)
+    hidden = sum(row["rating_note"] != "" for row in review)
+    if not shown:
+        meta += (f" The ratings of the test runs, and of dropped runs in their groups, are held back until the final test ({hidden:,} "
+                 f"rows). Run clean_dataset.py again after it to see them.")
+    write_review(*review_files, review, meta, ratings_tag)
+    if fresh:           # train_models.py goes by the time of the dataset and its manifest, and may not run again after the test
+        log.info("%s is up to date; its review files were written again, with the ratings of the test runs %s", dst.name,
+                 "shown" if shown else "held back")
+        return
     df.to_csv(tmp_path(dst), index=False)
     finish(tmp_path(dst), dst)
     write_json(manifest_path, {"inputs": inputs, "input_snapshot": snapshot, "rules_hash": rh, "rules": rules(), **summary,
