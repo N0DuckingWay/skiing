@@ -2,7 +2,18 @@
 
 Learns how hard a downhill run is from its terrain. The training labels are the difficulty ratings mappers gave runs in OpenStreetMap; the predictors come from the files the OSM pipeline writes (slope, size, surroundings, tags). The result is three candidate models, tested on runs they never saw, and one dashboard page with every result.
 
-**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from the slope samples of each run line and run area (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), a 3D page of every resort with its runs (`resort_viewer.py`, with the shapes in `resort_shapes.py` and the text of the page in `resort_page.py`), the pages that say how it was all made (`process_pages.py`, with their words in `process_text.py`), and their tests. The final run on the real data is still to come. Runs that are mapped as an area are rated like run lines, and the results show the two apart as well as together. The 3D page shows ratings and predictions of lines only.
+**Status:** built, trained on run lines and run areas, and tested once on 2026-12-25. The parts: the settings (`model_config.py`), the steepness figures worked out from the slope samples of each run line and run area (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), a 3D page of every resort with its runs (`resort_viewer.py`, with the shapes in `resort_shapes.py` and the text of the page in `resort_page.py`), the pages that say how it was all made (`process_pages.py`, with their words in `process_text.py`), and their tests. Runs that are mapped as an area are rated like run lines, and the results show the two apart as well as together. The 3D page shows ratings and predictions of lines only.
+
+**Result of the final test** (recommended model, candidate 3; "slope rule" is baseline B1, which knows only how steep a run is):
+
+| Test runs | Runs | Same rating | At most one class off | Slope rule, same rating |
+|---|---|---|---|---|
+| Resorts the model never saw | 5,880 | 67.0% | 98.3% | 59.9% |
+| - run lines | 5,502 | 67.6% | 98.3% | 60.5% |
+| - run areas | 378 | 59.5% | 97.6% | 51.3% |
+| New trails at resorts it knows | 3,402 | 69.2% | 98.4% | 58.6% |
+
+The figures for run areas at new resorts are uncertain (95% interval 52% to 66%), and lowest for areas that share no ground with a run line (51.6% of 126). Adding the areas to the training made no clear difference for run lines: trained on lines alone, the same model gives 67.9% of them their rating.
 
 ## Requirements
 Everything is in the `coding-projects` conda env: pandas, numpy, scipy, geopandas, scikit-learn, xgboost, statsmodels, joblib, plotly, jinja2 and pytest.
@@ -36,13 +47,13 @@ All results go to `<data-dir>/model/`, which git ignores. A script does nothing 
 
 Run times on the full data:
 
-- Step 1: 50 s and 1.6 to 2.0 GB of memory, 2.6 GB when the per-run steepness figures are remade. It finds 909 groups, the largest with 4.0% of the runs. All of this, and what is said of step 2, was measured before run areas were in the dataset.
-- Step 2: 13 s and 0.5 GB. It leaves 27,550 runs for modeling (18,745 for development, 5,502 in the out-of-resort test, 3,303 in the in-resort test); 2,866 are only scored and 313 dropped.
-- Step 3 - timing: to be measured on the final run. A first full run took 24 min 30 s with `--jobs 6` and 2.6 GB.
-- Step 4 - timing: to be measured on the first real run.
-- Step 5 - timing: to be measured on the final run. A build on the results of a smoke test (`--quick`) took 2 min 45 s and wrote 94 MB.
-- Step 6 - timing: to be measured on the final run.
-- Step 7 - timing: to be measured on the final run.
+- Step 1: 55 s, and 2.6 GB of memory when the per-run steepness figures are remade (memory measured before there were run areas). It writes 32,862 rows (30,729 run lines and 2,133 run areas) in 937 groups, the largest with 3.8% of the runs.
+- Step 2: 11 to 16 s and 0.8 GB. It leaves 29,472 runs for modeling (20,190 for development, 5,880 in the out-of-resort test, 3,402 in the in-resort test), 1,922 of them run areas; 3,075 are only scored and 315 dropped.
+- Step 3: 25 min 35 s with `--jobs 6` and 2.5 GB.
+- Step 4: 2 min 33 s with `--jobs 6` and 1.0 GB.
+- Step 5: 3 min 15 s and 2.1 GB. It writes 95 MB.
+- Step 6: 7 s. The page has 9 MB.
+- Step 7: 3 s. The page has 0.5 MB.
 
 ## Target
 The four classes the models predict, and the OSM ratings (`piste:difficulty`) each one holds:

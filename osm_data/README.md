@@ -456,7 +456,7 @@ ORDER BY similarity(name, 'Riva Ridg') DESC;
 Flags: `--data-dir`, `--input` (another GeoPackage), `--dbname` (default `skiing`), `--force`. To use another server, set the usual `PGHOST`, `PGPORT` and `PGUSER` variables.
 
 ### Permanent ids
-Every run and lift gets a `feature_id` that stays the same across reloads, even when OSM mappers split, join or redraw it. Use it for anything that can't be rebuilt from OSM: skiers' saved runs, condition history, ids stored in the app. Data that is rebuilt on every load can keep using `osm_id`.
+Every run line and lift gets a `feature_id` that stays the same across reloads, even when OSM mappers split, join or redraw it. Use it for anything that can't be rebuilt from OSM: skiers' saved runs, condition history, ids stored in the app. Data that is rebuilt on every load can keep using `osm_id`.
 
 - **What an id looks like:** the OSM id the feature first appeared with, such as `w4271938`. If that id was ever used before, a suffix is added: `w4271938-2`. An id is never reused, and it doesn't change when its OSM objects do, so don't read it as an OSM id. Look a feature's OSM objects up in `registry.feature_members`.
 - **Where ids are kept:** the `registry` schema, which reloads update but never replace:
