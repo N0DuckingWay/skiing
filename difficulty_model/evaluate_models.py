@@ -16,7 +16,8 @@ to the same folder:
                                 probabilities, most probable class and expected score: out-of-fold ones
                                 for development runs, those of the final models for all others
     bootstrap.csv               the headline metrics in every bootstrap draw
-    segments.csv                results by kind of run (country, length, flags, ...) and by resort
+    segments.csv                results by kind of run (mapped as a line or an area, country, length, flags, ...) and by
+                                resort
     sensitivity.csv             results of the frozen candidates when they are fitted again on other runs
     difficulty_model_errors.csv/.html   the runs whose rating is furthest from the prediction, of all
                                 rated runs, with links to openstreetmap.org
@@ -101,6 +102,8 @@ ERRORS_NAME = "difficulty_model_errors"                         # the list of th
 RESULT_NAMES = (PREDICTIONS_NAME, "predictions_all_runs.csv", "bootstrap.csv", "segments.csv", "sensitivity.csv",
                 f"{ERRORS_NAME}.csv", f"{ERRORS_NAME}.html")    # every file this script writes before metrics.json
 SEGMENT_FIGURES = ("accuracy", "ar", "rps", "rmse_score", "bias")           # what segments.csv tells about each kind of run
+MAPPED_AS = ("line", "area on a line", "area without a line")       # the values of the segment mapped_as, in the order of the
+                                        # tables; "on a line" is area_on_line of the cleaning: it shares ground with a run line
 SENSITIVITY_COLUMNS = ["check", "fit", "test_set", "left_out", "model", "family", "n_train", "n_test", *mm.HEADLINE_METRICS,
                        "constant_predictors", "note"]                       # columns of sensitivity.csv (see sensitivity)
 XGBOOST_SETTING_ERRORS = ("Invalid Parameter format", "could not be parsed",
@@ -729,6 +732,19 @@ def bands(values: pd.Series, segment: str) -> pd.Series:
     return pd.cut(values, [-np.inf, *limits, np.inf], right=False, labels=list(names))
 
 
+def mapped_as(runs: pd.DataFrame) -> pd.Series:
+    """Tell run lines, run areas on the ground of a run line and all other run areas apart.
+
+    Args:
+        runs: The runs, with is_area and area_on_line.
+
+    Returns:
+        One of MAPPED_AS for each run, as a category in this order.
+    """
+    kind = np.where(runs["is_area"] == 0, 0, np.where(runs["area_on_line"] == 1, 1, 2))
+    return pd.Series(pd.Categorical.from_codes(kind, list(MAPPED_AS)), index=runs.index)
+
+
 def run_segments(runs: pd.DataFrame, group_sizes: pd.Series) -> dict[str, pd.Series]:
     """Say of what kind each run is, in every way the results are split up.
 
@@ -737,12 +753,14 @@ def run_segments(runs: pd.DataFrame, group_sizes: pd.Series) -> dict[str, pd.Ser
         group_sizes: Number of runs of each group (the index), counting all that were not dropped.
 
     Returns:
-        A text for each run, by the name of the segment: country, longitude_band, dem_class (the coarsest heights the run
-        was measured on), in_resort, group_size, length_band, gladed, grooming_tagged, ctx_missing (its group is too small
-        for the predictors of block G) and every flag of the cleaning (clean_dataset.FLAGS).
+        A text for each run, by the name of the segment: mapped_as (one of MAPPED_AS), country, longitude_band, dem_class (the
+        coarsest heights the run was measured on), in_resort, group_size, length_band (for a run area the length of its way
+        down), gladed, grooming_tagged, ctx_missing (its group is too small for the predictors of block G) and every flag of
+        the cleaning (clean_dataset.FLAGS).
     """
     flags = {name: yes_no(runs[name]) for name in ("gladed", "ctx_missing", *clean_dataset.FLAGS)}
     return {
+        "mapped_as": mapped_as(runs),
         "country": runs["country"],
         "longitude_band": bands(runs["lon"], "longitude_band"),
         "dem_class": bands(runs["dem_res_m"], "dem_class"),
@@ -1343,6 +1361,8 @@ def sensitivity(frozen: dict, frame: pd.DataFrame, spec: dict, all_runs: pd.Data
         So a difference between the two comes from the fit, while one between a check and the results on all test runs can
         also come from the kind of run. Each check but the last fits on the development runs that qualify and measures on
         those of each test set that do:
+          lines_only: runs mapped as a line. It shows whether learning from the run areas as well helped or hurt the
+            predictions for lines.
           fine_dem_only: runs without any heights from 10 m or 30 m data.
           no_label_conflict: runs whose merged pieces agree on the rating.
           no_short_flat: runs that are neither very_short nor flat.
@@ -1356,7 +1376,8 @@ def sensitivity(frozen: dict, frame: pd.DataFrame, spec: dict, all_runs: pd.Data
         constant_predictors were left out of the fit (without_constants). note says why figures are missing.
     """
     rated = frame[frame["status"] == "model"]
-    qualify = {"fine_dem_only": rated["dem_coarse"] == 0,
+    qualify = {"lines_only": rated["is_area"] == 0,
+               "fine_dem_only": rated["dem_coarse"] == 0,
                "no_label_conflict": rated["label_conflict"] == 0,
                "no_short_flat": (rated["very_short"] == 0) & (rated["flat"] == 0),
                f"min_length_{mc.SENSITIVITY_MIN_LENGTH_M}": rated["length_m"] >= mc.SENSITIVITY_MIN_LENGTH_M,
@@ -1390,15 +1411,16 @@ def error_rows(df: pd.DataFrame, proba: np.ndarray, top: int = mc.TOP_ERRORS) ->
         top: Most runs to list.
 
     Returns:
-        The rows of difficulty_model_errors.csv, largest error first: the run, its rating in OSM, its class (rated), the most
-        probable class (predicted), score, error (class less score: above 0, it is rated harder than predicted), abs_error, some
-        facts about the run, and links: osm_link, member_links (all OSM objects it was merged from) and map_link.
+        The rows of difficulty_model_errors.csv, largest error first: the run, mapped_as ("line" or "area"), its rating in OSM,
+        its class (rated), the most probable class (predicted), score, error (class less score: above 0, it is rated harder
+        than predicted), abs_error, some facts about the run, and links: osm_link, member_links (all OSM objects it was merged
+        from) and map_link.
     """
     score, names, y = mm.expected_score(proba), np.array(mc.CLASS_NAMES), df["y"].to_numpy(int)
     given = [column for column in ("prediction_type", "test_set") if column in df]
     figures = ["length_m", "vertical_m", "slope_p90_deg", "steepest_100m_deg"]
     table = pd.concat([
-        df[["osm_key", "name", "resort", "difficulty_raw"]].rename(columns={"difficulty_raw": "rating"}),
+        df[["osm_key", "name", "resort", "mapped_as", "difficulty_raw"]].rename(columns={"difficulty_raw": "rating"}),
         pd.DataFrame({"rated": names[y], "predicted": names[mm.hard_class(proba)], "score": score, "error": y - score,
                       "abs_error": np.abs(y - score)}, index=df.index),
         df[[*given, "label_conflict", *figures, "merged_ids", "map_link"]]], axis=1).nlargest(top, "abs_error")
@@ -1434,8 +1456,8 @@ a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
 <option value="harder">Rated harder than predicted</option><option value="easier">Rated easier than predicted</option></select>
 <input id="q" type="search" placeholder="Filter by name, resort, OSM id, rating..."></div>
 <div class="meta" id="count"></div></header>
-<main><table><thead><tr><th>Name</th><th>Resort</th><th>Run</th><th>Map</th><th>Rating in OSM</th><th>Predicted</th>
-<th class="number">Score (0 to 3)</th><th class="number">Error</th><th class="number">Length, m</th>
+<main><table><thead><tr><th>Name</th><th>Resort</th><th>Run</th><th>Mapped as</th><th>Map</th><th>Rating in OSM</th>
+<th>Predicted</th><th class="number">Score (0 to 3)</th><th class="number">Error</th><th class="number">Length, m</th>
 <th class="number">Vertical, m</th><th class="number">90th percentile of slope</th><th>Merged from</th></tr></thead>
 <tbody id="body"></tbody></table></main>
 <script id="data" type="application/json">__DATA__</script>
@@ -1449,7 +1471,8 @@ const number=(v,digits,unit='')=>`<td class="number">${v==null?'':v.toFixed(digi
 function render(){const side=$('side').value,q=$('q').value.toLowerCase();
  const rows=D.rows.filter(r=>(!side||(r.error>0)===(side==='harder'))&&(!q||JSON.stringify(r).toLowerCase().includes(q)));
  $('body').innerHTML=rows.map(r=>`<tr><td>${esc(r.name)}</td><td>${esc(r.resort)}</td><td>${link(r.osm_link,r.osm_key)}</td>
- <td>${link(r.map_link,'map')}</td><td>${esc(r.rating)}</td><td>${esc(r.predicted)}</td>${number(r.score,2)}${number(r.error,2)}
+ <td>${esc(r.mapped_as)}</td><td>${link(r.map_link,'map')}</td><td>${esc(r.rating)}</td><td>${esc(r.predicted)}</td>
+ ${number(r.score,2)}${number(r.error,2)}
  ${number(r.length_m,0)}${number(r.vertical_m,0)}${number(r.slope_p90_deg,1,'°')}
  <td>${pages(r.member_links)}</td></tr>`).join('');
  $('count').textContent=`${rows.length.toLocaleString()} of ${D.rows.length.toLocaleString()} runs`;}

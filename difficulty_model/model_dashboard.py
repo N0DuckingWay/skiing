@@ -312,8 +312,8 @@ MEASURES = {  # other measures on the page -> how they are worked out
     "Intraclass correlation": "the share of the variance of rating less score that lies between resorts, from an analysis of "
                               "variance."}
 SEGMENT_NAMES = {  # segment of segments.csv -> its name on the page
-    "country": "Country", "longitude_band": "Longitude", "dem_class": "Height data", "in_resort": "Inside a mapped resort",
-    "group_size": "Size of the group", "length_band": "Length",
+    "mapped_as": "Mapped as", "country": "Country", "longitude_band": "Longitude", "dem_class": "Height data",
+    "in_resort": "Inside a mapped resort", "group_size": "Size of the group", "length_band": "Length",
     "grooming_tagged": "Grooming tagged", "gladed": "Tagged as gladed",
     "ctx_missing": "Group too small for local context", "very_short": "Very short", "flat": "Flat",
     "overlaps_longer_run": "Along a longer run", "drawn_uphill": "Drawn uphill", "steep_flag": "Steeper than 100% somewhere",
@@ -327,6 +327,7 @@ SEGMENT_CHARTS = {  # figure of segments.csv -> (its name, format of its values,
     "rmse_score": ("RMSE", "number", "The typical error in classes; the stronger the colour, the worse."),
     "bias": ("Bias", "change", "The mean score less rating: red kinds score above their official rating, blue ones below it.")}
 CHECKS = {  # check of sensitivity.csv -> the runs it is about
+    "lines_only": "Mapped as a line, no run areas",
     "fine_dem_only": "Without coarse heights (10 m or more)", "no_label_conflict": "Pieces agree on the rating",
     "no_short_flat": "Neither very short nor flat",
     f"min_length_{mc.SENSITIVITY_MIN_LENGTH_M}": f"At least {mc.SENSITIVITY_MIN_LENGTH_M} m long",
@@ -543,7 +544,8 @@ def results_problem(frozen: dict | None, metrics: dict | None) -> str:
 
 
 def viewer_link(osm_key: str) -> str:
-    """The address of a run in the 3D page, from any page beside it. The page finds the resort by itself."""
+    """The address of a run line in the 3D page, from any page beside it. The page finds the resort by itself. It can't open a run
+    area, whose rating and prediction it doesn't show."""
     return f"{PAGES['resorts'][0]}#run={osm_key}"
 
 
@@ -742,8 +744,8 @@ NEEDED_COLUMNS = {  # table that evaluate_models.py writes -> the columns the pa
     "sensitivity": ("check", "fit", "test_set", "left_out", "model", "n_train", "n_test", *mm.HEADLINE_METRICS,
                     "constant_predictors", "note"),
     "difficulty_model_errors": (
-        "osm_key", "name", "resort", "rating", "rated", "predicted", "score", "error", "test_set", "label_conflict", "length_m",
-        "vertical_m", "slope_p90_deg", "steepest_100m_deg", "osm_link", "map_link", "member_links")}
+        "osm_key", "name", "resort", "mapped_as", "rating", "rated", "predicted", "score", "error", "test_set", "label_conflict",
+        "length_m", "vertical_m", "slope_p90_deg", "steepest_100m_deg", "osm_link", "map_link", "member_links")}
 
 
 def missing_key(name: str, content: dict | pd.DataFrame) -> str | None:
@@ -1517,12 +1519,31 @@ def match_answer(art: dict) -> dict:
         text=RATING_NOTE, points=answers)
 
 
+def areas_text(art: dict) -> str:
+    """Say how many of the runs behind the results are mapped as an area.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses cleaning (splits, rows_by_mapped_as), and quick.
+
+    Returns:
+        Some sentences, with a blank before them, or "" when the counts are not known.
+    """
+    counts = ((art["cleaning"] or {}).get("splits") or {}).get("rows_by_mapped_as")
+    if not counts:
+        return ""
+    names = {"dev": "development runs", "test": "out-of-resort test runs", "test_in": "in-resort test runs"}
+    shares = [f"{counts[split]['area']:,} of the {sum(counts[split].values()):,} {name}" for split, name in names.items()]
+    return (f" On the map a run is a line or an area. Run areas are {listed(shares)}"
+            + (" of the full split, of which a quick run uses only development runs" if art["quick"] else "")
+            + ". The results are about lines and areas together, unless they say otherwise; section 11 takes them apart.")
+
+
 def section_summary(art: dict) -> dict:
     """Section 1: the candidates and their test results at a glance, with all that limits what they mean.
 
     Args:
-        art: The artifacts (load_artifacts). Uses candidates, development and metrics; any of them may be
-            None.
+        art: The artifacts (load_artifacts). Uses candidates, development, metrics and cleaning (areas_text);
+            any of them may be None.
 
     Returns:
         A section (make_section) with the part of match_answer, and before it one that says which files are
@@ -1542,7 +1563,7 @@ def section_summary(art: dict) -> dict:
            "↓ lower is better. The baselines B0 to B2 show what a model must beat.")
     return make_section(
         1, "How hard is a downhill run? The models below learn it from the terrain of the run, with the difficulty ratings of "
-           "OpenStreetMap as their examples: easy, intermediate, advanced or expert.",
+           "OpenStreetMap as their examples: easy, intermediate, advanced or expert." + areas_text(art),
         [*([part("", *missing)] if missing else []), *([match_answer(art)] if art["metrics"] is not None else [])],
         banners=banners(art), cards=model_cards(art) if art["candidates"] else [], cards_how=how,
         recommendation=recommendation(art) if art["candidates"] else "", caveats=caveats)
@@ -1690,6 +1711,7 @@ def splits_part(art: dict) -> dict:
     splits = art["cleaning"]["splits"]
     sizes, shares, seeds, folds = (splits[key] for key in ("rows_by_split", "class_shares", "seeds", "fold_sizes"))
     total, repeats = sum(sizes.values()), [name for name in folds if name != "test"]
+    outside = total - sum(folds["test"])                        # runs of the groups without a run line to model
     purpose = {"dev": "fitting, tuning and choosing the models, in cross-validation",
                "test": "one final test, at resorts no model saw: whole groups of runs",
                "test_in": "the same test, on whole trails at resorts of which the models know other trails"}
@@ -1708,10 +1730,13 @@ def splits_part(art: dict) -> dict:
                    [("Part", "name", "text"), ("Runs", "n", "count"),
                     *((name.capitalize(), name, "share") for name in mc.CLASS_NAMES)], parts),
         make_table("Seeds and fold sizes", "Each line is one draw of whole groups into folds, with the seed that made it; the "
-                   "out-of-resort test set is fold 0 of the first line.",
+                   "out-of-resort test set is fold 0 of the first line. That line is drawn from the groups with a run line to "
+                   "model: a group without one is in none of its folds and is for development.",
                    [("Draw", "name", "text"), ("Seed", "seed", "text"), *fold_columns],
                    [{"name": "Out-of-resort test" if name == "test" else f"Repeat {name[1:]}", "seed": seeds[name]}
-                    | dict(enumerate(folds[name])) for name in folds]),
+                    | dict(enumerate(folds[name])) for name in folds],
+                   note=f"The first line adds up to {total - outside:,} of the {total:,} runs. The other {outside:,} are in "
+                        "groups without a run line to model, and all of them are for development." if outside else ""),
         text="Every part keeps whole groups of neighbouring runs together, but for the in-resort test, which takes whole trails."
              + (" This section describes the full split; the quick run uses only development runs." if art["quick"] else ""))
 
@@ -1893,7 +1918,7 @@ def band_records(art: dict) -> list[dict]:
     Returns:
         One dict per band and class, in the order of BAND_COLUMNS and CLASS_NAMES: column, measured (what the slope is
         that of), band, class (its number), n (runs), mean, and one figure per entry of SCORE_QUANTILES; all in percent of a
-        run's length.
+        run: of its length, for a run area of its ground or of its way down.
     """
     runs = development_runs(art)
     records = []
@@ -1930,8 +1955,8 @@ def bands_chart(records: list[dict], runs_text: str) -> go.Figure:
             hovertemplate="%{customdata[0]} degrees: median %{y:.1f}%<br>middle half %{customdata[1]}% to %{customdata[2]}%"
                           "<extra>" + name.capitalize() + "</extra>"), row=row, col=1)
     fig.update_xaxes(tickvals=list(range(len(bands))), ticktext=[f"{band}°" for band in bands], showgrid=False)
-    fig.update_yaxes(title_text="Share of the length", ticksuffix="%", rangemode="tozero")
-    return describe(fig, "Steepness bands by rating", "A mark is the median share of a run's length in the band, and its line "
+    fig.update_yaxes(title_text="Share of the run", ticksuffix="%", rangemode="tozero")
+    return describe(fig, "Steepness bands by rating", "A mark is the median share of a run in the band, and its line "
                     f"holds the middle half of the {runs_text} with that rating. Where the four marks of a band rise from easy "
                     "to expert, the band tells the ratings apart.", 560, margin={"t": 72})
 
@@ -1952,8 +1977,8 @@ def bands_part(art: dict) -> dict:
     rows = [record | {"class": class_cell(record["class"])} for record in records]
     return part(
         heading, bands_chart(records, runs_text),
-        make_table("Steepness bands in numbers", f"Share of the length of the {runs_text} in each band, by rating; half of the "
-                   "runs lie between the 25% and the 75% column.",
+        make_table("Steepness bands in numbers", f"Which share of a run lies in the band, for the {runs_text} by rating; half of "
+                   "the runs lie between the 25% and the 75% column.",
                    [("Measured on", "measured", "text"), ("Band, degrees", "band", "text"), ("Rating", "class", "text"),
                     ("Runs", "n", "count"), ("Mean", "mean", "percent"),
                     *((name, name, "percent") for name in SCORE_QUANTILES)], rows),
@@ -2072,9 +2097,10 @@ def section_bands(art: dict) -> dict:
     Returns:
         A section (make_section) with the parts of bands_part and bands_worth_part.
     """
-    return make_section(3, "For every run the pipeline measures which share of its length lies in each band of steepness: 10 to "
-                           "20 degrees, 20 to 30 and so on, and over 20, 30 and 40 degrees. It does so twice, for the slope of "
-                           "the ground and for the slope along the run, which makes sixteen columns.",
+    return make_section(3, "For every run the pipeline measures which share of it lies in each band of steepness: 10 to 20 "
+                           "degrees, 20 to 30 and so on, and over 20, 30 and 40 degrees. It does so twice, for the slope of the "
+                           "ground and for the slope along the run, which makes sixteen columns. For a run line both are shares "
+                           "of its length, for a run area of its ground and of its way down.",
                         [bands_part(art), bands_worth_part(art)])
 
 
@@ -4182,7 +4208,10 @@ def segments_part(art: dict) -> dict:
     charts = {title: [segment_chart(art, test_set, figure) for test_set in TEST_SETS]
               for figure, (title, _, _) in SEGMENT_CHARTS.items()}
     return part(heading, choice("Figure", charts), *for_both(segment_table, art), *for_both(resort_chart, art),
-                *(resort_table(art, test_set) for test_set in TEST_SETS if len(resort_rows(art, test_set))))
+                *(resort_table(art, test_set) for test_set in TEST_SETS if len(resort_rows(art, test_set))),
+                text="The kinds of run begin with how a run is drawn on the map. An \"area on a line\" is a run area that shares "
+                     "its ground with a run line. Where both have a rating they count as two runs in all results, also when they "
+                     "are one run mapped both ways.")
 
 
 def resort_users(art: dict) -> dict[tuple[str, ...], list[str]] | None:
@@ -4361,9 +4390,11 @@ def refit_table(art: dict, metric: str) -> dict:
          ("Out-of-resort runs", "n_out", "count"), (TEST_SETS["out"], "out", kind), ("In-resort runs", "n_in", "count"),
          (TEST_SETS["in"], "in", kind), ("Left out, same value for all", "left", "text"), ("Note", "note", "text")], records,
         note="A difference from \"As frozen, all runs\" is mostly the kind of run: some runs are easier to rate than others. A "
-             "difference between the two lines of a check is the effect of fitting without the others. The six-class refit is on "
-             "another scale than all other lines, its frozen line included, because it has six classes: compare it with nothing "
-             "else.")
+             "difference between the two lines of a check is the effect of fitting without the others. "
+             f"For \"{CHECKS['lines_only']}\" it shows what learning from the run areas as well does to the predictions for "
+             "run lines: the areas helped if the frozen candidate is clearly better, and hurt if it is clearly worse. The "
+             "six-class refit is on another scale than all other lines, its frozen line included, because it has six classes: "
+             "compare it with nothing else.")
 
 
 def beside_the_frozen(refits: pd.DataFrame, kind: str) -> pd.DataFrame:
@@ -4457,7 +4488,7 @@ def recommended_model(art: dict) -> str:
 
 
 def misses_part(art: dict) -> dict:
-    """List the runs whose rating is furthest from the prediction, with links to look them up on the map and in 3D.
+    """List the runs whose rating is furthest from the prediction, with links to look them up on the map and, for lines, in 3D.
 
     Args:
         art: The artifacts (load_artifacts). Uses difficulty_model_errors, and candidates for the name of the model.
@@ -4482,11 +4513,11 @@ def misses_part(art: dict) -> dict:
         """
         name = row["name"] if isinstance(row["name"], str) else "(no name)"
         members = row["member_links"].split() if isinstance(row["member_links"], str) else []
+        in_3d = [{"text": "3D", "href": viewer_link(row["osm_key"])}] if row["mapped_as"] == "line" else []
         return row | {
             "run": {"text": name, "sort": name, "href": row["osm_link"]},
             "set": where.get(row["test_set"], "Development, out of fold"),
-            "map": {"text": "", "sort": row["osm_key"], "links": [{"text": "map", "href": row["map_link"]},
-                                                                  {"text": "3D", "href": viewer_link(row["osm_key"])}]},
+            "map": {"text": "", "sort": row["osm_key"], "links": [{"text": "map", "href": row["map_link"]}, *in_3d]},
             "members": {"text": "", "sort": len(members), "links": [
                 {"text": url.rsplit("/", 1)[-1], "href": url} for url in members]} if members else None}
 
@@ -4495,9 +4526,11 @@ def misses_part(art: dict) -> dict:
     return part(
         heading, make_table(
             f"The {len(shown)} largest misses", "Follow a link to see the run on openstreetmap.org; \"3D\" opens it in the 3D "
-            "page, on its ground and among its neighbours. Rating less score: above 0, the official rating is harder than the "
-            "model expects from the terrain.",
-            [("Run", "run", "text"), ("On the map", "map", "text"), ("Resort", "resort", "text"),
+            "page, on its ground and among its neighbours. A run area has no such link, because that page shows ratings and "
+            "predictions of run lines only; its length is that of its way down. Rating less score: above 0, the official rating "
+            "is harder than the model expects from the terrain.",
+            [("Run", "run", "text"), ("On the map", "map", "text"), ("Mapped as", "mapped_as", "text"),
+             ("Resort", "resort", "text"),
              ("Rating in OSM", "rating", "text"),
              ("Rated class", "rated", "text"), ("Predicted class", "predicted", "text"), ("Score", "score", "number"),
              ("Rating less score", "error", "number"), ("Runs of", "set", "text"),
@@ -4508,7 +4541,7 @@ def misses_part(art: dict) -> dict:
         text=f"These are the runs on which {model_name(art, recommended_model(art))}, the recommended model, is furthest off; "
              f"each was predicted by a model that was not fitted on it. Of the {len(rows)} in the file, {harder} have a "
              f"harder official rating than predicted and {len(rows) - harder} an easier one. A miss can be the model's fault, "
-             "but also a wrong rating or a wrong line on the map, so the list is also a check of the ratings; nothing was "
+             "but also a wrong rating or a wrong shape on the map, so the list is also a check of the ratings; nothing was "
              "changed because of it. The whole list: " + file_link(f"{ev.ERRORS_NAME}.html") +
              f" and {ev.ERRORS_NAME}.csv beside it.")
 
@@ -4838,8 +4871,12 @@ def limits_part(art: dict) -> dict:
     return part("What the numbers do not show", text="Read these before using a prediction.", points=[
         "The rating is each resort's own convention. A model learns the average convention, so even a perfect one would disagree "
         "with many ratings.",
-        "The runs are lines on OpenStreetMap. Run areas get no prediction, and neither do the runs dropped in cleaning"
-        f"{dropped}. One of these is enough to drop a run: {reasons}. Section 2 counts them.",
+        "The runs are lines and areas on OpenStreetMap, and the models rate both. The figures of run areas describe their ground "
+        "and one way down, which need not be the way they are skied; where no way down was found, figures are missing. A run "
+        "that is mapped and rated both ways counts twice in the training and in the results. The 3D page shows ratings and "
+        "predictions of lines only.",
+        f"Runs dropped in cleaning{dropped} get no prediction. One of these is enough to drop a run: {reasons}. Section 2 counts "
+        "them.",
         "Predictions for unrated and freeride runs are extrapolation: there is no rating to check them against, and those runs "
         "can differ from the rated ones; section 13 says how much.",
         "The local-context predictors use the terrain, but never the ratings, of all runs of a group, including those held out "

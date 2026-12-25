@@ -1080,9 +1080,10 @@ STEPS: tuple[Step, ...] = (
                 "fails because of a mistake in the settings stops the script before the results are written.",),
         review=("model/difficulty_model_errors.csv", "model/difficulty_model_errors.html"),
         more=(
-            ("Kinds of runs", "Are the models as good on every kind of run? The test runs are split up by country, length, "
-             "quality of the heights, size of their group, flags of the cleaning and more, and by resort. A kind needs at "
-             "least {model_config.MIN_SEGMENT_RUNS} test runs to get figures, and a single resort "
+            ("Kinds of runs", "Are the models as good on every kind of run? The test runs are split up by whether they are "
+             "mapped as a line or as an area, by country, length, quality of the heights, size of their group, flags of the "
+             "cleaning and more, and by resort. A run that is mapped and rated both ways counts twice, once as each. A kind "
+             "needs at least {model_config.MIN_SEGMENT_RUNS} test runs to get figures, and a single resort "
              "{model_config.MIN_RESORT_RUNS}. The fewer runs there are, the rougher the figures, so only large gaps say "
              "something. The bias is the mean of the score less the rating: above zero, the model finds these runs harder than "
              "they are rated. Usually every run counts the same. One line lets every group count the same instead, which shows "
@@ -1129,8 +1130,10 @@ STEPS: tuple[Step, ...] = (
              "same kind. No setting is chosen again. Beside each of these results the file has that of the frozen candidate on "
              "the same runs (`fit` is `frozen`), from its saved predictions. If the two are close, doubtful runs did not "
              "decide the result. In the check with all ratings of OSM as classes the scale is longer, so its figures cannot be "
-             "compared with the others. The last check fits on test runs as well, which is why it comes after their "
-             "predictions were saved. A predictor that is the same for all runs of a part is left out of the fit."),
+             "compared with the others. Each candidate is also fitted again on the run lines only and tested on lines, because "
+             "the run areas could spoil what the models learn about lines; if they did, that fit gives the better results. The "
+             "last check fits on test runs as well, which is why it comes after their predictions were saved. A predictor that "
+             "is the same for all runs of a part is left out of the fit."),
             ("Ratings that share a class", "The class easy holds `novice` and `easy`, and expert holds `expert` and `extreme`. "
              "Does the model see a difference that it was never told of? The AUC says how often the score is higher for the "
              "harder one of two such runs. One half is chance. Well above it, the class does hide a difference."),
@@ -1282,10 +1285,14 @@ STEPS: tuple[Step, ...] = (
             ("What is not in the data", "Snow, grooming on the day, moguls, ice and crowds. The prediction is about the "
              "terrain. Tags for glades and grooming come from mappers, and a run without such a tag may still be gladed or "
              "groomed."),
-            ("Runs that get no prediction", "Runs that are mapped only as an area get none, because the models rate lines. "
-             "Neither do runs that the cleaning dropped: those without heights for all or part of their length or with too few "
-             "measured points, out of use, with heights from different zero levels, too steep to be true, mapped twice, or with "
-             "a rating that nobody knows. The page about the cleaning counts them."),
+            ("Run areas", "Run areas are rated too, by the same models as run lines. Their figures describe their ground and one "
+             "way down, which need not be the way they are skied, and where no way down was found the figures about it are "
+             "missing. A run that is mapped and rated both ways counts twice, in the training and in the results. The 3D page "
+             "shows ratings and predictions of lines only."),
+            ("Runs that get no prediction", "Those that the cleaning dropped: runs without heights for all or part of their "
+             "length or with too few measured points, out of use, with heights from different zero levels, too steep to be "
+             "true, drawn twice as a line, or with a rating that nobody knows, and run areas on level ground, which have no way "
+             "down. The page about the cleaning counts them."),
             ("Figures of the development", "They are slightly too good. The predictors were chosen on all development runs, "
              "and the last choice between settings and between candidates was made on the folds that also give their scores. "
              "Only the results on the test runs say how good a model is."),
@@ -1932,7 +1939,8 @@ WORDS: dict[str, str] = {
     "notes_from_code": "From today's code, because there is no record.",
     "kinds_title": "The kinds of runs",
     "kinds_note": "The results of each are in `segments.csv` and on the dashboard. Where a kind is a yes or no, both sides get "
-                  "figures.",
+                  "figures. `mapped_as` tells run lines, run areas that share their ground with a run line (area on a line) "
+                  "and all other run areas (area without a line) apart.",
     "checks_title": "The runs on which the candidates are fitted again",
     "shares_title": "The shares",
     "shares_note": "y is the official class and h the most probable class of the model, both as numbers: {classes}.",
@@ -2242,8 +2250,8 @@ CHECKED: dict[str, str] = {
     "ordinal_models.py": "554738ca1b06ea94787816ecf6cbe43b",
     "train_models.py": "82d705f3b448680a85fab832b2247ed3",
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
-    "evaluate_models.py": "858bbed69828119943b42c30bcc99f52",
-    "model_dashboard.py": "fdef32466086a16ae7797445e30d7512",
+    "evaluate_models.py": "3a18f5cc1dda523bbcb9d0fc50504384",
+    "model_dashboard.py": "0647096ede5e52b7fa995ed811bfcfa9",
     "resort_viewer.py": "4149ccb8be72b7125c92eb9b4560839c",
     "resort_shapes.py": "97efd5ff8e7850a483c9eeca858d1ddc",
     "resort_page.py": "f1cf2f6f154f9f285de633e77b237bbe",

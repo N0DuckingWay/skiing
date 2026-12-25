@@ -254,7 +254,7 @@ def make_manifests(frame: pd.DataFrame) -> dict[str, dict]:
     largest = {name: runs["group_id"].value_counts().head(cd.LARGEST_GROUPS) for name, runs in model.groupby("split")}
     splits = {
         "seeds": {"test": mc.SEED} | dict(zip(folds, mc.CV_SEEDS)),
-        "fold_sizes": {"test": [int(size["test"]), *[int((len(model) - size["test"]) // 4)] * 4]}
+        "fold_sizes": {"test": [int(size["test"]), *map(len, np.array_split(np.arange(len(model) - size["test"]), 4))]}
                       | {name: fold.value_counts().sort_index().tolist() for name, fold in folds.items()},
         "class_shares": {name: shares(runs["y"]) for name, runs in model.groupby("split")}
                         | {name: [shares(y) for _, y in dev["y"].groupby(fold)] for name, fold in folds.items()},

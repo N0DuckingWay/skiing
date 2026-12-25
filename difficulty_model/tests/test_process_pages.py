@@ -1407,6 +1407,13 @@ def test_analyses_page_names_every_kind_of_run_and_every_refit(quick_model_dir):
     assert {*md.CHECKS, *pd.read_csv(folder / "sensitivity.csv")["check"], "leave_band_out"} <= names
 
 
+def test_the_pages_say_that_run_areas_are_rated_too():
+    words = {key: words_of(pp.step_html(STEP[key], {})) for key in ("analyses", "limits")}
+    assert "mapped as a line or as an area" in words["analyses"] and "mapped_as" in words["analyses"]
+    assert "fitted again on the run lines only" in words["analyses"]
+    assert "models rate lines" not in words["limits"] and "Run areas are rated too" in words["limits"]
+
+
 def test_worked_example_is_this_runs(quick_model_dir):
     stored = json.loads((quick_model_dir / "model" / "quick" / "metrics.json").read_text())["overall"]["out"]
     text = text_of(process(quick_model_dir), "match")

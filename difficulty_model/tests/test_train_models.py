@@ -549,6 +549,23 @@ def test_a_block_joins_when_it_helps_by_more_than_one_se(dev, monkeypatch, block
     assert t.loc[block, "joins"] == joins and not t["joins"].drop(block).any()
 
 
+@pytest.mark.parametrize("family", ["B0", "B1", "B2", "F1", "F2", "F3", "F4", "F5", "F6"])
+def test_every_family_rates_run_areas_without_a_way_down(dev, family):
+    """An area whose way down gets stuck lacks the predictors of the path (PATH_PREDICTORS). Every family is fitted on such runs
+    and gives those it has not seen a rating."""
+    stuck = dev[list(mc.PATH_PREDICTORS)].isna().all(axis=1)
+    assert (dev.loc[stuck, "is_area"] == 1).all()
+    assert dev.loc[stuck, "cv_fold_r1"].nunique() > 1           # so some are among the runs of every fit
+    entry = va.spec_entry(dev, ["slope_p90_deg", "is_area", *mc.PATH_PREDICTORS])
+    # The three steepest stretches say nearly the same, so the selection would never give them all to a linear model.
+    short = va.spec_entry(dev, ["slope_p90_deg", "is_area", "sinuosity", "ascent_share", "len_over_30_m"])
+    model = om.build_model(family, FEW_TREES if family in ("F4", "F5") else {},
+                           {"linear": short, "linear_full": short, "tree": entry})
+    proba, rows = tm.cv_predict(model, dev, dev["y"], dev["group_id"], dev["cv_fold_r1"])
+    assert all(row["rps"] > 0 for row in rows)                  # missing for a fit that failed
+    assert np.isfinite(proba[stuck]).all() and proba[stuck].sum(axis=1) == pytest.approx(1)
+
+
 def test_joining_blocks_go_through_the_linear_rules_again(dev):
     spec, funnel = va.selection_funnel(dev, dev["y"], ["slope_p90_deg", "length_m"], {"slope_p90_deg", "length_m"},
                                        mc.EXPECTED_SIGN)
@@ -873,6 +890,19 @@ def test_selection_log_covers_every_stage(chosen):
     assert last.loc[last["decision"] == "kept", "variable"].tolist() == spec["linear"]["columns"]
     assert last.loc[last["decision"] == "dropped", "reason"].str.contains(r"\(RPS \d\.\d{4} -> \d\.\d{4}\)$").all()
     assert "spline" not in set(log["stage"])                        # a quick run tries no curve
+
+
+def test_selection_log_says_what_became_of_is_area(chosen):
+    """Whether a run is mapped as an area joins only when it helps, and the reason must be on record either way."""
+    spec, tables = chosen
+    block = tables["block_ablation"].set_index("block").loc["J"]
+    [row] = tables["selection_log"].query("variable == 'is_area' and stage == 'block join'").to_dict("records")
+    assert (row["list"], row["decision"]) == ("both", "kept" if block["joins"] else "dropped")
+    assert row["reason"].startswith("block join: ") and f"{abs(block['diff']):.4f}" in row["reason"]
+    if not block["joins"]:
+        assert not any("is_area" in entry["columns"] for entry in spec.values())
+        story = tables["variable_analysis"].set_index("variable").loc["is_area"]
+        assert (story[[f"decision_{name}" for name in spec]] == "dropped").all() and story["block"] == "J"
 
 
 def test_build_feature_spec_takes_in_a_block_that_helps():

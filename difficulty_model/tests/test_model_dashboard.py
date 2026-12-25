@@ -409,10 +409,12 @@ def test_results_of_other_candidates_are_named_in_one_sentence(art):
 # ---------------------------------------------------------------- links between the pages
 
 def test_errors_link_into_the_3d_page(quick_model_dir):
+    """The 3D page shows ratings and predictions of run lines only, so a run area has no link."""
     html = visible(page(quick_model_dir))
-    keys = pd.read_csv(quick_model_dir / "model" / "quick" / "difficulty_model_errors.csv", dtype=str)["osm_key"]
-    assert md.viewer_link("w12") == "difficulty_model_resorts.html#run=w12"
-    assert len(keys) and all(f'href="{md.viewer_link(key)}"' in html for key in keys[:10])
+    errors = pd.read_csv(quick_model_dir / "model" / "quick" / "difficulty_model_errors.csv", dtype=str).head(md.TOP_MISSES)
+    assert md.viewer_link("w12") == "difficulty_model_resorts.html#run=w12" and set(errors["mapped_as"]) == {"line", "area"}
+    for key, kind in zip(errors["osm_key"], errors["mapped_as"]):
+        assert (f'href="{md.viewer_link(key)}"' in html) == (kind == "line")
 
 
 def test_links_between_the_pages_lead_somewhere(quick_model_dir):
@@ -617,7 +619,8 @@ def keys_of(content, way=()):
 @pytest.mark.parametrize("name, place, said", [
     ("metrics.json", ("overall", "in", "B1", "gross_error"), "overall.in.B1.gross_error"),
     ("metrics.json", ("group_bias",), "group_bias"), ("segments.csv", "bias", "bias"),
-    ("sensitivity.csv", "constant_predictors", "constant_predictors"), ("difficulty_model_errors.csv", "map_link", "map_link")])
+    ("sensitivity.csv", "constant_predictors", "constant_predictors"), ("difficulty_model_errors.csv", "map_link", "map_link"),
+    ("difficulty_model_errors.csv", "mapped_as", "mapped_as")])
 def test_results_of_an_older_evaluation_leave_a_gap_and_no_error(built, capsys, name, place, said):
     data_dir, path = built
     file = path.with_name(name)
@@ -1306,6 +1309,19 @@ def test_class_shares_cover_every_split_and_fold(art):
     assert column(shares, "Easy")[1]["sort"] == art["cleaning"]["splits"]["class_shares"]["test"]["easy"]
 
 
+def test_the_table_of_the_folds_says_which_runs_its_first_line_leaves_out(art):
+    """A group without a run line to model is in no fold of the draw of the test set."""
+    folds = table(section(art, "data"), "Seeds and fold sizes")
+    assert "a group without one is in none of its folds" in folds["how"] and folds["note"] == ""
+    splits = copy.deepcopy(art["cleaning"]["splits"])
+    splits["fold_sizes"]["test"][2] -= 17
+    folds = table(section(changed(art, "cleaning", splits=splits), "data"), "Seeds and fold sizes")
+    total = sum(splits["rows_by_split"].values())
+    assert folds["note"] == (f"The first line adds up to {total - 17:,} of the {total:,} runs. The other 17 are in groups "
+                             "without a run line to model, and all of them are for development.")
+    assert sum(cell["sort"] for cell in folds["rows"][0]["cells"][2:]) == total - 17
+
+
 def test_groups_on_the_map_are_those_of_the_modelled_runs(art):
     where = figure(section(art, "data"), "Where")
     modelled = art["model_data"][art["model_data"]["status"] == "model"]
@@ -1643,6 +1659,21 @@ def test_the_summary_answers_with_one_sentence_per_candidate(art):
                 f"{row['harder']:.0%} a harder one and {row['easier']:.0%} an easier one.") in html
 
 
+def test_the_summary_says_how_many_runs_are_areas(art):
+    counts = {"dev": {"line": 18_000, "area": 1_234}, "test": {"line": 5_000, "area": 321}, "test_in": {"line": 3_000, "area": 45}}
+    splits = art["cleaning"]["splits"] | {"rows_by_mapped_as": counts}
+    full = changed(art, "cleaning", splits=splits) | {"quick": False}
+    intro = section(full, "summary")["intro"]
+    assert ("Run areas are 1,234 of the 19,234 development runs, 321 of the 5,321 out-of-resort test runs and 45 of the 3,045 "
+            "in-resort test runs.") in intro
+    assert "lines and areas together" in intro and "section 11" in intro and "full split" not in intro
+    assert "full split" in section(full | {"quick": True}, "summary")["intro"]          # a quick run uses other runs
+    own = art["cleaning"]["splits"]["rows_by_mapped_as"]["test"]
+    assert f"{own['area']:,} of the {own['line'] + own['area']:,} out-of-resort test runs" in section(art, "summary")["intro"]
+    for unknown in (art | {"cleaning": None}, changed(art, "cleaning", splits={})):
+        assert "Run areas" not in section(unknown, "summary")["intro"]
+
+
 def test_shares_of_development_runs_are_called_optimistic(art):
     assert ("Development runs, predicted by models that did not see their resort (out-of-fold). Slightly optimistic; only the "
             "test results are quoted as performance.") in shown(art, "development")
@@ -1764,6 +1795,7 @@ def test_bands_describe_the_development_runs_only(art):
     assert found[3]["sort"] == len(own) and found[4]["sort"] == pytest.approx(own.mean())
     drawn = figure(bands, "Steepness bands by rating")
     assert len(drawn.data) == 2 * len(mc.CLASS_NAMES) and "development runs" in drawn.layout.meta["how"]
+    assert "for a run area of its ground and of its way down" in bands["intro"] and "run's length" not in prose(art)
     hidden = art["model_data"].assign(y=art["model_data"]["y"].where(art["model_data"]["split"] == "dev", 0))
     assert figure(section(art | {"model_data": hidden}, "bands"), "Steepness bands by rating").to_json() == drawn.to_json()
 
@@ -2159,6 +2191,34 @@ def test_segment_heatmap_has_a_row_per_kind_of_run(art, test_set):
     assert "score less rating" in numbers["how"] + numbers["note"]
 
 
+def test_every_kind_of_run_and_every_check_has_its_name(art):
+    assert set(art["segments"]["segment"]) - {"all runs", "resort"} == set(md.SEGMENT_NAMES)
+    assert set(art["sensitivity"]["check"]) - {"leave_band_out"} == set(md.CHECKS)
+    refits = table(section(art, "stability"), "Refits, RPS")
+    assert list(dict.fromkeys(texts(refits, "Runs"))) == ["As frozen, all runs", *md.CHECKS.values()]
+
+
+@pytest.mark.parametrize("test_set", ["out", "in"])
+def test_the_kinds_of_run_start_with_lines_and_areas(art, test_set):
+    stability = section(art, "stability")
+    first = ["every run counts the same", "every group counts the same", "Mapped as: line", "Mapped as: area on a line",
+             "Mapped as: area without a line"]
+    assert list(dict.fromkeys(texts(table(stability, "Results by kind of run", test_set), "Kind of run")))[:5] == first
+    heat = figure(stability, "RPS by kind of run", test_set)
+    assert list(next(trace for trace in heat.data if trace.type == "heatmap").y)[:5] == first
+    assert "count as two runs" in step(stability, "Are the models equally good everywhere?")["text"]
+
+
+def test_the_refit_on_lines_says_what_it_is_about(art):
+    refits = table(section(art, "stability"), "Refits, RPS")
+    own = [row["cells"] for row in refits["rows"] if row["cells"][0]["sort"] == "lines_only"]
+    assert len(own) == 2 * len(CANDIDATES) and f"For \"{md.CHECKS['lines_only']}\"" in refits["note"]
+    lines = art["test_predictions"].merge(art["model_data"][["osm_key", "is_area"]], on="osm_key").query("is_area == 0")
+    for at, test_set in ((4, "out"), (6, "in")):
+        n = ((lines["test_set"] == test_set) & (lines["model"] == "B0")).sum()
+        assert {row[at]["sort"] for row in own} == {n}
+
+
 def test_resorts_are_drawn_once_some_have_enough_runs(art):
     empty = shown(art, "stability")
     assert f"No resort has {mc.MIN_RESORT_RUNS} test runs" in empty
@@ -2395,9 +2455,11 @@ def test_largest_misses_link_to_the_map(art):
     links = column(misses, "On the map")
     assert [c["href"] for c in column(misses, "Run")] == stored["osm_link"].head(50).tolist()
     assert all(cell["links"][0]["href"] == url for cell, url in zip(links, stored["map_link"]))
-    assert [cell["links"][1:] for cell in links] == [[{"text": "3D", "href": md.viewer_link(key)}]
-                                                     for key in stored["osm_key"].head(50)]
-    assert '"3D" opens it in the 3D page' in misses["how"]
+    kinds = stored["mapped_as"].head(50).tolist()
+    assert texts(misses, "Mapped as") == kinds and set(kinds) == {"line", "area"}
+    assert [cell["links"][1:] for cell in links] == [[{"text": "3D", "href": md.viewer_link(key)}] if kind == "line" else []
+                                                     for key, kind in zip(stored["osm_key"], kinds)]
+    assert '"3D" opens it in the 3D page' in misses["how"] and "A run area has no such link" in misses["how"]
     several = stored["member_links"].head(50).str.split().str.len().fillna(0)
     assert [len(c.get("links", [])) for c in column(misses, "Merged from")] == several.astype(int).tolist()
     assert "difficulty_model_errors.csv" in shown(art, "errors")
@@ -2497,6 +2559,13 @@ def test_provenance_names_what_the_results_rest_on(art):
                   "ratings of the development runs"):
         assert words in html.lower()
     assert "None" not in shown(changed(art, "candidates", git_commit=None), "provenance")
+
+
+def test_the_page_says_that_run_areas_are_rated_too(art):
+    points = step(section(art, "provenance"), "What the numbers do not show")["points"]
+    [point] = [text for text in points if "Run areas" in text or "run areas" in text]
+    assert "counts twice" in point and "one way down" in point and "dropped" not in point
+    assert not re.search("areas (get|have) no prediction|rate lines only", prose(art))
 
 
 def test_the_limits_name_every_reason_to_drop_a_run(art):

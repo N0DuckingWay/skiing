@@ -5,6 +5,7 @@
 
 import json
 import logging
+import re
 import shutil
 import sys
 import warnings
@@ -516,8 +517,8 @@ def test_segment_table_measures_each_value_on_its_own_runs(rated):
 def test_run_segments_name_every_kind_of_run(model_frame):
     runs = model_frame[model_frame["split"] == "test"]
     found = ev.run_segments(runs, model_frame["group_id"].value_counts())
-    assert set(found) == {"country", "longitude_band", "dem_class", "in_resort", "group_size", "length_band", "gladed",
-                          "grooming_tagged", "ctx_missing", *cd.FLAGS}
+    assert set(found) == {"mapped_as", "country", "longitude_band", "dem_class", "in_resort", "group_size", "length_band",
+                          "gladed", "grooming_tagged", "ctx_missing", *cd.FLAGS}
     assert {"very_short", "flat", "label_conflict"} <= set(found)
     assert all(values.index.equals(runs.index) and values.notna().all() for values in found.values())
     for name, column in (("gladed", "gladed"), ("ctx_missing", "ctx_missing"), ("very_short", "very_short")):
@@ -526,11 +527,33 @@ def test_run_segments_name_every_kind_of_run(model_frame):
     assert ((found["grooming_tagged"] == "no") == (runs["grooming_cat"] == "untagged")).all()
 
 
+def test_segments_tell_lines_and_the_two_kinds_of_areas_apart(model_frame):
+    runs = model_frame.assign(is_area=[0, 1, 1] + [0] * (len(model_frame) - 3),
+                              area_on_line=[0, 1, 0] + [0] * (len(model_frame) - 3))
+    kind = ev.run_segments(runs, runs["group_id"].value_counts())["mapped_as"]
+    assert kind[:4].tolist() == ["line", "area on a line", "area without a line", "line"]
+
+
+def test_results_of_lines_and_areas_come_right_after_those_of_all_runs(rated, model_frame):
+    """In this order whatever comes first in the data, and without figures for a kind with too few runs, as for all others."""
+    df, proba = rated
+    df = df.sort_values("is_area", ascending=False, kind="stable")
+    t = ev.all_segments(df, {"m": proba}, model_frame["group_id"].value_counts())
+    assert t["segment"][:6].tolist() == ["all runs"] * 2 + ["mapped_as"] * 3 + ["country"]
+    rows = t[t["segment"] == "mapped_as"].set_index("value")
+    on_line = df["area_on_line"] == 1
+    assert rows["n"].to_dict() == {"line": (df["is_area"] == 0).sum(), "area on a line": on_line.sum(),
+                                   "area without a line": ((df["is_area"] == 1) & ~on_line).sum()}
+    assert rows.index.tolist() == ["line", "area on a line", "area without a line"]
+    assert (rows["accuracy"].notna() == (rows["n"] >= mc.MIN_SEGMENT_RUNS)).all() and rows["n"].min() < mc.MIN_SEGMENT_RUNS
+
+
 def test_run_segments_count_all_runs_of_a_group():
     """Not only those of the test set, and also where grp_n_runs is missing because the group is small."""
     runs = pd.DataFrame({"group_id": ["a", "b", "c", "d", "e"], "country": "US", "resort": None, "grooming_cat": "classic",
                          "lon": [-115.1, -115, -102, -82, -70], "dem_res_m": [0.91, 1.5, 5, 7, 30],
-                         "length_m": [99.9, 100, 999, 1000, 2000], "gladed": 0, "ctx_missing": 0, **dict.fromkeys(cd.FLAGS, 0)})
+                         "length_m": [99.9, 100, 999, 1000, 2000], "is_area": 0, "area_on_line": 0, "gladed": 0,
+                         "ctx_missing": 0, **dict.fromkeys(cd.FLAGS, 0)})
     sizes = pd.Series({"e": 900, "d": 57, "c": 56, "b": 12, "a": 11})
     found = {name: values.tolist() for name, values in ev.run_segments(runs, sizes).items()}
     assert found["group_size"] == ["under 12 runs", "12-56 runs", "12-56 runs", "over 56 runs", "over 56 runs"]
@@ -609,6 +632,24 @@ def test_error_rows_link_every_way_a_run_was_merged_from(rated):
     row = ev.error_rows(df.loc[[i]], np.array([[0, 0, 0, 1.0]]), top=1)[0]
     ways = [key[1:] for key in df["merged_ids"][i].split(";")]
     assert row["member_links"].split() == [f"https://www.openstreetmap.org/way/{way}" for way in ways]
+
+
+def test_error_rows_say_how_a_run_is_mapped(rated):
+    """A run area can be a relation, and one merged from ways and relations. Each link must lead to the right kind of page."""
+    df, proba = rated
+    kinds = dict(zip(df["osm_key"], df["mapped_as"]))
+    rows = ev.error_rows(df, proba)
+    assert [row["mapped_as"] for row in rows] == [kinds[row["osm_key"]] for row in rows]
+    area = df[df["is_area"] == 1].iloc[[0]].assign(osm_key="r12", merged_ids="r12;w7")
+    [row] = ev.error_rows(area, np.array([[0, 0, 0, 1.0]]))
+    assert (row["mapped_as"], row["osm_link"]) == ("area", "https://www.openstreetmap.org/relation/12")
+    assert row["member_links"].split() == ["https://www.openstreetmap.org/relation/12", "https://www.openstreetmap.org/way/7"]
+
+
+def test_error_page_shows_how_a_run_is_mapped():
+    head, body = ev.ERRORS_HTML.split("<tbody", 1)
+    assert "<th>Mapped as</th>" in head and "esc(r.mapped_as)" in body
+    assert len(re.findall("<th[ >]", head)) == len(re.findall(r"<td>|\$\{number\(", body))          # a cell for each heading
 
 
 def test_error_page_keeps_names_from_breaking_it(tmp_path):
@@ -876,7 +917,15 @@ def test_a_decision_tree_as_candidate_gets_its_figures(model_frame):
 REFIT = [{"slot": 1, "family": "F1", "params": {}, "n_trees": None, "temperature": None, "reason": "test"},
          {"slot": 2, "family": "F4", "params": {"max_depth": 2}, "n_trees": 6, "temperature": 2.5, "reason": "test"},
          {"slot": 3, "family": "F5", "params": {"max_depth": 2}, "n_trees": [3, 9, 5], "temperature": 2.5, "reason": "test"}]
-CHECKS = {"fine_dem_only", "no_label_conflict", "no_short_flat", "min_length_100", "six_level", "leave_band_out"}   # the refits
+CHECKS = ["lines_only", "fine_dem_only", "no_label_conflict", "no_short_flat", "min_length_100", "six_level",
+          "leave_band_out"]                     # the refits, in the order in which they are fitted
+AREA_SPEC = {name: entry | {"columns": [*entry["columns"], "is_area"]} for name, entry in REAL_SPEC.items()}    # with block J
+
+
+def fits_of(fits, check, band=0):
+    """What was fitted for a check: one entry of fits per candidate. leave_band_out has them for every band."""
+    start = len(REFIT) * (CHECKS.index(check) + band)
+    return fits[start:start + len(REFIT)]
 
 
 @pytest.fixture(scope="module")
@@ -890,7 +939,7 @@ def sensitivity_run(model_frame):
     fit_model = om.fit_model
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(om, "fit_model", lambda model, X, y, groups: fits.append((model, X, y)) or fit_model(model, X, y, groups))
-        table = ev.sensitivity({"candidates": REFIT}, frame, REAL_SPEC, stored, jobs=1)
+        table = ev.sensitivity({"candidates": REFIT}, frame, AREA_SPEC, stored, jobs=1)
     return table, fits, frame, stored
 
 
@@ -904,7 +953,7 @@ def refitted(sensitivity_run):
 def test_sensitivity_sets_the_frozen_candidate_beside_every_refit(sensitivity_run):
     """On the very same runs, from the stored predictions: nothing is fitted for it."""
     table, fits, frame, stored = sensitivity_run
-    assert set(table["fit"]) == {"frozen", "refit"} and len(fits) == 3 * (5 + 4)
+    assert set(table["fit"]) == {"frozen", "refit"} and len(fits) == 3 * (6 + 4)
     same = ["check", "test_set", "left_out", "model", "family", "n_test"]
     frozen, refits = (table[table["fit"] == fit].sort_values(same, ignore_index=True) for fit in ("frozen", "refit"))
     assert frozen[same].equals(refits[same]) and not frozen.duplicated(same).any()
@@ -913,7 +962,9 @@ def test_sensitivity_sets_the_frozen_candidate_beside_every_refit(sensitivity_ru
 
     rated = frame[frame["status"] == "model"]
     band = pd.cut(rated["lon"], [-181, -115, -102, -82, 181], right=False, labels=list(mc.SEGMENT_BANDS["longitude_band"]))
-    measured = {("fine_dem_only", "out", ""): (rated["test_set"] == "out") & (rated["dem_coarse"] == 0),
+    measured = {("lines_only", "out", ""): (rated["test_set"] == "out") & (rated["mapped_as"] == "line"),
+                ("lines_only", "in", ""): (rated["test_set"] == "in") & (rated["mapped_as"] == "line"),
+                ("fine_dem_only", "out", ""): (rated["test_set"] == "out") & (rated["dem_coarse"] == 0),
                 ("min_length_100", "in", ""): (rated["test_set"] == "in") & (rated["length_m"] >= 100),
                 ("six_level", "out", ""): rated["test_set"] == "out",
                 ("leave_band_out", "pooled", band.cat.categories[1]): band == band.cat.categories[1]}
@@ -930,12 +981,12 @@ def test_sensitivity_has_a_row_per_refit_and_test_set(refitted):
     table, fits, _ = refitted
     assert list(table) == ["check", "fit", "test_set", "left_out", "model", "family", "n_train", "n_test", *mm.HEADLINE_METRICS,
                            "constant_predictors", "note"]
-    assert set(table["check"]) == CHECKS and len(fits) == 3 * (5 + 4)
+    assert table["check"].drop_duplicates().tolist() == CHECKS and len(fits) == 3 * (6 + 4)
     bands = table[table["check"] == "leave_band_out"]
     assert (bands["test_set"] == "pooled").all() and len(bands) == 3 * 4
     assert set(bands["left_out"]) == set(mc.SEGMENT_BANDS["longitude_band"])
     others = table[table["check"] != "leave_band_out"]
-    assert len(others) == 3 * 5 * 2
+    assert len(others) == 3 * 6 * 2
     assert all(sorted(sets) == ["in", "out"] for _, sets in others.groupby(["check", "model"])["test_set"])
     assert table.groupby("model")["family"].first().to_dict() == {"candidate_1": "F1", "candidate_2": "F4", "candidate_3": "F5"}
     assert (table["note"] == "").all() and table[list(mm.HEADLINE_METRICS)].notna().all().all()
@@ -943,33 +994,35 @@ def test_sensitivity_has_a_row_per_refit_and_test_set(refitted):
 
 def test_sensitivity_uses_only_the_runs_that_qualify(refitted):
     table, fits, frame = refitted
-    qualifies = {"fine_dem_only": frame["dem_coarse"] == 0, "no_label_conflict": frame["label_conflict"] == 0,
+    qualifies = {"lines_only": frame["mapped_as"] == "line", "fine_dem_only": frame["dem_coarse"] == 0,
+                 "no_label_conflict": frame["label_conflict"] == 0,
                  "no_short_flat": (frame["very_short"] == 0) & (frame["flat"] == 0), "min_length_100": frame["length_m"] >= 100,
                  "six_level": frame["length_m"] > 0}
-    for i, (check, good) in enumerate(qualifies.items()):
+    for check, good in qualifies.items():
         rows = table[(table["check"] == check) & (table["model"] == "candidate_2")].set_index("test_set")
         assert rows["n_test"].to_dict() == {name: ((frame["test_set"] == name) & good).sum() for name in ("out", "in")}
         dev = frame.loc[(frame["split"] == "dev") & good, "osm_key"].tolist()
-        assert all(runs["osm_key"].tolist() == dev for _, runs, _ in fits[3 * i:3 * i + 3])         # no test run is fitted on
+        assert all(runs["osm_key"].tolist() == dev for _, runs, _ in fits_of(fits, check))          # no test run is fitted on
         assert (rows["n_train"] == len(dev)).all() and (check == "six_level") == (len(dev) == 419)
     band = pd.cut(frame["lon"], [-181, -115, -102, -82, 181], right=False, labels=list(mc.SEGMENT_BANDS["longitude_band"]))
     model = frame["status"] == "model"
     for j, name in enumerate(mc.SEGMENT_BANDS["longitude_band"]):
         row = table[(table["left_out"] == name) & (table["model"] == "candidate_1")].iloc[0]
         assert row["n_test"] == (model & (band == name)).sum() and row["n_train"] == (model & (band != name)).sum()
-        assert set(fits[15 + 3 * j][1]["osm_key"]) == set(frame.loc[model & (band != name), "osm_key"])
+        assert set(fits_of(fits, "leave_band_out", j)[0][1]["osm_key"]) == set(frame.loc[model & (band != name), "osm_key"])
 
 
 def test_sensitivity_keeps_the_frozen_configuration(refitted):
     table, fits, frame = refitted
-    normal, six = [model for model, _, _ in fits[:3]], [model for model, _, _ in fits[12:15]]
+    normal, six = ([model for model, _, _ in fits_of(fits, check)] for check in ("fine_dem_only", "six_level"))
     assert normal[1][-1].n_trees_fixed == 6 and normal[1][-1].estimator_.max_depth == 2
     assert normal[2][-1].n_trees_fixed == [3, 9, 5] and six[1][-1].n_trees_fixed == 6
     assert six[2][-1].n_trees_fixed == 5 and len(six[2][-1].estimator_.estimators_) == 5       # the middle one of 3, 9 and 5
-    assert all(set(y) == {0, 1, 2, 3} for _, _, y in fits[:3]) and all(set(y) == {0, 1, 2, 3, 4, 5} for _, _, y in fits[12:15])
+    assert all(set(y) == {0, 1, 2, 3} for _, _, y in fits_of(fits, "fine_dem_only"))
+    assert all(set(y) == {0, 1, 2, 3, 4, 5} for _, _, y in fits_of(fits, "six_level"))
     test = frame[(frame["test_set"] == "out") & (frame["length_m"] >= 100)]
     row = table.query("check == 'min_length_100' and test_set == 'out' and model == 'candidate_2'").iloc[0]
-    proba = fits[3 * 3 + 1][0].predict_proba(test)
+    proba = fits_of(fits, "min_length_100")[1][0].predict_proba(test)
     expected = mm.headline_metrics(test["y"].to_numpy(int), tm.with_temperature(proba, 2.5))
     assert row["rps"] == pytest.approx(expected["rps"]) and row["rps"] != pytest.approx(mm.rps(test["y"].to_numpy(int), proba))
     # Six levels: measured on six, without a temperature.
@@ -979,12 +1032,14 @@ def test_sensitivity_keeps_the_frozen_configuration(refitted):
 
 
 def test_sensitivity_leaves_out_a_predictor_that_became_constant(refitted):
-    """With fine heights only, dem_coarse is 0 for every run. An ordered logit can't be fitted with such a column."""
+    """With fine heights only, dem_coarse is 0 for every run, and among lines is_area is. An ordered logit can't be fitted with
+    such a column."""
     table, fits, _ = refitted
-    fine = table["check"] == "fine_dem_only"
-    assert (table.loc[fine, "constant_predictors"] == "dem_coarse").all()
-    assert (table.loc[~fine, "constant_predictors"] == "").all()
-    assert "dem_coarse" not in tm.needed_columns(fits[0][0]) and "dem_coarse" in tm.needed_columns(fits[3][0])
+    lost = {"fine_dem_only": "dem_coarse", "lines_only": "is_area"}
+    assert (table["constant_predictors"] == table["check"].map(lost).fillna("")).all()
+    for check, column in lost.items():
+        assert all(column not in tm.needed_columns(model) for model, _, _ in fits_of(fits, check))
+        assert all(column in tm.needed_columns(model) for model, _, _ in fits_of(fits, "no_label_conflict"))
 
 
 @pytest.mark.filterwarnings("ignore:Maximum Likelihood optimization failed")
@@ -1056,7 +1111,7 @@ def test_quick_evaluation_writes_every_key_and_file(quick_model_dir):
     for name in OUTPUTS:
         assert (q / name).exists()
     sensitivity, segments = pd.read_csv(q / "sensitivity.csv"), pd.read_csv(q / "segments.csv")
-    assert set(sensitivity["check"]) == CHECKS and {"out", "in", "pooled"} == set(sensitivity["test_set"])
+    assert set(sensitivity["check"]) == set(CHECKS) and {"out", "in", "pooled"} == set(sensitivity["test_set"])
     # On the runs of a check the frozen candidate has the figures that its stored predictions give.
     runs = mc.read_table(quick_model_dir / "model" / tm.DATA_NAME).set_index("osm_key")
     test = mc.read_table(q / "test_predictions.csv").query("test_set == 'out' and model == 'candidate_2'")
@@ -1066,7 +1121,7 @@ def test_quick_evaluation_writes_every_key_and_file(quick_model_dir):
     assert row["n_test"] == len(test) and row["rps"] == pytest.approx(mm.rps(test["y"].to_numpy(int), test[PROBA].to_numpy()))
     assert {"out", "in"} == set(segments["test_set"]) and set(segments["model"]) == set(MODELS)
     # No resort has the 20 runs that the segment "resort" asks for: the largest has 19 stand-ins.
-    assert {"country", "all runs", "ctx_missing", *cd.FLAGS} <= set(segments["segment"])
+    assert {"mapped_as", "country", "all runs", "ctx_missing", *cd.FLAGS} <= set(segments["segment"])
     assert set(m["interpretation"]) == {"coefficients", "importance", "partial_dependence", "contributions"}
     assert set(m["interpretation"]["importance"]) == set(m["group_bias"]) == set(m["merge_check"]) == set(MODELS[:3])
     assert {"unit", "group_id", "n", "mean_residual"} == set(m["group_bias"]["candidate_1"]["rows"][0])
@@ -1094,6 +1149,8 @@ def test_quick_errors_cover_all_rated_runs_with_the_recommended_model(quick_mode
     runs = mc.read_table(q / "predictions_all_runs.csv").set_index("osm_key")
     recommended = json.loads((q / "candidates.json").read_text())["recommended"]
     own = runs.loc[errors["osm_key"]]
+    data = mc.read_table(quick_model_dir / "model" / tm.DATA_NAME).set_index("osm_key")
+    assert errors["mapped_as"].tolist() == data.loc[errors["osm_key"], "mapped_as"].tolist()
     assert len(errors) == mc.TOP_ERRORS and (own["status"] == "model").all()
     assert set(errors["prediction_type"]) == {"oof", "final"}
     assert errors["score"].tolist() == pytest.approx(own[f"candidate_{recommended}_score"].tolist(), abs=1e-3)
