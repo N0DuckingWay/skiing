@@ -66,6 +66,7 @@ from collections import Counter, OrderedDict
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 import geopandas as gpd
 import numpy as np
@@ -125,6 +126,15 @@ SLOPE_BAND_COLUMNS = (                                    # from slope_deg: the 
 ALONG_BAND_COLUMNS = [c.replace("slope", "along", 1) for c in SLOPE_BAND_COLUMNS]   # from along_deg: along the run
 BAND_COLUMNS = SLOPE_BAND_COLUMNS + ALONG_BAND_COLUMNS    # all sixteen, in output order
 BAND_TOLERANCE_PCT = 0.01   # self-check: shares may miss their sum or limit by this much (they are stored rounded)
+# Run areas: the grid over an area and the most downhill path through it.
+AREA_STEP_RANGE_M = (1.0, 5.0)    # narrowest and widest grid cell
+AREA_MIN_CELLS = 1000             # about how many cells a small area gets, until its cells are as narrow as allowed
+PATH_END_SHARE = 0.10             # share of the ground that counts as the top of an area, and as its bottom
+PATH_MIN_DROP_M = 0.1             # with less height between top and bottom the area is level and has no path
+PATH_STEP_RANGE_M = (2.0, 5.0)    # shortest and longest step of the path; in between it is as long as a grid cell
+PATH_PATIENCE_M = 50.0            # after so many metres without getting lower the path is caught in a dip or a hollow
+PATH_GAIN_M = 0.05                # a point must lie more than this under another to count as lower
+PATH_RISE_M = 1.0                 # rises along the outline under this height are passed; higher ones stop the path
 # Columns of way_elevation after layer, osm_key, kind, name and resort, in output order.
 ELEVATION_TABLE_COLUMNS = [
     "ele_start", "ele_end", "ele_min", "ele_max", "ele_mean", "drop_m", "ascent_m", "descent_m",
@@ -140,6 +150,10 @@ def rules() -> dict:
     return {
         "sample_kinds": sorted(SAMPLE_KINDS), "slope_half_m": SLOPE_HALF_M, "flat_deg": FLAT_DEG,
         "slope_band_edges": list(SLOPE_BAND_EDGES), "slope_over_deg": list(SLOPE_OVER_DEG),
+        "area_step_range_m": list(AREA_STEP_RANGE_M), "area_min_cells": AREA_MIN_CELLS,
+        "path_end_share": PATH_END_SHARE, "path_min_drop_m": PATH_MIN_DROP_M,
+        "path_step_range_m": list(PATH_STEP_RANGE_M), "path_patience_m": PATH_PATIENCE_M,
+        "path_gain_m": PATH_GAIN_M, "path_rise_m": PATH_RISE_M,
         "uphill_m": UPHILL_M, "lift_reversed_m": LIFT_REVERSED_M, "steep_pct": STEEP_PCT,
         "grade_window_m": GRADE_WINDOW_M, "hysteresis_m": HYSTERESIS_M, "ascent_step_m": ASCENT_STEP_M,
         "coarse_res_m": COARSE_RES_M, "fine_res_m": FINE_RES_M, "spacing_m": [MIN_SPACING_M, MAX_SPACING_M],
@@ -809,6 +823,277 @@ def measure_areas(ways: gpd.GeoDataFrame, dem: Dem) -> list[dict]:
         row.update(flags=";".join(flags) or None, n_samples=None, nodata_samples=None, spacing_m=None)
         rows.append(row)
     return rows
+
+
+# ---------------------------------------------------------------- run areas
+
+def area_step(area_m2: float) -> float:
+    """Width of the grid cells for a run area.
+
+    Args:
+        area_m2: Size of the area in square metres.
+
+    Returns:
+        The width in metres, within AREA_STEP_RANGE_M: the widest cell, or a narrower one
+        that gives a small area about AREA_MIN_CELLS cells.
+    """
+    return float(np.clip(math.sqrt(area_m2 / AREA_MIN_CELLS), *AREA_STEP_RANGE_M))
+
+
+def area_grid(poly: shapely.Geometry, step: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Lay a square grid over a polygon and weigh each cell by how much of it lies inside.
+
+    The grid's edges are multiples of step, so the same polygon always gets the same cells.
+
+    Args:
+        poly: A Polygon or MultiPolygon, holes allowed, in a CRS in metres.
+        step: Width of the cells in metres.
+
+    Returns:
+        (x, y, weight), one entry per cell that lies at least partly inside, row by row
+        from the north-west: the coordinates of its centre in the polygon's CRS, and the
+        square metres of it inside the polygon. The weights add up to the polygon's area.
+        The centre of a cell at the rim can lie just outside.
+    """
+    from exactextract import exact_extract
+    from exactextract.raster import NumPyRasterSource
+
+    minx, miny, maxx, maxy = poly.bounds
+    xmin, ymin = math.floor(minx / step) * step, math.floor(miny / step) * step
+    cols, rows = math.ceil(maxx / step) - math.floor(minx / step), math.ceil(maxy / step) - math.floor(miny / step)
+    ymax = ymin + rows * step
+    # The cells carry their own numbers, row 0 on top, so that the values read back say which cells were met.
+    ids = np.arange(rows * cols, dtype=np.int32).reshape(rows, cols)
+    source = NumPyRasterSource(ids, xmin, ymin, xmin + cols * step, ymax)
+    frame = gpd.GeoDataFrame(geometry=[poly], crs=EQUAL_AREA_CRS)    # exactextract needs a CRS but uses none here
+    found = exact_extract(source, frame, ["values", "coverage"], output="pandas").iloc[0]
+    row, col = np.divmod(found["values"], cols)
+    return xmin + (col + 0.5) * step, ymax - (row + 0.5) * step, found["coverage"] * step ** 2
+
+
+class Surface(NamedTuple):
+    """Heights and gradient of the ground on a square grid, read between the cells.
+
+    Attributes:
+        x0, y0: Centre of cell [0, 0], the one in the south-west corner of the grid, in metres.
+        step: Width of the cells in metres.
+        z: Height of each cell's centre in metres, NaN where unknown. Like gx and gy it is
+            indexed [row to the north, column to the east].
+        gx, gy: Gradient at each cell's centre, dz/dx and dz/dy: metres of height per
+            metre to the east and to the north, so it points uphill.
+    """
+    x0: float
+    y0: float
+    step: float
+    z: np.ndarray
+    gx: np.ndarray
+    gy: np.ndarray
+
+    @property
+    def path_step(self) -> float:
+        """Length of one step of a path over this ground, in metres: one cell, within PATH_STEP_RANGE_M."""
+        return float(np.clip(self.step, *PATH_STEP_RANGE_M))
+
+    def read(self, grid: np.ndarray, x, y) -> np.ndarray:
+        """One of the grids at some points, bilinear between the four cells around each.
+
+        Args:
+            grid: z, gx or gy of this surface.
+            x, y: Coordinates of the points, arrays of equal length.
+
+        Returns:
+            One value per point: NaN where one of its cells has none, and the value at the
+            rim for a point outside the grid.
+        """
+        row, col = (np.asarray(y) - self.y0) / self.step, (np.asarray(x) - self.x0) / self.step
+        return map_coordinates(grid, [row, col], order=1, mode="nearest", prefilter=False)
+
+    def at(self, x: float, y: float) -> tuple[float, float, float]:
+        """Height and gradient (z, gx, gy) at one point, NaN where a height beside it is missing."""
+        return tuple(float(self.read(grid, [x], [y])[0]) for grid in (self.z, self.gx, self.gy))
+
+
+def nearest_ring(poly: shapely.Geometry, x: float, y: float) -> tuple[shapely.LineString, float, float]:
+    """The ring of a polygon's outline that lies nearest to a point.
+
+    Args:
+        poly: A Polygon or MultiPolygon. The edge of a hole counts as outline.
+        x, y: The point.
+
+    Returns:
+        (ring, along, distance): the ring as a closed line, the position on it nearest to
+        the point (its foot) in metres from the ring's first vertex, and how far the point
+        lies from it.
+    """
+    point = shapely.Point(x, y)
+    rings = shapely.get_parts(shapely.boundary(poly))
+    distances = shapely.distance(rings, point)
+    ring = rings[distances.argmin()]
+    return ring, ring.project(point), float(distances.min())
+
+
+def outline_exit(surface: Surface, poly: shapely.Geometry, points: np.ndarray,
+                 stop_z: float = -math.inf) -> tuple[float | None, np.ndarray | None]:
+    """The way out of a dip along the outline, for a path that no longer gets lower.
+
+    The bottom of the dip is the lowest position of the outline less than one step from the
+    path's lowest point. From there the outline is followed in both directions, up to the
+    first point that is lower than all the path has reached. The direction that climbs less
+    counts, however long it is.
+
+    Args:
+        surface: The ground.
+        poly: The area.
+        points: The points of the path so far, one row (x, y) each.
+        stop_z: Height at which the path ends. A point at or under it ends the way out too.
+
+    Returns:
+        (rise, way): how far the way out climbs above the bottom of the dip, in metres, and
+        its points about every metre, one row (x, y) each, from the bottom to the first
+        lower point. When the bottom itself is at or under stop_z the rise is 0 and the way
+        is that one position. (None, None) when the path's lowest point lies further than
+        one step from the outline (caught inside the area), or when neither direction leads
+        to a lower point without crossing a gap in the heights.
+    """
+    reached = surface.read(surface.z, *points.T)
+    if not np.isfinite(reached).any():
+        return None, None
+    lowest = np.nanargmin(reached)
+    ring, foot, distance = nearest_ring(poly, *points[lowest])
+    if distance > surface.path_step:
+        return None, None
+    # Positions all round the ring, about every metre, counted from the foot and not from the ring's first vertex:
+    # otherwise the rise would depend on where the outline happens to start.
+    n = math.ceil(ring.length)
+    ahead = np.arange(n) * ring.length / n
+    spots = shapely.get_coordinates(shapely.line_interpolate_point(ring, (foot + ahead) % ring.length))
+    z = surface.read(surface.z, *spots.T)
+    # The bottom is looked for once. Repeated from the place found, the search would slide over a low hump and on
+    # down the mountain.
+    near = np.where(np.minimum(ahead, ring.length - ahead) < surface.path_step, z, np.nan)
+    if not np.isfinite(near).any():
+        return None, None
+    bottom = np.nanargmin(near)
+    if z[bottom] <= stop_z:
+        return 0.0, spots[[bottom]]
+    # The path can have been lower inside than the outline is beside it. A way out that ends above the path's own
+    # lowest point would lead it back into the same dip for ever.
+    bottom_z = min(z[bottom], reached[lowest])
+    ways = []
+    for direction in (1, -1):
+        order = (bottom + direction * np.arange(n)) % n
+        lower = (z[order] < bottom_z - PATH_GAIN_M) | (z[order] <= stop_z)
+        if lower.any():
+            way = order[:lower.argmax() + 1]
+            if np.isfinite(z[way]).all():
+                ways.append((float(z[way].max() - bottom_z), spots[way]))
+    return min(ways, key=lambda found: found[0], default=(None, None))
+
+
+def downhill_path(surface: Surface, poly: shapely.Geometry, start: tuple[float, float],
+                  stop_z: float) -> tuple[np.ndarray, bool, float | None]:
+    """Follow the slope down through an area, along its outline where the slope leads out of it.
+
+    Each step goes against the gradient, read anew at every point. Where it would leave the
+    area, the path takes a step along the outline to the lower side instead, also chosen
+    anew at every point: a path that kept its side would climb past dips of any depth. A
+    path that has not got lower for PATH_PATIENCE_M is caught. It then goes on only if a
+    way out along the outline climbs less than PATH_RISE_M (outline_exit).
+
+    Args:
+        surface: The ground.
+        poly: The area.
+        start: Where the path begins (x, y).
+        stop_z: Height at which it ends: at the first point at or under it.
+
+    Returns:
+        (points, down, rise): the points visited, one row (x, y) each, which can repeat;
+        whether the path got down to stop_z (False: it is stuck); and a rise along the
+        outline in metres. For a path that got down that is the highest rise of its ways
+        out, None if it took none or none of them climbs. For a stuck one it is the rise
+        that stopped it, None if it got stuck inside the area or its ring of the outline
+        has no lower point.
+    """
+    shapely.prepare(poly)               # makes the many tests for "inside" fast
+    step = surface.path_step
+    points = [tuple(start)]
+    passed = []                         # rises of the ways out taken so far
+    z, gx, gy = surface.at(*start)
+    reference, since = z, 0.0           # the last height that counted as lower, and the metres walked since
+    ring, along = None, 0.0             # the ring being followed (None: coming from inside), and the position on it
+    while not z <= stop_z:              # also entered without a height (NaN)
+        steepness = math.hypot(gx, gy)
+        if math.isnan(z) or not steepness > 0 or since >= PATH_PATIENCE_M:
+            rise, way = outline_exit(surface, poly, np.array(points), stop_z)
+            if rise is None or rise >= PATH_RISE_M:
+                return np.array(points), False, rise
+            passed.append(rise)
+            # The steps to and fro in the dip are left out.
+            lowest = np.nanargmin(surface.read(surface.z, *np.transpose(points)))
+            points = points[:lowest + 1] + [tuple(p) for p in way]
+            z, gx, gy = surface.at(*points[-1])
+            reference, since, ring = z, 0.0, None
+            continue
+        x, y = points[-1]
+        x, y = x - step * gx / steepness, y - step * gy / steepness
+        if shapely.contains_xy(poly, x, y):
+            ring = None
+            z, gx, gy = surface.at(x, y)
+        else:
+            if ring is None:
+                ring, along, _ = nearest_ring(poly, *points[-1])
+            # A ring is closed and can start anywhere, hence the modulo.
+            sides = np.array([along + step, along - step]) % ring.length
+            spots = shapely.get_coordinates(shapely.line_interpolate_point(ring, sides))
+            # A side without a height counts as the higher one.
+            side = np.nan_to_num(surface.read(surface.z, *spots.T), nan=math.inf).argmin()
+            along, (x, y) = sides[side], spots[side]
+            z, gx, gy = surface.at(x, y)
+        points.append((x, y))
+        since += step
+        if z < reference - PATH_GAIN_M:
+            reference, since = z, 0.0
+    return np.array(points), True, max(passed, default=0.0) or None
+
+
+def area_path(surface: Surface, poly: shapely.Geometry, x: np.ndarray, y: np.ndarray, z: np.ndarray,
+              weight: np.ndarray) -> tuple[shapely.LineString | None, bool, float | None]:
+    """The most downhill path from the highest tenth of an area to its lowest tenth.
+
+    The tenths are shares of the ground (PATH_END_SHARE), not of the height. Where the path
+    gets stuck, the straight line between the middles of the two tenths takes its place.
+
+    Args:
+        surface: The ground.
+        poly: The area.
+        x, y, z, weight: The cells of the area's grid that have a height (area_grid):
+            centre, height and square metres inside the area.
+
+    Returns:
+        (path, straight, rise). The path is a line of (x, y) points in the area's CRS;
+        straight is True when it is the straight line instead, which has two points with the
+        mean heights of the two tenths as z; rise is that of downhill_path. (None, False,
+        None) for level ground, and for a stuck area whose two middles are less than one
+        cell apart, so that no direction leads down.
+    """
+    low, high = np.quantile(z, [PATH_END_SHARE, 1 - PATH_END_SHARE], weights=weight, method="inverted_cdf")
+    if high - low < PATH_MIN_DROP_M:
+        return None, False, None
+    # The middles of the two tenths, as (x, y, mean height).
+    top, bottom = ([float(np.average(v[tenth], weights=weight[tenth])) for v in (x, y, z)]
+                   for tenth in (z >= high, z <= low))
+    # The middle of the top tenth can lie outside the area or between two summits: start at the cell nearest to it.
+    cells = np.flatnonzero(z >= high)
+    inside = shapely.contains_xy(poly, x[cells], y[cells])
+    if inside.any():
+        cells = cells[inside]
+    start = cells[np.hypot(x[cells] - top[0], y[cells] - top[1]).argmin()]
+    points, down, rise = downhill_path(surface, poly, (x[start], y[start]), low)
+    if down:
+        return shapely.remove_repeated_points(shapely.LineString(points)), False, rise
+    if math.dist(top[:2], bottom[:2]) < surface.step:
+        return None, False, None
+    return shapely.LineString([top, bottom]), True, rise
 
 
 # ---------------------------------------------------------------- OSM ele tags

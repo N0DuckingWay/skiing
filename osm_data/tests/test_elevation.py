@@ -463,3 +463,339 @@ def test_band_self_check_needs_bands_exactly_where_there_is_slope():
     assert el.self_checks(band_table(slope_max_deg=None, **none), 1) == []     # a run area, for one
     for table in (band_table(slope_max_deg=None), band_table(**none), band_table(along_10_20_pct=None)):
         assert any("slope_max_deg" in f for f in el.self_checks(table, 1))
+
+
+# ---------------------------------------------------------------- run areas: grid and path
+
+def area(x0, y0, x1, y1):
+    """A rectangle in the test planes' UTM grid, in metres from their corner."""
+    return shapely.box(X0 + x0, Y0 + y0, X0 + x1, Y0 + y1)
+
+
+def surface_of(poly, height, step=5.0):
+    """A Surface over poly for a made-up height(x, y), and the arguments area_path takes."""
+    x, y, weight = el.area_grid(poly, step)
+    x0, y0 = x.min() - 2 * step, y.min() - 2 * step
+    gx, gy = np.meshgrid(np.arange(x0, x.max() + 2.5 * step, step), np.arange(y0, y.max() + 2.5 * step, step))
+    slope_x, slope_y = (height(gx + 5, gy) - height(gx - 5, gy)) / 10, (height(gx, gy + 5) - height(gx, gy - 5)) / 10
+    return el.Surface(x0, y0, step, height(gx, gy), slope_x, slope_y), poly, x, y, height(x, y), weight
+
+
+def test_area_step_is_finer_for_small_areas():
+    assert el.area_step(100_000) == 5.0 and el.area_step(25_000) == 5.0
+    assert el.area_step(4_000) == 2.0 and el.area_step(15) == 1.0
+
+
+@pytest.mark.parametrize("poly", [
+    area(100, 100, 300, 300).difference(area(150, 150, 250, 250)),                      # a hole
+    shapely.union_all([area(0, 0, 50, 50), area(300, 300, 400, 320)]),                  # two parts
+    area(100.3, 100.3, 102.8, 103.1),                                                   # 7 m2
+    shapely.LineString([(X0 + 100, Y0 + 100), (X0 + 500, Y0 + 140)]).buffer(1.5)])      # 3 m wide
+@pytest.mark.parametrize("step", [1.0, 5.0])
+def test_grid_weights_add_up_to_the_polygon(poly, step):
+    x, y, weight = el.area_grid(poly, step)
+    assert weight.sum() == pytest.approx(poly.area, rel=1e-5)
+    assert (weight > 0).all() and (weight <= step ** 2 * (1 + 1e-6)).all()
+    assert np.average(x, weights=weight) == pytest.approx(poly.centroid.x, abs=step / 2)
+    assert np.average(y, weights=weight) == pytest.approx(poly.centroid.y, abs=step / 2)
+
+
+@pytest.fixture
+def no_way_out(monkeypatch):
+    """A path that gets caught stays caught, so that a way out can't hide a mistake in following the outline."""
+    monkeypatch.setattr(el, "outline_exit", lambda *args, **kwargs: (None, None))
+
+
+def test_path_goes_straight_down_a_plane():
+    path, straight, _ = el.area_path(*surface_of(shapely.box(0, 0, 400, 100), lambda x, y: 0.7 * x))
+    (xa, ya), *_, (xb, yb) = path.coords
+    assert not straight and xa == pytest.approx(380, abs=5) and ya == pytest.approx(50, abs=5)     # middle of the top tenth
+    assert yb == pytest.approx(ya) and 30 <= xb <= 42.5                                            # stops at the bottom tenth
+    assert path.length == pytest.approx(xa - xb)
+
+
+def test_path_turns_with_the_slope():
+    # A trough along y = 20: the fall line bends toward it.
+    path, straight, _ = el.area_path(*surface_of(shapely.box(0, 0, 400, 100), lambda x, y: 0.3 * x + 0.003 * (y - 20) ** 2))
+    c = shapely.get_coordinates(path)
+    assert not straight and c[0][1] > 35 and np.abs(c[-10:, 1] - 20).max() < 5
+
+
+def test_path_starts_inside_the_area():
+    # The middle of the top tenth lies in the notch.
+    fork = shapely.box(0, 0, 400, 100).difference(shapely.box(300, 40, 400, 60))
+    path, straight, _ = el.area_path(*surface_of(fork, lambda x, y: 0.3 * x))
+    assert not straight and shapely.contains_xy(fork, *path.coords[0]) and path.coords[0][0] > 355
+
+
+@pytest.mark.parametrize("track", [
+    shapely.box(0, 0, 400, 10),
+    # The same outline, but starting in the middle of the edge the path follows. Counter-clockwise, because
+    # shapely wraps negative distances by itself, which would hide a missing modulo.
+    shapely.Polygon([(200, 0), (400, 0), (400, 10), (0, 10), (0, 0)])])
+def test_path_follows_the_outline_down(track, no_way_out):
+    # A 10 m wide track across a steep slope: the fall line leaves it at once.
+    path, straight, _ = el.area_path(*surface_of(track, lambda x, y: -0.1 * x + 0.7 * y))
+    assert not straight and path.length == pytest.approx(311, abs=6) and path.coords[-1][0] > 300
+    assert max(track.distance(shapely.Point(p)) for p in path.coords) < 1e-6
+
+
+def test_path_comes_back_inside(no_way_out):
+    # Falls to the west and a little to the north. The northern edge cuts in until x = 150, where the area widens again.
+    face = shapely.Polygon([(0, 0), (400, 0), (400, 100), (200, 40), (150, 40), (150, 100), (0, 100)])
+    path, straight, _ = el.area_path(*surface_of(face, lambda x, y: 0.3 * x - 0.1 * y))
+    to_edge = shapely.distance(shapely.points(shapely.get_coordinates(path)), face.exterior)
+    assert not straight and (to_edge[:-20] < 0.01).sum() > 10 and to_edge[-10:].min() > 10
+
+
+def test_path_goes_round_a_bend_and_a_hole(no_way_out):
+    ell = shapely.union_all([shapely.box(0, 0, 300, 40), shapely.box(0, 0, 40, 300)])
+    path, straight, _ = el.area_path(*surface_of(ell, lambda x, y: 0.4 * y - 0.2 * x))
+    assert not straight and ell.buffer(2.6).covers(path)                                     # a step may cut a corner
+    ring = shapely.box(0, 0, 400, 100).difference(shapely.box(150, 20, 250, 80))
+    path, straight, _ = el.area_path(*surface_of(ring, lambda x, y: 0.3 * x))
+    assert not straight and ring.buffer(2.6).covers(path) and path.coords[-1][0] < 45
+    assert np.hypot(*np.diff(shapely.get_coordinates(path), axis=0).T).max() < 10            # no jump from the hole to the outer outline
+
+
+def hollow(x, y):
+    """A slope down to the west with a hollow 30 m deep in the middle."""
+    return 0.3 * x - 30 * np.exp(-((x - 200) ** 2 + (y - 50) ** 2) / 900)
+
+
+def bump_at_the_edge(x, y):
+    """A track across a steep slope with a rise of 1.7 m on its way down."""
+    return -0.1 * x + 0.7 * y + 5 * np.exp(-((x - 200) / 20) ** 2)
+
+
+def shallow_hollow(x, y):
+    """A slope down to the west with a hollow under 1 m deep in the middle."""
+    return 0.05 * x - 2.5 * np.exp(-((x - 200) ** 2 + (y - 50) ** 2) / 900)
+
+
+def highest_rise(heights):
+    """The largest climb above the lowest height so far, in heights in the order of the way down."""
+    return (heights - np.minimum.accumulate(heights)).max()
+
+
+# The boxes must not line up with the 5 m grid, so that the cells at the rim weigh less.
+# Only rises along the outline may be passed: a hollow inside stops the path however shallow it is (decision 2).
+@pytest.mark.parametrize("poly, height", [(shapely.box(0, 0, 398, 97), hollow),
+                                          (shapely.box(0, 0, 398, 97), shallow_hollow),
+                                          (shapely.box(0, 0, 400, 12), bump_at_the_edge)])
+def test_path_does_not_climb(poly, height):
+    surface, _, x, y, z, weight = args = surface_of(poly, height)
+    path, straight, rise = el.area_path(*args)
+    assert straight and len(path.coords) == 2
+    low, high = np.quantile(z, [0.1, 0.9], weights=weight, method="inverted_cdf")
+    for point, k in zip(path.coords, (z >= high, z <= low)):
+        assert point == pytest.approx([np.average(v[k], weights=weight[k]) for v in (x, y, z)])
+    assert not el.downhill_path(surface, poly, path.coords[0][:2], low)[1]
+    if height is bump_at_the_edge:
+        assert rise == pytest.approx(highest_rise(height(np.arange(0, 400), 0.0)), abs=0.07)
+    else:
+        assert rise is None                                             # stuck inside, not at the outline
+        assert height is hollow or 0.1 < highest_rise(height(np.arange(397, 0, -1), 50.0)) < 1
+
+
+def track_with_rises(*rises):
+    """A track that falls to the east by 5% and has rises this high (m) on its way, each 20 m long, from x = 102.5 on every 90 m.
+
+    The corners lie on cell centres, so that reading between the cells keeps the heights.
+    """
+    xs, zs = [0.0], [0.0]
+    for k, rise in enumerate(rises):
+        xs += [102.5 + 90 * k, 122.5 + 90 * k]
+        zs += [zs[-1] - 0.05 * (xs[-2] - xs[-3]), zs[-1] - 0.05 * (xs[-2] - xs[-3]) + rise]
+    xs, zs = [*xs, 400.0], [*zs, zs[-1] - 0.05 * (400 - xs[-1])]
+    return lambda x, y: np.interp(x, xs, zs) + 0.7 * y
+
+
+@pytest.mark.parametrize("rises, stuck", [((0.15,), False), ((0.8,), False), ((0.8, 0.4), False), ((1.4,), True), ((0.5, 1.4), True)])
+def test_path_passes_rises_under_1_m_along_the_outline(rises, stuck, monkeypatch):
+    calls, right = [], el.outline_exit
+    monkeypatch.setattr(el, "outline_exit", lambda *args, **kwargs: calls.append(1) or right(*args, **kwargs))
+    path, straight, rise = el.area_path(*surface_of(shapely.box(0, 0, 400, 12), track_with_rises(*rises)))
+    assert straight == stuck and rise == pytest.approx(max(rises), abs=0.1)
+    assert len(calls) == len(rises)                                     # one way out per rise, then the path goes on by itself
+    if not stuck:
+        x = shapely.get_coordinates(path)[:, 0]
+        assert x[-1] > 90 * len(rises) + 40 and np.diff(x).min() > -4                    # goes on to the end; of the 5 m steps to and fro in the dip none is left
+        assert path.length < 1.05 * (x[-1] - x[0]) + 12
+
+
+def valley(x, y):
+    """A valley across a track, 1 m deep on its eastern side and 3 m on its western side."""
+    return np.interp(x, [0, 172.5, 202.5, 212.5, 400], [-10, 3, 0, 1, -10]) + 0.7 * y
+
+
+def mirrored(x, y):
+    """The same seen in a mirror: the lower way out leads west."""
+    return valley(400 - x, y)
+
+
+def valley_with_a_gap(x, y):
+    """The same without heights on the lower way out."""
+    return np.where((x > 214) & (x < 222), np.nan, valley(x, y))
+
+
+def ring(first_x):
+    """The track 400 x 12 m, counter-clockwise, with an outline that starts at this place of its lower edge."""
+    return shapely.Polygon([(first_x, 0), (400, 0), (400, 12), (0, 12), (0, 0)])
+
+
+# The true bottom lies between two points of the path. The rings that start in the dip or on the rise, and the mirror image,
+# catch a search that stops at the first point of the outline or looks in its drawn direction only.
+@pytest.mark.parametrize("poly, height, visited, rise, ahead", [
+    (shapely.box(0, 0, 400, 12), valley, (200, 205), 1, 1), (ring(203), valley, (200, 205), 1, 1), (ring(210), valley, (200, 205), 1, 1),
+    (shapely.box(0, 0, 400, 12), mirrored, (200, 195), 1, -1), (ring(190), mirrored, (200, 195), 1, -1),
+    (shapely.box(0, 0, 400, 12), valley_with_a_gap, (200, 205), 3, -1),
+    (shapely.box(0, 0, 400, 12), valley, (198.5, 207), 1, 1),               # the bottom lies nearly one step from the path's lowest point
+    (shapely.box(0, 0, 400, 12), valley, (200, 205, 212.5), 1, 1)])         # the path's last point is not its lowest
+def test_outline_exit_takes_the_lower_way_out(poly, height, visited, rise, ahead):
+    surface = surface_of(poly, height)[0]
+    found, way = el.outline_exit(surface, poly, np.array([(x, 0.0) for x in visited]))
+    assert found == pytest.approx(rise, abs=0.1)
+    z = np.array([surface.at(*p)[0] for p in way])
+    assert z[-1] < z[0] - el.PATH_GAIN_M <= z[1:-1].min() and ahead * (way[-1][0] - way[0][0]) > 5     # ends at the first lower point
+    assert shapely.distance(shapely.points(way), poly.exterior).max() < 1e-6                          # and stays on the outline
+
+
+def test_way_out_ends_lower_than_the_path_has_been():
+    # A hole 0.5 m deep lies 3 m inside the outline, which itself falls to the east by 1%. The first point of the outline
+    # that is lower than the outline beside the hole is still higher than the hole: a path sent there comes back for ever.
+    pit = lambda x, y: -0.01 * x + 0.02 * y - 0.5 * np.exp(-((x - 202.5) ** 2 + (y - 2.5) ** 2) / 8)
+    poly = shapely.box(0, 0, 400, 100)
+    surface = surface_of(poly, pit)[0]
+    lowest = surface.at(202.5, 2.5)[0]
+    rise, way = el.outline_exit(surface, poly, np.array([(197.5, 2.5), (202.5, 2.5)]))
+    assert surface.at(*way[-1])[0] < lowest - el.PATH_GAIN_M
+    assert rise == pytest.approx(max(surface.at(*p)[0] for p in way) - lowest) and rise > 0.1
+
+
+def test_no_way_out_inside_the_area():
+    face = shapely.box(0, 0, 400, 100)
+    for y in (50.0, 7.5):                                               # in the middle, and between one and two steps from the outline
+        assert el.outline_exit(surface_of(face, valley)[0], face, np.array([(202.5, y)])) == (None, None)
+
+
+@pytest.mark.parametrize("first_x", [0, 50.3, 120.7, 250.5, 399.4])
+def test_rise_does_not_depend_on_the_first_point_of_the_outline(first_x):
+    surface, points = surface_of(ring(0), valley)[0], np.array([(200.2, 0.0), (205.2, 0.0)])
+    assert el.outline_exit(surface, ring(first_x), points)[0] == pytest.approx(el.outline_exit(surface, ring(0), points)[0], abs=1e-6)
+
+
+def test_way_out_along_the_edge_of_a_hole():
+    poly = shapely.box(0, 0, 400, 100).difference(shapely.box(50, 40, 350, 60))
+    surface = surface_of(poly, lambda x, y: valley(x, 0) + 0.7 * np.abs(y - 60))[0]
+    rise, way = el.outline_exit(surface, poly, np.array([(200.0, 60.0), (205.0, 60.0)]))
+    assert rise == pytest.approx(1, abs=0.1) and np.allclose(way[:, 1], 60)
+
+
+def test_way_out_is_the_lower_one_not_the_shorter():
+    # 3 m up over 30 m to the west, or 1 m up over 40 m to the east.
+    track = shapely.box(0, 0, 400, 12)
+    height = lambda x, y: np.interp(x, [0, 172.5, 202.5, 242.5, 400], [-40, 3, 0, 1, -10]) + 0.7 * y
+    rise, way = el.outline_exit(surface_of(track, height)[0], track, np.array([(200.0, 0.0), (205.0, 0.0)]))
+    assert rise == pytest.approx(1, abs=0.1) and way[-1][0] > way[0][0]
+
+
+@pytest.mark.parametrize("step, grade, cross", [(5.0, 0.022, 0.63), (3.2, 0.007, 0.53)])
+def test_low_hump_before_a_long_descent(step, grade, cross):
+    # A hump of 0.2 m, one cell wide, then 40% down: the search for the bottom of the dip must not run on over it.
+    c = (np.floor(100 / step) + 0.5) * step
+    track = lambda x, y: np.interp(x, [0, c, c + step, 400], [grade * c, 0, 0.2, 0.2 - 0.4 * (400 - c - step)]) + cross * y
+    path, straight, rise = el.area_path(*surface_of(shapely.box(0, 0, 400, 12), track, step))
+    assert not straight and rise == pytest.approx(0.2, abs=0.05)
+    assert np.hypot(*np.diff(shapely.get_coordinates(path), axis=0).T).max() < 10
+
+
+def test_bottom_is_looked_for_once():
+    # On a 1 m grid a hump 1 m wide lies within one step (2 m) of the lowest point, and the ground falls far beyond it.
+    track = shapely.box(0, 0, 100.3, 6.3)
+    height = lambda x, y: np.interp(x, [0, 50.5, 51.5, 100], [2, 0, 0.05, -19]) + 0.7 * y
+    way = el.outline_exit(surface_of(track, height, step=1.0)[0], track, np.array([(50.5, 0.0)]))[1]
+    assert abs(way[0][0] - 50.5) < 2
+
+
+def test_path_ends_at_a_bottom_between_two_of_its_points():
+    # A V across the track whose bottom lies under the end level. The path steps over it from one side to the other.
+    track, height = shapely.box(0, 0, 400, 12), lambda x, y: np.interp(x, [0, 202.5, 400], [40, 0, 60]) + 0.7 * y
+    surface = surface_of(track, height)[0]
+    points, down, rise = el.downhill_path(surface, track, (100.0, 0.0), 0.3)
+    assert down and surface.at(*points[-1])[0] <= 0.3 and rise is None  # no rise was passed
+
+
+def test_way_out_stops_at_the_end_level():
+    # Beyond the rise of 1 m the ground falls for a long way. Read every metre, the bottom of the dip is at 0.05 m.
+    track = shapely.box(0, 0, 400, 12)
+    surface = surface_of(track, valley)[0]
+    z = [surface.at(*el.outline_exit(surface, track, np.array([(200.0, 0.0), (205.0, 0.0)]), stop)[1][-1])[0] for stop in (0.04, -9.0)]
+    assert 0 < z[0] <= 0.04 and z[1] < 0
+    # Here one of the positions is the bottom itself, at 0 m, and the only one under the end level: the path ends there.
+    rise, way = el.outline_exit(surface, track, np.array([(198.5, 0.0), (207.0, 0.0)]), 0.05)
+    assert rise == 0 and len(way) == 1 and way[0][0] == pytest.approx(202.5)
+
+
+def test_stuck_inside_after_a_passed_rise_gives_no_rise():
+    # A track with a rise of 0.5 m leads into a bowl with a deep hollow in its middle.
+    poly, track = shapely.union_all([shapely.box(0, 0, 250, 12), shapely.box(250, -100, 450, 112)]), track_with_rises(0.5)
+
+    def height(x, y):
+        bowl = track(250.0, 0.0) - 0.15 * (x - 250) - 30 * np.exp(-((x - 350) ** 2 + (y - 6) ** 2) / 1200)
+        return np.where(x < 250, track(x, np.maximum(y, 0)), bowl)
+    points, down, rise = el.downhill_path(surface_of(poly, height)[0], poly, (22.5, 7.5), -1000.0)
+    assert points[:, 0].max() > 300 and not down and rise is None
+
+
+def test_settings_of_the_path():
+    assert (el.PATH_PATIENCE_M, el.PATH_GAIN_M, el.PATH_RISE_M, el.PATH_STEP_RANGE_M) == (50.0, 0.05, 1.0, (2.0, 5.0))
+
+
+@pytest.mark.parametrize("poly, grade, step", [(shapely.box(0, 0, 400, 100), 0.009, 5.0), (shapely.box(0, 0, 130, 30), 0.02, 2.0)])
+def test_gentle_ground_is_not_stuck(poly, grade, step):
+    # Each step brings less than PATH_GAIN_M, but the path goes down all the way.
+    path, straight, _ = el.area_path(*surface_of(poly, lambda x, y: grade * x, step=step))
+    assert not straight and path.length > 100
+
+
+@pytest.mark.parametrize("width, stuck", [(30, False), (100, True)])
+def test_path_gives_up_after_50_m_without_getting_lower(width, stuck):
+    # A nearly level shelf that ends at x = 300 on the way down.
+    shelf = lambda x, y: 0.3 * np.maximum(x - 300, 0) + 0.0005 * np.clip(x - 300, -width, 0) + 0.3 * np.minimum(x - 300 + width, 0)
+    assert el.area_path(*surface_of(shapely.box(0, 0, 400, 100), shelf))[1] == stuck
+
+
+def test_path_does_not_jump_where_the_ground_is_level():
+    # An exactly level terrace has no downhill direction.
+    poly, terrace = shapely.box(0, 0, 400, 100), lambda x, y: 0.3 * np.maximum(x - 250, 0) + 0.3 * np.minimum(x - 210, 0)
+    points, down, _ = el.downhill_path(surface_of(poly, terrace)[0], poly, (380.0, 50.0), -50.0)
+    assert not down and np.hypot(*np.diff(points, axis=0).T).max() < 10
+
+
+def test_separate_pieces_get_the_straight_line():
+    pair = shapely.union_all([shapely.box(0, 0, 50, 50), shapely.box(300, 0, 350, 50)])
+    path, straight, rise = el.area_path(*surface_of(pair, lambda x, y: 0.3 * x))
+    assert rise is None                                                 # the outline of the upper piece has no lower point
+    assert straight and len(path.coords) == 2 and path.coords[0][0] > path.coords[1][0]
+
+
+def test_level_ground_has_no_path_and_a_knoll_has_one():
+    assert el.area_path(*surface_of(shapely.box(0, 0, 200, 200), lambda x, y: np.full(np.shape(x), 2500.0))) == (None, False, None)
+    path, straight, _ = el.area_path(*surface_of(shapely.Point(0, 0).buffer(150), lambda x, y: -np.hypot(x, y)))
+    assert not straight and path.length > 100
+
+
+def test_a_knoll_in_a_moat_has_no_direction():
+    # Stuck in the moat, and the middles of top and bottom nearly coincide. Half a metre off the grid, so that they are not equal.
+    def moat(x, y):
+        r = np.hypot(x - 0.5, y - 0.5)
+        return -0.3 * r - 20 * np.exp(-((r - 60) / 10) ** 2)
+    assert el.area_path(*surface_of(shapely.Point(0.5, 0.5).buffer(150), moat)) == (None, False, None)
+
+
+def test_path_does_not_start_at_a_cell_whose_centre_is_outside():
+    # The notch does not line up with the grid: the cells nearest to its middle lie partly in the area, but not with their centres.
+    fork = shapely.box(0, 0, 400, 100).difference(shapely.box(300, 42, 400, 58))
+    start = el.area_path(*surface_of(fork, lambda x, y: 0.3 * x))[0].coords[0]
+    assert shapely.contains_xy(fork, *start) and start[0] > 355
