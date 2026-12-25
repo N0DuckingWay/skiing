@@ -1257,6 +1257,7 @@ def area_surface(dem: Dem, poly: shapely.Geometry, step: float, epsg: int) -> tu
     place = np.rint((y - y0) / step).astype(int), np.rint((x - x0) / step).astype(int)
 
     def grid(values: np.ndarray, empty: float) -> np.ndarray:
+        """Put one value per cell in its place in the grid, and `empty` everywhere else."""
         full = np.full([k.max() + 1 for k in place], empty, dtype=values.dtype)
         full[place] = values
         return full
@@ -1318,7 +1319,9 @@ def measure_run_area(geom: shapely.Geometry, dem: Dem) -> tuple[dict, shapely.Ge
             path = shapely.MultiLineString([line])
         else:
             path = shapely.LineString(np.column_stack([px, py]))
-        corners = shapely.get_coordinates(shapely.minimum_rotated_rectangle(poly))
+        # GEOS divides by zero for an outline parallel to the axes; the rectangle is right all the same.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            corners = shapely.get_coordinates(shapely.minimum_rotated_rectangle(poly))
         if poly.area / np.hypot(*np.diff(corners[:3], axis=0).T).max() >= PATH_WIDE_M:
             row["extra_flags"].append("path_wide")
     if poly.area / dem.res[cell].max() ** 2 < FEW_PIXELS:
@@ -1377,6 +1380,7 @@ def measure_run_areas(ways: gpd.GeoDataFrame, dem: Dem, sink=None, path_sink=Non
     batch, waiting = [], 0              # cells that sink has not got yet, and their number
 
     def write_batch() -> None:
+        """Hand the collected cells to sink and start a new batch."""
         nonlocal batch, waiting
         if sink is not None and batch:
             sink({c: np.concatenate([cells[c] for cells in batch]) for c in batch[0]})
@@ -1402,6 +1406,7 @@ def measure_run_areas(ways: gpd.GeoDataFrame, dem: Dem, sink=None, path_sink=Non
         # A frame of their own: among the real lines the paths would get into way_samples and change the batches.
         frame = gpd.GeoDataFrame({"kind": ["run"] * len(traced)}, geometry=[paths[w] for w in traced], crs=4326)
         to_path_sink = None if path_sink is None else lambda cols: path_sink(cols | {"way": traced[cols["way"]]})
+        log.info("  run areas: measuring %d paths", len(traced))
         measured, profiles, gaps = measure_lines(frame, dem, sink=to_path_sink)
         check |= gaps
         for w, m, profile in zip(traced, measured, profiles):

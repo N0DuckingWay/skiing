@@ -961,12 +961,27 @@ def test_check_sees_paths_and_directions_that_lead_uphill(tmp_path, monkeypatch)
     (r,), _, check = el.measure_run_areas(ways, dem)
     assert check["rising_pct"] == 100 and check["passed"] == 0 and r["rise_m"] == 1.4
 
+    def there_and_back(*args):
+        a, b = right(*args)[0].coords[:2]
+        return shapely.LineString([a, b, a]), False, None
+    monkeypatch.setattr(el, "area_path", there_and_back)
+    (r,), _, check = el.measure_run_areas(ways, dem)
+    assert r["drop_m"] == 0 and check["rising_pct"] == 100       # a path that gets no lower does not lead down either
+
 
 def test_area_on_coarse_data(tmp_path):
     dem = make_dem(tmp_path, [(steep_plane(tmp_path, "c.tif", res=30, size=40), "mrdem-30", 9, "CGVD2013")])
     ((r,), _, check) = el.measure_run_areas(run_areas(area(300, 0, 450, 80)), dem)      # 13 pixels
     assert r["slope_30_40_pct"] == pytest.approx(100) and r["extra_flags"] == ["few_pixels"]
     assert check["n"] == 0 and check["median_gap_deg"] is None                          # nothing fine enough to compare
+
+
+def test_few_pixels_goes_by_the_coarsest_data(tmp_path):
+    # 90 x 60 m, nearly all on 1 m data: thousands of small pixels, but only 6 of the large ones.
+    dem = make_dem(tmp_path, [(steep_plane(tmp_path, "a.tif"), "usgs-1m", 2, "NAVD88"),
+                              (steep_plane(tmp_path, "c.tif", res=30, size=40), "mrdem-30", 9, "CGVD2013")])
+    rows, _, _ = el.measure_run_areas(run_areas(area(520, 100, 610, 160), area(500, 100, 590, 160)), dem)
+    assert [r["extra_flags"] for r in rows] == [["few_pixels"], []]      # the second lies on 1 m data only
 
 
 def test_area_partly_without_data(tmp_path):
