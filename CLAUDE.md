@@ -52,7 +52,7 @@ osm_data/                      OSM data pipeline
 difficulty_model/              run difficulty model (roadmap stage 2), being built
   README.md                    user docs: purpose, run order (keep in sync)
   model_config.py              every setting: seeds, target classes, predictor lists, limits, config_hash()
-  sample_features.py           per-run steepness figures from its way_samples, weighted by length (no file access)
+  sample_features.py           per-run steepness figures from its way_samples, weighted by length; for a run area (area_sample_features, which build_dataset.py doesn't call yet) from its cells, weighted by area, and its path (no file access)
   run_groups.py                groups of runs within 2 km or of one resort, and each run compared with its group (no file access)
   build_dataset.py             GeoPackages -> data/model/difficulty_dataset.csv: every run line with its rating and candidate predictors
   clean_dataset.py             difficulty_dataset.csv -> difficulty_model_data.csv: cleaning rules, flags, test sets, cross-validation folds

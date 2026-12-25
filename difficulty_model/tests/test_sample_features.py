@@ -1,8 +1,9 @@
-"""Tests for sample_features.py: per-run steepness figures on synthetic samples.
+"""Tests for sample_features.py: steepness figures of run lines and run areas on synthetic samples.
 
 Run with:  python -m pytest difficulty_model/tests
 """
 
+import math
 import sys
 from pathlib import Path
 
@@ -194,3 +195,54 @@ def test_samples_without_a_slope_are_left_out_with_their_length():
     assert f["chk_slope_20_30_pct"] == f["slope_over_10_pct"] == 100
     nothing = sf.run_sample_features(part, d, np.full(212, np.nan), np.full(212, np.nan), np.full(212, np.nan))
     assert nothing["n_slope_samples"] == 0 and nothing["n_parts"] == 1 and np.isnan(nothing["slope_p50_deg"])
+
+
+# ---------------------------------------------------------------- run areas
+
+GROUND = np.array([10.0, 20.0, 30.0, 40.0])
+NO_ANGLE = np.full(4, np.nan)
+
+
+def straight_path(n=301):
+    """A path of n - 1 metres with the same angles everywhere."""
+    return (np.zeros(n, int), np.arange(n, dtype=float), np.full(n, 25.5), np.full(n, 25.0), np.full(n, 5.0))
+
+
+def test_area_with_a_path_takes_the_ground_from_its_cells_and_the_rest_from_the_path():
+    f = sf.area_sample_features(GROUND, np.ones(4), NO_ANGLE, NO_ANGLE, straight_path())
+    assert set(f) == set(sf.SAMPLE_FEATURE_COLUMNS)
+    assert f["slope_p50_deg"] == pytest.approx(25) and f["slope_sd_deg"] == pytest.approx(math.sqrt(125))
+    assert f["slope_over_10_pct"] == 100 and f["flat_pct"] == 0 and f["chk_slope_over_30_pct"] == 50
+    assert f["along_p50_deg"] == 25 and f["chk_along_over_20_pct"] == 100 and f["cross_mean_abs_deg"] == 5
+    assert f["steepest_100m_deg"] == pytest.approx(25.5) and f["longest_over_25_m"] == pytest.approx(300)
+    assert f["len_over_30_m"] == 0 and f["fall_line_ratio"] == pytest.approx(25 / 25.5)
+    assert f["n_parts"] == 1 and f["n_slope_samples"] == 4 and f["sample_spacing_m"] == 1
+
+
+def test_area_cells_count_by_their_weight():
+    f = sf.area_sample_features(GROUND, np.array([3.0, 1, 0, 0]), NO_ANGLE, NO_ANGLE, straight_path())
+    assert f["chk_slope_10_20_pct"] == 75 and f["chk_slope_20_30_pct"] == 25
+
+
+def test_area_with_the_straight_direction_has_no_stretches():
+    f = sf.area_sample_features(GROUND, np.ones(4), np.array([-5.0, 0, 10, 20]), np.array([1.0, -1, 3, -3]), None)
+    assert f["along_over_10_pct"] == 50 and f["uphill_pct"] == 25 and f["traverse_pct"] == 25
+    assert f["fall_line_ratio"] == pytest.approx(7.5 / 25) and f["cross_mean_abs_deg"] == 2
+    empty = {c for c, value in f.items() if math.isnan(value)}
+    assert empty == {"steepest_50m_deg", "steepest_100m_deg", "steepest_200m_deg", "steepest_100m_along_deg",
+                     "longest_over_25_m", "longest_over_30_m", "len_over_30_m", "sample_spacing_m"}
+
+
+def test_level_area_has_only_the_figures_of_its_ground():
+    f = sf.area_sample_features(np.ones(4), np.ones(4), NO_ANGLE, NO_ANGLE, None)
+    assert f["flat_pct"] == 100 and math.isnan(f["along_p50_deg"]) and math.isnan(f["fall_line_ratio"])
+
+
+def test_area_cells_without_a_slope_are_left_out_with_their_ground():
+    slope, along = np.array([10.0, 20, 30, np.nan]), np.array([5.0, 15, 25, np.nan])
+    f = sf.area_sample_features(slope, np.array([1.0, 1, 2, 6]), along, along / 5, None)
+    assert f["n_slope_samples"] == 3 and f["slope_over_10_pct"] == 100 and f["chk_slope_over_30_pct"] == 50
+    assert f["along_over_10_pct"] == 75 and f["cross_mean_abs_deg"] == pytest.approx((1 + 3 + 2 * 5) / 4)
+    nothing = sf.area_sample_features(NO_ANGLE, np.ones(4), NO_ANGLE, NO_ANGLE, None)
+    assert list(nothing) == list(f) == sf.SAMPLE_FEATURE_COLUMNS
+    assert {c: v for c, v in nothing.items() if not math.isnan(v)} == {"n_parts": 1, "n_slope_samples": 0}
