@@ -636,6 +636,26 @@ def test_results_of_an_older_evaluation_leave_a_gap_and_no_error(built, capsys, 
     assert f"not available: {name} comes from an older evaluate_models.py" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("name, column, value, told", [
+    ("segments.csv", "segment", "mapped_as", "begin with how a run is drawn on the map"),
+    ("sensitivity.csv", "check", "lines_only", md.CHECKS["lines_only"])])
+def test_an_older_evaluation_without_the_rows_about_lines_leaves_a_gap(built, name, column, value, told):
+    data_dir, path = built
+    file = path.with_name(name)
+    rows = pd.read_csv(file, dtype=str, keep_default_na=False)
+    rows[rows[column] != value].to_csv(file, index=False)
+    build(data_dir)
+    html = visible(path.read_text(encoding="utf-8"))
+    assert f"not available. {name} comes from an older evaluate_models.py: it has no {value}" in html
+    assert told not in html                         # the page doesn't explain rows that are not there
+
+
+def test_refits_that_were_left_out_do_not_count_as_an_older_evaluation(art):
+    """After a change of the settings the file has only its header."""
+    assert md.missing_key("sensitivity", art["sensitivity"].iloc[:0]) is None
+    assert md.missing_key("segments", art["segments"].iloc[:0]) == "mapped_as"
+
+
 def test_all_that_the_page_reads_from_the_evaluation_is_checked(art):
     """What the check does not ask for can be taken out without any change of the page."""
     assert art["outdated"] == {} and all(md.missing_key(name, art[name]) is None for name in md.EVALUATION_FILES)
@@ -2213,6 +2233,8 @@ def test_the_refit_on_lines_says_what_it_is_about(art):
     refits = table(section(art, "stability"), "Refits, RPS")
     own = [row["cells"] for row in refits["rows"] if row["cells"][0]["sort"] == "lines_only"]
     assert len(own) == 2 * len(CANDIDATES) and f"For \"{md.CHECKS['lines_only']}\"" in refits["note"]
+    assert "were chosen with the run areas" in refits["note"] and "still counts them" in refits["note"]   # it is no more than that
+    assert "without intervals" in refits["note"] and "clearly" not in refits["note"]
     lines = art["test_predictions"].merge(art["model_data"][["osm_key", "is_area"]], on="osm_key").query("is_area == 0")
     for at, test_set in ((4, "out"), (6, "in")):
         n = ((lines["test_set"] == test_set) & (lines["model"] == "B0")).sum()
@@ -2460,6 +2482,7 @@ def test_largest_misses_link_to_the_map(art):
     assert [cell["links"][1:] for cell in links] == [[{"text": "3D", "href": md.viewer_link(key)}] if kind == "line" else []
                                                      for key, kind in zip(stored["osm_key"], kinds)]
     assert '"3D" opens it in the 3D page' in misses["how"] and "A run area has no such link" in misses["how"]
+    assert "of its way down, or of the straight line between its top and its bottom" in misses["how"]
     several = stored["member_links"].head(50).str.split().str.len().fillna(0)
     assert [len(c.get("links", [])) for c in column(misses, "Merged from")] == several.astype(int).tolist()
     assert "difficulty_model_errors.csv" in shown(art, "errors")

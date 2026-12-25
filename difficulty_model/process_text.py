@@ -1046,10 +1046,11 @@ STEPS: tuple[Step, ...] = (
              "good. The test takes the runs as independent, but the runs of a resort are not, so its p-values are too small. "
              "The comparison by whole groups is the one to go by."),
             ("New trails against new resorts", "The two test sets have no group in common, and their draws start from "
-             "different seeds. So their difference can be taken draw by draw as well. It shows how much easier it is to rate a "
-             "new trail when the model knows the resort. But the two sets hold different resorts, so part of the gap is the "
-             "resorts themselves. The cross-validation makes the same comparison on the same runs, once with whole groups held "
-             "out and once with single trails: `in_resort_cv` in `development.json`, which the dashboard shows beside this gap."),
+             "different seeds. So their difference can be taken draw by draw as well. It shows whether a new trail is easier to "
+             "rate when the model knows the resort, and by how much. But the two sets hold different resorts, so part of the gap "
+             "is the resorts themselves. The cross-validation makes the same comparison on the same runs, once with whole groups "
+             "held out and once with single trails: `in_resort_cv` in `development.json`, which the dashboard shows beside this "
+             "gap."),
         )),
     Step(
         key="analyses", title="A closer look at the results", scripts=(),
@@ -1131,7 +1132,9 @@ STEPS: tuple[Step, ...] = (
              "the same runs (`fit` is `frozen`), from its saved predictions. If the two are close, doubtful runs did not "
              "decide the result. In the check with all ratings of OSM as classes the scale is longer, so its figures cannot be "
              "compared with the others. Each candidate is also fitted again on the run lines only and tested on lines, because "
-             "the run areas could spoil what the models learn about lines; if they did, that fit gives the better results. The "
+             "the run areas could spoil what the models learn about lines; if they did, that fit gives the better results. It "
+             "leaves out no more than the learning from areas: the settings were chosen with them, and what compares a run with "
+             "its group still counts them. None of these differences has an interval, so a small one may be chance. The "
              "last check fits on test runs as well, which is why it comes after their predictions were saved. A predictor that "
              "is the same for all runs of a part is left out of the fit."),
             ("Ratings that share a class", "The class easy holds `novice` and `easy`, and expert holds `expert` and `extreme`. "
@@ -1296,10 +1299,12 @@ STEPS: tuple[Step, ...] = (
             ("Figures of the development", "They are slightly too good. The predictors were chosen on all development runs, "
              "and the last choice between settings and between candidates was made on the folds that also give their scores. "
              "Only the results on the test runs say how good a model is."),
-            ("Steepness bands", "The {len(elevation.BAND_COLUMNS)} columns with the share of a run in each steepness band are "
-             "strong one by one, but they add no measurable accuracy once `p90_grade_pct`, the steepness of the steepest "
-             "parts, is in the model: they say the same thing again. They are good for describing a run. The figures are in "
-             "the ablation of block B."),
+            ("Steepness bands", "The {len(elevation.BAND_COLUMNS)} columns with the share of a run in each steepness band "
+             "describe the same slopes as the slope summary, which holds `p90_grade_pct`, the steepness of the steepest parts. "
+             "So a band that is strong on its own need not make a model better. Whether the bands do is what the trials with "
+             "block B answer, in the table of the blocks on the page about choosing the predictors: once they are taken out of "
+             "the list for tree models, and once they are added to the slope summary alone. For describing a run they are good "
+             "in any case."),
             ("One figure at a time", "Only the cumulative boosted model (F5) guarantees that more steepness never lowers the "
              "expected difficulty, as long as one of the steepness figures the rule covers grows and the others stay, and "
              "before a temperature. The most probable class can still change to an easier one. F2 and F4 give no such "
@@ -1307,16 +1312,17 @@ STEPS: tuple[Step, ...] = (
             ("The run beside its resort", "The figures of block G compare a run with the other runs of its resort. So the "
              "whole resort must be mapped first, and a prediction can change when runs are added. Groups under "
              "{model_config.MIN_GROUP_RUNS} runs get no such figures (`ctx_missing`). Some of them are the same for all runs "
-             "of a resort. So a model that uses these predictors can recognise a resort it has seen, which is part of why "
-             "results at known resorts are better."),
+             "of a resort. So a model that uses these predictors can recognise a resort it has seen, which can help it "
+             "only there."),
             ("The check of proportional odds", "The rows of one curve or one category belong together and cannot be read one "
              "by one. A row that could not be estimated says \"not estimable\" and never \"passes\"."),
             ("Stability of the choice", "How often a predictor was chosen again is counted on the lists as they are before the "
              "tree list is pruned and before the backward elimination."),
             ("Runs without a rating", "All predictions for runs without a rating are extrapolation: these runs can differ from "
              "the rated ones. `covariate_shift_auc` says how much."),
-            ("Two names for one thing", "`p90_grade_pct` and `along_p90_deg` are nearly identical. Which of them leads a list "
-             "is close to a coin toss; read both as \"steepness along the run\"."),
+            ("Two names for one thing", "`p90_grade_pct` and `along_p90_deg` measure the same thing in two ways: as a grade "
+             "over a stretch, and as an angle at every point. So chance can decide which of them leads a list. Read both as "
+             "\"steepness along the run\"."),
             ("Files of the models", "The files of B1 and B2, and of F1, when it is a candidate, hold the ratings of the "
              "development runs they were fitted on. Do not hand them on as they are."),
         )),
@@ -2134,7 +2140,7 @@ WORDS: dict[str, str] = {
     "train:8": "Check the assumption of F1: the same weights at every cut between two classes.",
     "train:9": "Choose the candidates, and correct their probabilities where that helps.",
     "train:10": "Fit the candidates on fewer runs, to see whether more runs would make them better.",
-    "train:11": "See how much easier new trails of known resorts are, and whether the runs without a rating look different.",
+    "train:11": "See whether new trails of known resorts are easier, and whether the runs without a rating look different.",
     "train:12": "Fit the candidates and the baselines on all development runs, and freeze the candidates.",
     "folds:1": "all development runs",
     "folds:2": "{first}",
@@ -2250,8 +2256,8 @@ CHECKED: dict[str, str] = {
     "ordinal_models.py": "554738ca1b06ea94787816ecf6cbe43b",
     "train_models.py": "82d705f3b448680a85fab832b2247ed3",
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
-    "evaluate_models.py": "3a18f5cc1dda523bbcb9d0fc50504384",
-    "model_dashboard.py": "0647096ede5e52b7fa995ed811bfcfa9",
+    "evaluate_models.py": "f5a756bc172c676d5620fd89c65b1b93",
+    "model_dashboard.py": "cc0c89fe1261d2c366b4c0915ba87fe7",
     "resort_viewer.py": "4149ccb8be72b7125c92eb9b4560839c",
     "resort_shapes.py": "97efd5ff8e7850a483c9eeca858d1ddc",
     "resort_page.py": "f1cf2f6f154f9f285de633e77b237bbe",

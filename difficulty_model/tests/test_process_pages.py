@@ -1486,13 +1486,21 @@ def test_viewer_page_says_when_a_count_was_not_made():
 
 
 @pytest.mark.parametrize("words", [
-    "add no measurable accuracy", "never lowers the expected difficulty", "most probable class can still change to an easier one",
+    "a band that is strong on its own need not make a model better", "never lowers the expected difficulty",
+    "most probable class can still change to an easier one",
     "the whole resort must be mapped first", "cannot be read one by one", "before the tree list is pruned",
-    "predictions for runs without a rating are extrapolation", "close to a coin toss",
+    "predictions for runs without a rating are extrapolation", "measure the same thing in two ways",
     "hold the ratings of the development runs", "and of F1, when it is a candidate", "can differ from the rated ones",
     "can recognise a resort it has seen", "without heights for all or part of their length"])
 def test_every_known_limit_is_named(quick_model_dir, words):
     assert words in unescape(re.sub(r"<[^>]+>|\s+", " ", text_of(process(quick_model_dir), "limits"))).replace("  ", " ")
+
+
+def test_no_text_tells_the_result_of_one_training():
+    """Such a sentence stays when the next training finds something else."""
+    texts = " ".join((repr(pt.STEPS), repr(pt.WORDS)))
+    for told in ("no measurable accuracy", "coin toss", "resorts are better", "how much easier"):
+        assert told not in texts
 
 
 def test_provenance_holds_every_setting(quick_model_dir):

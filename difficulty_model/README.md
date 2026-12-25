@@ -234,7 +234,7 @@ So the difference between the two rows shows what fitting without the other runs
 
 | `check` | Runs that qualify |
 |---|---|
-| `lines_only` | Mapped as a line. The areas helped the predictions for lines if the `frozen` row is clearly better than the `refit`, and hurt them if it is clearly worse |
+| `lines_only` | Mapped as a line. A `frozen` row better than the `refit` speaks for learning from the run areas as well, a worse one against it, and that is all it says about the areas: the settings, tree counts and temperatures were chosen with them, and the predictors of block G still count them. The difference has no interval, so a small one may be chance |
 | `fine_dem_only` | No heights from 10 m or 30 m data |
 | `no_label_conflict` | Merged pieces agree on the rating |
 | `no_short_flat` | Neither `very_short` nor `flat` |

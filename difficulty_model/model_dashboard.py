@@ -746,6 +746,8 @@ NEEDED_COLUMNS = {  # table that evaluate_models.py writes -> the columns the pa
     "difficulty_model_errors": (
         "osm_key", "name", "resort", "mapped_as", "rating", "rated", "predicted", "score", "error", "test_set", "label_conflict",
         "length_m", "vertical_m", "slope_p90_deg", "steepest_100m_deg", "osm_link", "map_link", "member_links")}
+NEEDED_ROWS = {  # table that evaluate_models.py writes -> a column and a value that some row must have: a text explains them
+    "segments": ("segment", "mapped_as"), "sensitivity": ("check", "lines_only")}
 
 
 def missing_key(name: str, content: dict | pd.DataFrame) -> str | None:
@@ -756,7 +758,9 @@ def missing_key(name: str, content: dict | pd.DataFrame) -> str | None:
         content: What its file holds.
 
     Returns:
-        The first column that is missing, or the place of the first key, such as "overall.out.B1.rps"; None if all are there.
+        The first column that is missing, or else the value of NEEDED_ROWS that no row has; for metrics.json the place of the
+        first key, such as "overall.out.B1.rps". None if all are there. A sensitivity.csv without any row lacks nothing: it is
+        written like that when the settings changed since the freeze.
     """
     def lost(needed: dict[str, tuple]) -> str | None:
         """The first key that is not at its place, for places and keys as in NEEDED_KEYS."""
@@ -771,9 +775,13 @@ def missing_key(name: str, content: dict | pd.DataFrame) -> str | None:
                     return f"{way}{key}"
         return None
 
-    if name != "metrics":
-        return next((column for column in NEEDED_COLUMNS[name] if column not in content), None)
-    return lost(NEEDED_KEYS) or lost(COEFFICIENT_KEYS.get(content["interpretation"]["coefficients"]["family"], {}))
+    if name == "metrics":
+        return lost(NEEDED_KEYS) or lost(COEFFICIENT_KEYS.get(content["interpretation"]["coefficients"]["family"], {}))
+    missing = next((column for column in NEEDED_COLUMNS[name] if column not in content), None)
+    if missing or name not in NEEDED_ROWS or (name == "sensitivity" and content.empty):
+        return missing
+    column, value = NEEDED_ROWS[name]
+    return None if (content[column] == value).any() else value
 
 
 def load_artifacts(model_dir: Path) -> dict:
@@ -789,7 +797,7 @@ def load_artifacts(model_dir: Path) -> dict:
         when there is no such file, it is about other candidates, or it is outdated. Results of other candidates count as
         such, whatever else they lack. Also:
           outdated: The results of an older evaluate_models.py for the present candidates, which lack something the page
-            reads: name -> the first key or column that is missing (missing_key).
+            reads: name -> the first key, column or kind of row that is missing (missing_key).
           other_candidates: What drop_other_candidates set aside: name -> why.
           folder: model_dir.
           quick: Whether these are the results of a quick run.
@@ -2054,9 +2062,9 @@ def bands_worth_part(art: dict) -> dict:
         rows, facts = band_facts(art), art["variable_analysis"].set_index("variable")["ar"]
         older = facts[mc.BLOCKS["A"]].abs()
         best, strongest = (older.idxmax(), older.max()), max(rows, key=lambda row: abs(row["ar"]))
-        sentences.append(f"One by one the bands say a lot: the strongest ({strongest['measured'].lower()}, {strongest['band']} "
-                         f"degrees) has an accuracy ratio of {strongest['ar']:.3f} on its own, beside {best[1]:.3f} for "
-                         f"{best[0]}. But they overlap with the slope summary, which tells the models much of the same.")
+        sentences.append(f"One by one: the strongest band ({strongest['measured'].lower()}, {strongest['band']} degrees) has an "
+                         f"accuracy ratio of {strongest['ar']:.3f} on its own, beside {best[1]:.3f} for {best[0]}. The bands "
+                         "and the slope summary describe the same slopes, so they overlap.")
         items += [band_strength_chart(rows, best), make_table(
             "The sixteen columns one by one in numbers", "What each band says about the rating on its own (all development "
             "runs), and the figure of the older slope summary it is most alike; near 1 or -1 the two say the same.",
@@ -2358,9 +2366,9 @@ def correlation_part(art: dict) -> dict:
                    "the opposite.", [("Predictor", "a", "text"), ("Goes with", "b", "text"), ("Correlation", "rho", "number")],
                    pairs.head(TOP_PAIRS).to_dict("records")),
         text=f"Of predictors that correlate at {mc.TREE_CLUSTER_RHO:g} or more, tree models keep one; for linear models "
-             f"{mc.LINEAR_CLUSTER_RHO:g} is enough. Which one is kept is often close to a coin toss: p90_grade_pct and "
-             f"along_p90_deg, with a correlation of {cell(twins, 'number')['text']}, are two measures of the same thing. "
-             "Whichever of them leads a list, read it as steepness along the run.")
+             f"{mc.LINEAR_CLUSTER_RHO:g} is enough. When two are about equally strong, chance decides which one is kept: "
+             f"p90_grade_pct and along_p90_deg, with a correlation of {cell(twins, 'number')['text']}, are two measures of the "
+             "same thing. Whichever of them leads a list, read it as steepness along the run.")
 
 
 def ablation_gain(row: dict) -> float:
@@ -4392,9 +4400,10 @@ def refit_table(art: dict, metric: str) -> dict:
         note="A difference from \"As frozen, all runs\" is mostly the kind of run: some runs are easier to rate than others. A "
              "difference between the two lines of a check is the effect of fitting without the others. "
              f"For \"{CHECKS['lines_only']}\" it shows what learning from the run areas as well does to the predictions for "
-             "run lines: the areas helped if the frozen candidate is clearly better, and hurt if it is clearly worse. The "
-             "six-class refit is on another scale than all other lines, its frozen line included, because it has six classes: "
-             "compare it with nothing else.")
+             "run lines: a better frozen line speaks for it, a worse one against it. It says no more about the areas than that: "
+             "the frozen settings were chosen with the run areas, and what compares a run with its group still counts them. "
+             "These differences come without intervals, so a small one may be chance. The six-class refit is on another scale "
+             "than all other lines, its frozen line included, because it has six classes: compare it with nothing else.")
 
 
 def beside_the_frozen(refits: pd.DataFrame, kind: str) -> pd.DataFrame:
@@ -4527,8 +4536,9 @@ def misses_part(art: dict) -> dict:
         heading, make_table(
             f"The {len(shown)} largest misses", "Follow a link to see the run on openstreetmap.org; \"3D\" opens it in the 3D "
             "page, on its ground and among its neighbours. A run area has no such link, because that page shows ratings and "
-            "predictions of run lines only; its length is that of its way down. Rating less score: above 0, the official rating "
-            "is harder than the model expects from the terrain.",
+            "predictions of run lines only; its length is that of its way down, or of the straight line between its top and its "
+            "bottom where no way down was found. Rating less score: above 0, the official rating is harder than the model "
+            "expects from the terrain.",
             [("Run", "run", "text"), ("On the map", "map", "text"), ("Mapped as", "mapped_as", "text"),
              ("Resort", "resort", "text"),
              ("Rating in OSM", "rating", "text"),

@@ -755,8 +755,9 @@ def run_segments(runs: pd.DataFrame, group_sizes: pd.Series) -> dict[str, pd.Ser
     Returns:
         A text for each run, by the name of the segment: mapped_as (one of MAPPED_AS), country, longitude_band, dem_class (the
         coarsest heights the run was measured on), in_resort, group_size, length_band (for a run area the length of its way
-        down), gladed, grooming_tagged, ctx_missing (its group is too small for the predictors of block G) and every flag of
-        the cleaning (clean_dataset.FLAGS).
+        down, or of the straight line between its top and its bottom where the path got stuck), gladed, grooming_tagged,
+        ctx_missing (its group is too small for the predictors of block G) and every flag of the cleaning
+        (clean_dataset.FLAGS).
     """
     flags = {name: yes_no(runs[name]) for name in ("gladed", "ctx_missing", *clean_dataset.FLAGS)}
     return {
@@ -1361,8 +1362,9 @@ def sensitivity(frozen: dict, frame: pd.DataFrame, spec: dict, all_runs: pd.Data
         So a difference between the two comes from the fit, while one between a check and the results on all test runs can
         also come from the kind of run. Each check but the last fits on the development runs that qualify and measures on
         those of each test set that do:
-          lines_only: runs mapped as a line. It shows whether learning from the run areas as well helped or hurt the
-            predictions for lines.
+          lines_only: runs mapped as a line. It shows what learning from the run areas as well does to the predictions for
+            lines, and no more about the areas: the settings, tree counts and temperatures were chosen with them, the
+            predictors of block G still count them, and the difference has no interval.
           fine_dem_only: runs without any heights from 10 m or 30 m data.
           no_label_conflict: runs whose merged pieces agree on the rating.
           no_short_flat: runs that are neither very_short nor flat.
