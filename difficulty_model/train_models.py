@@ -20,7 +20,8 @@ feature_spec.json:
 
     1. Describe every candidate predictor and drop weak and repeated ones (variable_analysis.py).
     2. Take each block of predictors out in turn, to see what it is worth (block_ablation). The
-       OSM tags and the local context only join when they lower the RPS by more than one SE.
+       OSM tags, the local context and whether a run is mapped as an area only join when they
+       lower the RPS by more than one SE.
     3. Drop predictors that tell tree models no more than random numbers do (prune_tree_list).
     4. Shorten the list of F1 to at most 15 predictors with sound signs, and bend those whose effect
        is no straight line (refine_linear).

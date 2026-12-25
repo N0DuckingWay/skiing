@@ -33,6 +33,17 @@ ADDED = {"status", "drop_rule", "y", "y6", "trail_id", "split", "cv_fold_r1", "c
          *mc.BLOCKS["G"], *cd.FLAGS} - {"dem_coarse", "is_road"}   # columns of the output that the input lacks
 
 
+def frame_of_lines(**sizes):
+    """make_model_frame with run lines alone: the cleaning has no rules for run areas yet and writes no area_on_line."""
+    return make_model_frame(areas=False, **sizes).drop(columns="area_on_line")
+
+
+@pytest.fixture(scope="module")
+def model_frame():
+    """The shared frame of conftest.py, with run lines alone."""
+    return frame_of_lines()
+
+
 def away(east, north, start=UTAH):
     """The point this many metres east and north of another."""
     return GEOD.fwd(*GEOD.fwd(*start, 90, east)[:2], 0, north)[:2]
@@ -449,7 +460,7 @@ def test_model_frame_fixture_is_complete(model_frame):
 @pytest.mark.parametrize("seed", range(5))
 def test_model_frame_covers_what_the_later_scripts_look_at(seed):
     df = make_model_frame(seed=seed)
-    assert cd.self_checks(df, 660) == [] and set(mc.BLOCKS["X1"] + mc.BLOCKS["X2"]) <= set(df.columns)
+    assert cd.self_checks(frame_of_lines(seed=seed), 660) == [] and set(mc.BLOCKS["X1"] + mc.BLOCKS["X2"]) <= set(df.columns)
     model, dev = df[df["status"] == "model"], df[df["split"] == "dev"]
     band = np.digitize(dev["lon"], [-115, -102, -82])
     assert (dev.groupby(band)["y"].nunique() == 4).all() and set(band) == {0, 1, 2, 3}
@@ -471,6 +482,25 @@ def test_model_frame_covers_what_the_later_scripts_look_at(seed):
     assert (dev[["very_short", "flat", "label_conflict"]].sum() >= 5).all()
     assert 0 < df["slope_p90_grp_rank"].isna().sum() < 30 and 0 < df["sinuosity"].isna().sum() < 30
     assert df["resort"].isna().any() and df["map_link"].str.startswith("https://").all()
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_model_frame_has_run_areas_in_every_split(seed):
+    df, lines = make_model_frame(seed=seed), make_model_frame(seed=seed, areas=False)
+    area, no_path = df["is_area"] == 1, df["elevation_flags"].str.contains("path_straight", na=False)
+    assert (df["mapped_as"] == np.where(area, "area", "line")).all() and not lines["is_area"].any()
+    assert area[no_path].all() and 0.1 < area.mean() < 0.14 and 0.15 < no_path.sum() / area.sum() < 0.25
+    for split in ("dev", "test", "test_in"):
+        own = df["split"] == split
+        assert set(df.loc[own & area, "area_on_line"]) == {0, 1} and (own & no_path).any(), split
+    assert not df.loc[~area, "area_on_line"].any()
+
+    gaps = [*mc.PATH_PREDICTORS, "steepest_100m_grp_rank"]
+    assert df.loc[no_path, gaps].isna().all().all()
+    pd.testing.assert_frame_equal(df[~area], lines[~area], check_dtype=False)          # a line is what it is without areas
+    pd.testing.assert_frame_equal(
+        df.drop(columns=["is_area", "mapped_as", "area_on_line", "elevation_flags", "closed_loop", *gaps]),
+        lines.drop(columns=["is_area", "mapped_as", "area_on_line", "elevation_flags", "closed_loop", *gaps]))
 
 
 def test_model_frame_is_what_the_rules_make_of_it(model_frame):
@@ -527,7 +557,7 @@ FILES = ["difficulty_cleaning.json", "difficulty_cleaning_review.csv", "difficul
 @pytest.fixture(scope="module")
 def big_frame():
     """A dataset as build_dataset.py writes it, large enough for 50 runs of every class in each fold."""
-    df = make_model_frame(n=4000, groups=80).drop(columns=ADDED)
+    df = frame_of_lines(n=4000, groups=80).drop(columns=ADDED)
     df.loc[[10, 11], "difficulty_raw"] = ["Intermediate ", "purple"]
     df.loc[12, ["lifecycle", "name"]] = ["disused", "</script><b>Main & Co</b>"]     # a name must not break the review page
     return df

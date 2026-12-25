@@ -870,7 +870,7 @@ def ratings_table(step: pt.Step, records: dict) -> Markup:
 
 
 def predictor_tables(step: pt.Step, records: dict) -> Markup:
-    """Every predictor by block: what it measures, how often it is missing, and which models use it."""
+    """Every predictor by block: what it measures, also of a run area, how often it is missing, and which models use it."""
     lists, analysis = records.get(LISTS), records.get(ANALYSIS)
     gaps = {} if analysis is None else dict(zip(analysis["variable"], analysis["missing_pct"]))
 
@@ -888,7 +888,8 @@ def predictor_tables(step: pt.Step, records: dict) -> Markup:
         users += [family for family, which in mc.FAMILY_LISTS.items() if name in columns_of(lists, which)]
         return ", ".join(users) or pt.WORDS["used_by_none"]
 
-    head = Markup('<h3>{}</h3>\n<p class="small">{}</p>\n').format(pt.WORDS["predictors_title"], pt.WORDS["predictors_note"])
+    head = Markup('<h3>{}</h3>\n<p class="small">{}</p>\n<p class="small">{}</p>\n').format(
+        pt.WORDS["predictors_title"], pt.WORDS["predictors_note"], fill(pt.WORDS["predictors_of_areas"], step, records))
     columns = [("col_predictor", "text"), ("col_defined", "text"), ("col_missing", "number"), ("col_used", "text")]
     return head + Markup("").join(
         table(escape(md.block_text(block)), columns,

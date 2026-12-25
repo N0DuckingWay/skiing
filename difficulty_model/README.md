@@ -2,7 +2,7 @@
 
 Learns how hard a downhill run is from its terrain. The training labels are the difficulty ratings mappers gave runs in OpenStreetMap; the predictors come from the files the OSM pipeline writes (slope, size, surroundings, tags). The result is three candidate models, tested on runs they never saw, and one dashboard page with every result.
 
-**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from each run's slope samples (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), a 3D page of every resort with its runs (`resort_viewer.py`, with the shapes in `resort_shapes.py` and the text of the page in `resort_page.py`), the pages that say how it was all made (`process_pages.py`, with their words in `process_text.py`), and their tests. The final run on the real data is still to come.
+**Status:** being built. So far there are the settings (`model_config.py`), the steepness figures worked out from the slope samples of each run line and run area (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), a 3D page of every resort with its runs (`resort_viewer.py`, with the shapes in `resort_shapes.py` and the text of the page in `resort_page.py`), the pages that say how it was all made (`process_pages.py`, with their words in `process_text.py`), and their tests. The final run on the real data is still to come. Step 1 puts runs that are mapped as an area into the dataset, but step 2 has no rules for them yet, so it does not work on such a dataset.
 
 ## Requirements
 Everything is in the `coding-projects` conda env: pandas, numpy, scipy, geopandas, scikit-learn, xgboost, statsmodels, joblib, plotly, jinja2 and pytest.
@@ -36,7 +36,7 @@ All results go to `<data-dir>/model/`, which git ignores. A script does nothing 
 
 Run times on the full data:
 
-- Step 1: 50 s and 1.6 to 2.0 GB of memory, 2.6 GB when the per-run steepness figures are remade. It finds 909 groups, the largest with 4.0% of the runs.
+- Step 1: 50 s and 1.6 to 2.0 GB of memory, 2.6 GB when the per-run steepness figures are remade. It finds 909 groups, the largest with 4.0% of the runs. All of this, and what is said of step 2, was measured before run areas were in the dataset.
 - Step 2: 13 s and 0.5 GB. It leaves 27,550 runs for modeling (18,745 for development, 5,502 in the out-of-resort test, 3,303 in the in-resort test); 2,866 are only scored and 313 dropped.
 - Step 3 - timing: to be measured on the final run. A first full run took 24 min 30 s with `--jobs 6` and 2.6 GB.
 - Step 4 - timing: to be measured on the first real run.
@@ -57,17 +57,23 @@ The four classes the models predict, and the OSM ratings (`piste:difficulty`) ea
 `freeride` describes a kind of terrain, not a step on this scale. Freeride and unrated runs get a predicted difficulty but are never used to fit or test a model.
 
 ## Step 1: the dataset (`build_dataset.py`)
-Reads three files of `<data-dir>/out/`: `ski_nature_merged.gpkg` (tags and lines), `ski_elevation.gpkg` (slope samples) and `run_features.gpkg` (surroundings and elevation figures). It asks the PostGIS database for each run's permanent id; without the database that column stays empty.
+Reads three files of `<data-dir>/out/`: `ski_nature_merged.gpkg` (tags, lines and outlines), `ski_elevation.gpkg` (slope samples, and the paths down the run areas) and `run_features.gpkg` (surroundings and elevation figures). It asks the PostGIS database for the permanent id of each run line; without the database that column stays empty. Run areas have no such id.
 
 | File | Contents |
 |---|---|
-| `difficulty_dataset.csv` | One row per downhill run line: its rating as mapped, ids and OSM links, and every candidate predictor |
-| `difficulty_dataset.json` | Input files, settings hash, runs per rating, groups |
+| `difficulty_dataset.csv` | One row per downhill run line, then one per run area: its rating as mapped, ids and OSM links, and every candidate predictor |
+| `difficulty_dataset.json` | Input files, settings hash, number of lines and areas, runs per rating, groups |
 | `run_sample_features.csv/.json` | Steepness figures from the slope samples, kept so that they are measured only once |
 
-The dataset has every column of `run_features.gpkg`. Two of them say nothing here, because only run lines are in it: `mapped_as` is `line` in every row, and `path_length_m`, which only runs mapped as an area have, is empty. Neither is in a block of `model_config.BLOCKS`, so no model uses them.
+The dataset has every column of `run_features.gpkg`. `mapped_as` says whether a row is a run line or a run area, and the predictor `is_area` says the same as 0 or 1. A run that is mapped both ways has a row for each, and nothing is passed from one to the other.
 
-Runs within 2 km of each other, or within 25 km when they belong to the same resort, form a **group** (`group_id`): a resort with its neighbours.
+The figures of a run area mean something slightly different:
+
+- The columns `slope_*`, `flat_pct`, the height range (`vertical_m`), the surroundings and the aspect are about its whole ground, so shares are shares of the ground.
+- The columns `along_*` and `cross_*`, the grades, the stretches (`steepest_*`, `longest_*`, `len_over_*`), `descent_m` and `sinuosity` are about one path down it. `length_m` is the length of that path, the same as `path_length_m`.
+- Where the path gets stuck (flag `path_straight`), the slope along the run is measured on the whole ground in one straight direction. The predictors in `model_config.PATH_PREDICTORS`, which need a path, are then empty.
+
+Runs within 2 km of each other, or within 25 km when they belong to the same resort, form a **group** (`group_id`): a resort with its neighbours. The distance is measured between the starts, middles and ends of the runs; for a run area these are the points of the way down it, or a point on its ground if it has none.
 
 ## Step 2: cleaning and test runs (`clean_dataset.py`)
 Reads `difficulty_dataset.csv`, and the run lines of `ski_nature_merged.gpkg` to find runs mapped twice. It stops if that file, or the code or settings of step 1 (any edit of `model_config.py` counts), changed since step 1: run step 1 again first.

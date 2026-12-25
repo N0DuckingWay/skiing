@@ -443,7 +443,7 @@ def test_pick_recommended_moves_to_a_simpler_candidate_within_one_se():
 # ---------------------------------------------------------------- choosing the predictors (stages 1 to 5)
 
 SELECTION_COLUMNS = ["list", "variable", "stage", "decision", "reason", "cluster", "vif"]  # columns of selection_log.csv
-OPTIONAL = mc.BLOCKS["F"] + mc.BLOCKS["G"]                      # predictors that have to earn their place
+OPTIONAL = [c for block in mc.OPTIONAL_BLOCKS for c in mc.BLOCKS[block]]    # predictors that have to earn their place
 
 
 @pytest.fixture(scope="module")
@@ -483,7 +483,7 @@ def test_model_matrix_holds_only_allowlisted_columns(chosen):
     used = {c for entry in spec.values() for c in entry["columns"]}
     assert used <= set(mc.ALLOWLIST) and not used & mc.NEVER_COLUMNS
     assert set(spec) == {"linear", "linear_full", "tree"} and len(spec["linear"]["columns"]) <= 15
-    assert set(spec["linear"]["columns"]) <= set(spec["linear_full"]["columns"]) | set(mc.BLOCKS["F"] + mc.BLOCKS["G"])
+    assert set(spec["linear"]["columns"]) <= set(spec["linear_full"]["columns"]) | set(OPTIONAL)
     assert {"block_ablation", "permutation_importance", "transforms", "coefficient_stability",
             "selection_stability"} <= set(tables)
     assert {"variable_analysis", "binning", "binning_base", "correlation", "selection_log"} <= set(tables)
@@ -514,10 +514,10 @@ def test_load_training_rows_needs_the_cleaned_dataset(tmp_path):
 # ---------------- stage 2: blocks
 
 def test_ablation_reports_what_the_band_columns_add(dev):
-    cols = [c for c in mc.ALLOWLIST if c not in mc.BLOCKS["F"] + mc.BLOCKS["G"]]
+    cols = [c for c in mc.ALLOWLIST if c not in OPTIONAL]
     spec, _ = va.selection_funnel(dev, dev["y"], cols, allowed=set(cols), expected_sign=mc.EXPECTED_SIGN)
     t = tm.block_ablation(spec, dev, mc.BLOCKS, jobs=4, params=FEW_TREES)
-    assert {"A", "B", "F", "G", "X1", "X2", "B_alone"} <= set(t["block"]) and {"diff", "se", "joins"} <= set(t.columns)
+    assert {"A", "B", "F", "G", "J", "X1", "X2", "B_alone"} <= set(t["block"]) and {"diff", "se", "joins"} <= set(t.columns)
     assert not t.loc[t["block"].isin(["X1", "X2"]), "joins"].any() and t["block"].is_unique
     assert t["se"].gt(0).all() and t["diff"].tolist() == pytest.approx((t["rps"] - t["rps_before"]).tolist())
     alone = t.set_index("block").loc["B_alone"]
@@ -533,26 +533,27 @@ def test_ablation_removes_used_blocks_and_adds_the_others(dev, monkeypatch):
     pretend_scores(monkeypatch, lambda columns: 0.2 - 0.01 * len(useful & set(columns)) + JITTER * ("length_m" in columns))
     spec = lists(dev, ["slope_p90_deg", "length_m", "forest_total_pct"])
     t = tm.block_ablation(spec, dev, mc.BLOCKS, jobs=2).set_index("block")
-    assert t["change"].to_dict() == {b: "added" if b in ("F", "G", "X1", "X2", "B_alone") else "removed" for b in t.index}
+    assert t["change"].to_dict() == {b: "added" if b in ("F", "G", "J", "X1", "X2", "B_alone") else "removed" for b in t.index}
     assert t.loc["A", "diff"] == pytest.approx(0.01) and t.loc["F", "diff"] == t.loc["X1", "diff"] == pytest.approx(-0.01)
     assert t.loc["D", "se"] == pytest.approx(mm.nadeau_bengio_se(JITTER, 800, 200)) and t.loc["E", "diff"] == 0
     assert t.loc[["A", "D", "H", "F"], "n_columns"].tolist() == [1, 1, 0, 5]
     assert t.index[t["joins"]].tolist() == ["F"]                    # geography helps as much, but may never join
 
 
+@pytest.mark.parametrize("block, predictor", [("G", "ele_top_rel"), ("J", "is_area")])
 @pytest.mark.parametrize("gain, joins", [(0.9, False), (1.1, True), (-5, False)])
-def test_a_block_joins_when_it_helps_by_more_than_one_se(dev, monkeypatch, gain, joins):
+def test_a_block_joins_when_it_helps_by_more_than_one_se(dev, monkeypatch, block, predictor, gain, joins):
     se = mm.nadeau_bengio_se(JITTER, 800, 200)
-    pretend_scores(monkeypatch, lambda columns: BASE_RPS - (gain * se + JITTER) * ("ele_top_rel" in columns))
+    pretend_scores(monkeypatch, lambda columns: BASE_RPS - (gain * se + JITTER) * (predictor in columns))
     t = tm.block_ablation(lists(dev, ["slope_p90_deg"]), dev, mc.BLOCKS, jobs=1).set_index("block")
-    assert t.loc["G", "joins"] == joins and not t.loc["F", "joins"]
+    assert t.loc[block, "joins"] == joins and not t["joins"].drop(block).any()
 
 
 def test_joining_blocks_go_through_the_linear_rules_again(dev):
     spec, funnel = va.selection_funnel(dev, dev["y"], ["slope_p90_deg", "length_m"], {"slope_p90_deg", "length_m"},
                                        mc.EXPECTED_SIGN)
-    ablation = pd.DataFrame({"block": ["A", "F", "G", "X1"], "diff": [.1, .001, -.002, -.1], "se": .0005,
-                             "joins": [False, False, True, False]})
+    ablation = pd.DataFrame({"block": ["A", "F", "G", "J", "X1"], "diff": [.1, .001, -.002, .001, -.1], "se": .0005,
+                             "joins": [False, False, True, False, False]})
     both, log = tm.join_blocks(spec, dev, ablation, funnel)
     assert both["tree"]["columns"] == spec["tree"]["columns"] + mc.BLOCKS["G"]
     linear = both["linear_full"]["columns"]
@@ -561,7 +562,7 @@ def test_joining_blocks_go_through_the_linear_rules_again(dev):
     assert both["tree"]["monotone"] == [c for c in both["tree"]["columns"] if c in mc.MONOTONE_UP]
     assert list(log) == SELECTION_COLUMNS and not log.duplicated(["list", "variable", "stage"]).any()
     joined = log[log["list"] == "both"].set_index("variable")
-    assert joined["decision"].to_dict() == dict.fromkeys(mc.BLOCKS["F"], "dropped") | dict.fromkeys(mc.BLOCKS["G"], "kept")
+    assert joined["decision"].to_dict() == dict.fromkeys(OPTIONAL, "dropped") | dict.fromkeys(mc.BLOCKS["G"], "kept")
     assert joined.loc["gladed", "reason"].startswith("block join: ") and "0.0020" in joined.loc["ctx_missing", "reason"]
     again = log[log["list"] == "linear"]
     assert set(again.loc[again["decision"] == "kept", "variable"]) == set(linear) and again["stage"].nunique() == 1
@@ -570,7 +571,7 @@ def test_joining_blocks_go_through_the_linear_rules_again(dev):
 
 def test_no_block_joins_without_a_reason(dev):
     spec = {"linear_full": va.spec_entry(dev, ["slope_p90_deg"]), "tree": va.spec_entry(dev, ["slope_p90_deg"])}
-    ablation = pd.DataFrame({"block": ["F", "G"], "diff": [np.nan, .001], "se": [np.nan, .1], "joins": False})
+    ablation = pd.DataFrame({"block": ["F", "G", "J"], "diff": [np.nan, .001, .001], "se": [np.nan, .1, .1], "joins": False})
     same, log = tm.join_blocks(spec, dev, ablation, pd.DataFrame())
     assert same == spec and set(log["variable"]) == set(OPTIONAL) and (log["decision"] == "dropped").all()
 
@@ -776,7 +777,7 @@ def test_stability_counts_signs_and_survivals():
     assert survival.loc["slope_p90_deg", "tree_folds"] == 0 and not set(survival.index) & set(OPTIONAL)
     # A block that joined is a candidate, also when none of it is left in the lists.
     survival = tm.stability(spec, data, ["G"])[1]
-    assert set(survival["variable"]) == set(mc.ALLOWLIST) - set(mc.BLOCKS["F"])
+    assert set(survival["variable"]) == set(mc.ALLOWLIST) - set(mc.BLOCKS["F"] + mc.BLOCKS["J"])
 
 
 def test_stability_adds_joined_blocks_as_the_real_choice_does():
@@ -788,14 +789,14 @@ def test_stability_adds_joined_blocks_as_the_real_choice_does():
         data[name] = data["slope_p90_grp_z"] + rng.normal(0, noise, len(data))
     data = data.assign(**dict.fromkeys([c for c in mc.ALLOWLIST if c not in data], 1.0))
     stage_1 = [c for c in mc.ALLOWLIST if c not in OPTIONAL]
-    ablation = pd.DataFrame({"block": ["F", "G"], "diff": -0.01, "se": 0.001, "joins": True})
+    ablation = pd.DataFrame({"block": ["F", "G", "J"], "diff": -0.01, "se": 0.001, "joins": True})
 
     def real_lists(runs):
         """The lists after stage 2 when they are made on these runs."""
         spec, log = va.selection_funnel(runs, runs["y"], stage_1, set(stage_1), mc.EXPECTED_SIGN)
         return tm.join_blocks(spec, runs, ablation, log)[0]
 
-    survival = tm.stability(lists(data, ["slope_p90_deg", "length_m"]), data, ["F", "G"])[1].set_index("variable")
+    survival = tm.stability(lists(data, ["slope_p90_deg", "length_m"]), data, ["F", "G", "J"])[1].set_index("variable")
     assert set(survival.index) == set(mc.ALLOWLIST) and (survival["n_folds"] == 5).all()
     assert (survival.loc[["slope_p90_grp_z", "slope_p90_grp_rank", "steepest_100m_grp_rank", "oneway"], "tree_folds"] == 5).all()
     assert survival.loc["oneway", "linear_full_folds"] == 5
@@ -875,7 +876,7 @@ def test_selection_log_covers_every_stage(chosen):
 
 
 def test_build_feature_spec_takes_in_a_block_that_helps():
-    """A full run (not a quick one) on runs whose rating depends on two OSM tags as well: block F joins, G does not."""
+    """A full run (not a quick one) on runs whose rating depends on two OSM tags as well: block F joins, G and J do not."""
     data = signals(slope_p90_deg=1.5, length_m=1, sinuosity=0, gladed=1.5, lit=-1.5)
     data = data.assign(**{c: (data[c] > 0).astype(int) for c in ("gladed", "lit")})
     others = [c for columns in mc.BLOCKS.values() for c in columns if c not in data]
@@ -886,11 +887,11 @@ def test_build_feature_spec_takes_in_a_block_that_helps():
     assert all({"slope_p90_deg", "length_m", "gladed", "lit"} <= set(entry["columns"]) for entry in spec.values())
     assert not log.duplicated(["list", "variable", "stage"]).any()
     again = log[log["stage"] == "redundancy with blocks"]
-    assert set(mc.BLOCKS["F"]) <= set(again["variable"]) and not set(mc.BLOCKS["G"]) & set(again["variable"])
+    assert set(mc.BLOCKS["F"]) <= set(again["variable"]) and not set(mc.BLOCKS["G"] + mc.BLOCKS["J"]) & set(again["variable"])
     assert again.loc[again["decision"] == "kept", "variable"].tolist() == spec["linear_full"]["columns"]
     assert log.loc[log["stage"] == "spline", "variable"].tolist() == spec["linear"]["columns"]
     survival = tables["selection_stability"].set_index("variable")
-    assert set(survival.index) == set(mc.ALLOWLIST) - set(mc.BLOCKS["G"]) and survival.loc["gladed", "tree_folds"] == 5
+    assert set(survival.index) == set(mc.ALLOWLIST) - set(mc.BLOCKS["G"] + mc.BLOCKS["J"]) and survival.loc["gladed", "tree_folds"] == 5
     story = tables["variable_analysis"].set_index("variable")
     for name, entry in spec.items():
         gone = ~story.index.isin(entry["columns"])

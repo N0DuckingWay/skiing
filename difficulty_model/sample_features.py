@@ -3,7 +3,8 @@
 osm_data/elevation.py stores a point about every metre along each run (way_samples), with the
 ground's own slope there and its slope along and across the run. This module turns the samples
 of one run into the predictors of block C (model_config.BLOCKS) and the derived ones of block B.
-It reads and writes no files; build_dataset.py calls it once per run.
+It reads and writes no files; build_dataset.py calls run_sample_features once per run line and
+area_sample_features once per run area.
 
 Samples are unevenly spaced, so every share, mean and percentile weights each sample by the
 length it stands for (elevation.sample_weights), as the pipeline's own steepness bands do.

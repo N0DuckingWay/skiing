@@ -25,12 +25,14 @@ import build_dataset as bd  # noqa: E402
 import model_config as mc  # noqa: E402
 import run_features as rf  # noqa: E402
 from elevation import BAND_COLUMNS, file_signature, line_flags, measure_line, sample_weights, slope_bands  # noqa: E402
-from merge_features import GEOD  # noqa: E402
+from merge_features import GEOD, map_link  # noqa: E402
 
 UTAH, WHISTLER = (-111.5, 40.6), (-122.9, 50.1)
 SIG_A = {"path": "/d/out/ski_nature_merged.gpkg", "size": 10, "mtime_ns": 100}
 SIG_B = {"path": "/d/out/ski_elevation.gpkg", "size": 20, "mtime_ns": 200}
 NO_TAGS = {"piste_grooming": None, "gladed": None, "piste_oneway": None, "highway": None}
+SQUARE = shapely.box(-111.600, 40.500, -111.598, 40.502)
+PATH = shapely.MultiLineString([[(-111.599, 40.502, 100), (-111.599, 40.501, 60), (-111.599, 40.500, 20)]])
 
 
 def path_of(*legs, start=UTAH):
@@ -52,11 +54,33 @@ def sample_rows(osm_key, slopes, kind="run", part=0, step=10.0):
                          "cross_deg": 0.0})
 
 
-def write_samples(path, *frames):
+def cell_rows(osm_key, slopes, along=np.nan, weight=4.0):
+    """area_samples rows of one area: cells of these slopes, and their angles in the straight direction if it has one."""
+    return pd.DataFrame({"layer": "multipolygons", "osm_key": osm_key, "kind": "run_area", "seq": range(len(slopes)),
+                         "weight_m2": weight, "slope_deg": slopes, "along_deg": along,
+                         "cross_deg": np.where(np.isnan(along), np.nan, 1.0)})
+
+
+def write_samples(path, *frames, layer="way_samples"):
     rows = pd.concat(frames, ignore_index=True)
     points = gpd.GeoDataFrame(rows, geometry=[shapely.Point(UTAH)] * len(rows), crs=4326)
-    pyogrio.write_dataframe(points, path, layer="way_samples")
+    pyogrio.write_dataframe(points, path, layer=layer)
     return path
+
+
+def write_area_layers(path, cells, path_samples, paths):
+    """Write the three layers of run areas. As in elevation.py, each is there also when it has no rows.
+
+    Args:
+        path: ski_elevation.gpkg.
+        cells: Frames of cell_rows.
+        path_samples: Frames of sample_rows with the kind run_area.
+        paths: osm_key to the line of area_paths.
+    """
+    write_samples(path, *(cells or [cell_rows("w0", [1.0])[:0]]), layer="area_samples")
+    write_samples(path, *(path_samples or [sample_rows("w0", [1.0], kind="run_area")[:0]]), layer="area_path_samples")
+    lines = gpd.GeoDataFrame({"osm_key": pd.Series(list(paths), dtype=str)}, geometry=list(paths.values()), crs=4326)
+    pyogrio.write_dataframe(lines, path, layer="area_paths", geometry_type="MultiLineString Z")
 
 
 # ---------------------------------------------------------------- one run at a time
@@ -180,6 +204,30 @@ def test_shape_features_do_not_depend_on_the_order_of_the_parts():
         assert shape_of(shapely.MultiLineString(parts))["sinuosity"] == pytest.approx(800 / 810, abs=1e-4)
 
 
+def test_place_and_points_of_an_area_come_from_its_path_and_outline():
+    f = bd.area_shape(SQUARE, PATH, 222.1)
+    assert f["sinuosity"] == pytest.approx(1, abs=0.001)
+    assert f["points"][:, 1] == pytest.approx([40.502, 40.501, 40.500])
+    assert SQUARE.contains(shapely.Point(f["lon"], f["lat"]))
+    assert set(f) == set(shape_of(path_of((0, 100)))) and f["map_link"] == map_link(SQUARE)
+
+
+def test_level_area_has_a_place_and_no_sinuosity():
+    level = bd.area_shape(SQUARE, None, math.nan)
+    assert math.isnan(level["sinuosity"]) and np.isfinite(level["points"]).all()
+    assert level["points"].tolist() == [[level["lon"], level["lat"]]] * 3 and level["map_link"] == map_link(SQUARE)
+
+
+@pytest.mark.parametrize("outline", [
+    shapely.box(0, 0, 3, 3).difference(shapely.box(1, 1, 2, 2)),                    # its middle is a hole
+    shapely.MultiPolygon([shapely.box(0, 0, 1, 1), shapely.box(4, 0, 6, 1)]),       # its middle is between the parts
+    shapely.Polygon([(0, 0), (2, 2), (2, 0), (0, 2)]),                              # drawn across itself
+])
+def test_the_place_of_an_area_is_on_its_ground(outline):
+    f = bd.area_shape(outline, None, math.nan)
+    assert shapely.make_valid(outline).contains(shapely.Point(f["lon"], f["lat"]))
+
+
 def test_country_of():
     assert bd.country_of("CGVD2013", 50.1, -122.9) == "CA" and bd.country_of("CGVD2013;NAVD88", 49.4, -123.2) == "CA"
     assert bd.country_of("NAVD88", 49.38, -123.08) == "CA"      # Grouse Mountain on USGS data
@@ -226,6 +274,34 @@ def test_iter_run_samples_keeps_parts_and_leaves_out_lifts(tmp_path, chunk_rows)
     assert found == {"w1": ([0, 0, 0, 1, 1], [10, 10, 10, 20, 20]), "w2": ([0], [30])}
 
 
+def path_rows(osm_key, slopes):
+    return sample_rows(osm_key, slopes, kind="run_area")
+
+
+@pytest.mark.parametrize("chunk_rows", [1, 4, 100])
+def test_iter_area_samples_brings_the_cells_and_the_path_of_an_area_together(tmp_path, chunk_rows):
+    """The two layers can have the areas in different orders. A straight area and a level one have no path."""
+    gpkg = tmp_path / "e.gpkg"
+    write_area_layers(gpkg, [cell_rows("w1", [10.0, 20.0, np.nan], weight=[4.0, 2.0, 1.0]),
+                             cell_rows("r2", [30.0] * 5, along=[25.0, -3.0, 25.0, 25.0, 25.0]),
+                             cell_rows("w3", [1.0]), cell_rows("w4", [40.0] * 2)],
+                      [path_rows("w4", [35.0] * 3), path_rows("w1", [12.0] * 6)], {"w1": PATH})
+    found = {key: figures for key, *figures in bd.iter_area_samples(gpkg, chunk_rows)}
+    assert list(found) == ["w1", "r2", "w3", "w4"]
+    slope, weight, along, cross, path = found["w1"]
+    np.testing.assert_array_equal(slope, [10, 20, np.nan])
+    assert weight.tolist() == [4, 2, 1] and np.isnan(along).all() and np.isnan(cross).all()
+    assert [a.tolist() for a in path] == [[0] * 6, [0, 10, 20, 30, 40, 50], [12] * 6, [12] * 6, [0] * 6]
+    slope, weight, along, cross, path = found["r2"]
+    assert along.tolist() == [25, -3, 25, 25, 25] and cross.tolist() == [1] * 5 and path is None
+    assert found["w3"][-1] is None and found["w4"][-1][2].tolist() == [35] * 3
+
+
+def test_iter_area_samples_of_a_map_without_areas(tmp_path):
+    write_area_layers(tmp_path / "e.gpkg", [], [], {})
+    assert list(bd.iter_area_samples(tmp_path / "e.gpkg")) == []
+
+
 # ---------------------------------------------------------------- checks
 
 
@@ -240,8 +316,9 @@ def test_mismatched_manifests_are_refused():
 
 
 def checked_frame(n):
-    """A frame of n runs that passes every self-check."""
+    """A frame of n run lines that passes every self-check."""
     df = pd.DataFrame({"osm_key": [f"w{i}" for i in range(n)], "group_id": "g0", "aerialway": None,
+                       "is_area": 0, "elevation_flags": None,
                        "forest_total_pct": 100.0, "max_grade_pct": 250.0, "avg_grade_pct": 120.0, "avg_grade_drawn_pct": 120.0})
     return df.assign(**{c: 12.5 for c in BAND_COLUMNS}, **{f"chk_{c}": 12.52 for c in BAND_COLUMNS})
 
@@ -267,6 +344,22 @@ def test_self_checks_band_limits():
         assert "along_30_40_pct" in bd.self_checks(good.assign(chk_along_30_40_pct=column), 1000)[0]
     none = good.assign(**{c: math.nan for c in good if c.endswith("30_40_pct")})
     assert bd.self_checks(none, 1000) == []                          # missing on both sides is agreement
+
+
+def test_bands_of_lines_and_of_both_kinds_of_areas_are_checked_apart():
+    """A few straight areas are so small a share of all rows that they could all be wrong without being noticed."""
+    good = checked_frame(1000)
+    straight, traced = good.index >= 995, (good.index >= 970) & (good.index < 995)
+    good = good.assign(is_area=(straight | traced).astype(int),
+                       elevation_flags=pd.Series(["path_wide;path_straight" if s else None for s in straight], dtype="str"))
+    assert bd.self_checks(good, 1000) == []
+    names = {"straight": straight, "path": traced}
+    for name, rows in names.items():
+        [message] = bd.self_checks(good.assign(chk_along_30_40_pct=good["along_30_40_pct"].mask(rows, 60.0)), 1000)
+        assert "along_30_40_pct" in message and "areas" in message
+        assert name in message and not [other for other in names if other != name and other in message]
+    [message] = bd.self_checks(good.assign(chk_along_30_40_pct=good["along_30_40_pct"].mask(good["is_area"] == 0, 60.0)), 1000)
+    assert "run lines" in message
 
 
 @pytest.mark.parametrize("change, message", [
@@ -316,27 +409,54 @@ def tag_row(osm_id, geometry, **columns):
                     "geometry": geometry} | columns
 
 
+def area_row(osm_key, geometry, **columns):
+    """One row of the multipolygons layer, a relation ("r8") or a closed way ("w7"). It has no piste_oneway and highway."""
+    empty = dict.fromkeys(("osm_id", "osm_way_id", "name", "piste_name", "aerialway", "landuse", "piste_difficulty",
+                           "piste_grooming", "gladed", "other_tags", "merge_conflicts"))
+    return empty | {"osm_id" if osm_key[0] == "r" else "osm_way_id": osm_key[1:], "piste_type": "downhill",
+                    "merged_ids": osm_key, "merged_count": 1, "geometry": geometry} | columns
+
+
 def write_layers(path, **layers):
     for layer, rows in layers.items():
         pyogrio.write_dataframe(gpd.GeoDataFrame(rows, crs=4326), path, layer=layer, promote_to_multi=False)
 
 
-def write_run_features(out, runs, samples):
+def stored_bands(samples, cells):
+    """The steepness bands that elevation.py stores for a run.
+
+    Args:
+        samples: Its samples; of an area those of its path, none if it has no path.
+        cells: The cells of an area, no rows for a line.
+
+    Returns:
+        The columns BAND_COLUMNS, NaN where nothing was measured.
+    """
+    steps = [sample_weights(part["dist_m"].to_numpy()) for _, part in samples.groupby("part")]
+    along = samples["along_deg"].to_numpy(), np.concatenate([np.empty(0), *steps])
+    slope = samples["slope_deg"].to_numpy(), along[1]
+    if len(cells):
+        slope = cells["slope_deg"].to_numpy(), cells["weight_m2"].to_numpy()
+        along = along if len(samples) else (cells["along_deg"].to_numpy(), slope[1])
+    return dict.fromkeys(BAND_COLUMNS, np.nan) | slope_bands(*slope) | slope_bands(*along, "along")
+
+
+def write_run_features(out, runs, samples, cells):
     """Write run_features.gpkg and its manifest, with the columns run_features.py itself would write.
 
     Args:
         out: The out/ folder, already holding the merged and elevation GeoPackages.
-        runs: One dict per run: osm_key, geometry, name, resort, vertical_datum, elevation flags.
-        samples: The rows of way_samples, for the bands.
+        runs: One dict per run: osm_key, geometry, name, resort, vertical_datum, elevation flags. Areas also have the
+            columns in which they differ from a line.
+        samples: The rows of way_samples and area_path_samples, for the bands.
+        cells: The rows of area_samples.
     """
     rows = []
     for run in runs:
-        own = samples[samples["osm_key"] == run["osm_key"]]
-        weight = np.concatenate([sample_weights(p["dist_m"].to_numpy()) for _, p in own.groupby("part")])
-        bands = slope_bands(own["slope_deg"].to_numpy(), weight) | slope_bands(own["along_deg"].to_numpy(), weight, "along")
         figures = dict.fromkeys(rf.ELEVATION_COLUMNS, 1.0) | {
             "ascent_m": 80.0, "descent_m": 2.0, "ele_min": 2000.0, "ele_max": 2090.0, "aspect_main": "N", "dem_source": "s",
             "mapped_as": "line", "path_length_m": np.nan}
+        bands = stored_bands(*(rows_[rows_["osm_key"] == run["osm_key"]] for rows_ in (samples, cells)))
         rows.append(figures | bands | {"layer": "lines", "kind": "run", "measure": "length", "gladed": None, "flags": None,
                                        "length_2d_m": GEOD.geometry_length(run["geometry"]), "area_m2": np.nan} | run)
     runs = pd.DataFrame(rows)
@@ -348,15 +468,30 @@ def write_run_features(out, runs, samples):
         "input_snapshot": "2026-11-08T21:21:00Z"}))
 
 
-@pytest.fixture
-def data_dir(tmp_path, monkeypatch):
-    """A data folder with three runs (two of one resort, one far away in Canada), a lift, a run route and a run area."""
-    out = tmp_path / "out"
-    out.mkdir()
+def write_inputs(folder, with_areas=True):
+    """Write a data folder with three run lines (two of one resort, one far away in Canada), a lift and a run route.
+
+    With areas it also has: w7, a closed way around w1 with a path; r8, a relation of two parts, one with a hole, on its own
+    in Colorado, measured in the straight direction; w9, level ground at the resort in Canada; and the outline of a resort,
+    which is no run although it is tagged downhill.
+
+    Returns:
+        The folder.
+    """
+    out = folder / "out"
+    out.mkdir(parents=True)
     near = GEOD.fwd(*UTAH, 90, 300)[:2]
     w1, w3 = path_of((0, 200)), path_of((0, 50), start=WHISTLER)
     w2 = shapely.MultiLineString([path_of((0, 100), start=near), path_of((0, 90), start=GEOD.fwd(*near, 0, 110)[:2])])
     conflicts = {"piste:difficulty": {"values": ["easy", "Intermediate "], "chosen": "Intermediate "}}
+    w7, w9 = w1.buffer(0.0002), shapely.Point(WHISTLER).buffer(0.0005)
+    r8 = shapely.MultiPolygon([shapely.box(-106, 39.5, -105.998, 39.502).difference(shapely.box(-105.9995, 39.5005, -105.9985, 39.5015)),
+                               shapely.box(-105.997, 39.5, -105.996, 39.501)])
+    areas = [
+        area_row("w7", w7, name="Easy Street", piste_difficulty="expert", piste_grooming="mogul", gladed="yes",
+                 other_tags="{'piste:oneway': 'yes', 'highway': 'track', 'piste:difficulty:signed': 'black'}"),
+        area_row("r8", r8, piste_difficulty="easy", merged_ids="r8;w88", merged_count=2, other_tags="{'highway': 'no'}"),
+        area_row("w9", w9), area_row("w10", w1.buffer(0.01), landuse="winter_sports", piste_difficulty="easy")]
     write_layers(
         out / "ski_nature_merged.gpkg",
         lines=[tag_row("1", w1, name="Easy Street", piste_difficulty="easy", piste_grooming="classic",
@@ -367,19 +502,41 @@ def data_dir(tmp_path, monkeypatch):
                tag_row("3", w3, piste_type="downhill;nordic"),
                tag_row("4", w1, piste_type=None, aerialway="chair_lift"), tag_row("5", w1, piste_type="nordic")],
         multilinestrings=[{"osm_id": "6", "name": None, "piste_name": None, "piste_type": "downhill", "geometry": w2}],
-        multipolygons=[{"osm_id": None, "osm_way_id": "7", "name": None, "piste_name": None, "piste_type": "downhill",
-                        "aerialway": None, "landuse": None, "geometry": w1.buffer(0.001)}])
+        multipolygons=areas if with_areas else areas[-1:])
+
     samples = [sample_rows("w4", [5.0] * 21, kind="lift"), sample_rows("w1", np.linspace(5, 33.3, 21)),
                sample_rows("w2", [12.0] * 11), sample_rows("w2", [41.0] * 10, part=1), sample_rows("w3", [22.0] * 6)]
-    write_samples(out / "ski_elevation.gpkg", *samples)
-    write_run_features(out, [
+    down = [path_rows("w7", np.linspace(5, 33.3, 21))] if with_areas else []
+    cells = [cell_rows("r8", [25.0] * 8, along=[20.0] * 8), cell_rows("w9", [1.0] * 6),
+             cell_rows("w7", [10.0, 20.0, 30.0, 40.0] * 5, weight=[4.0, 4.0, 2.0, 2.0] * 5)] if with_areas else []
+    straight = shapely.LineString([(-105.9998, 39.5018, 2090), (-105.9998, 39.5002, 2000)])
+    paths = {"w7": shapely.MultiLineString([[(*UTAH, 2000.0), (*GEOD.fwd(*UTAH, 0, 200)[:2], 2090.0)][::-1]]),
+             "r8": shapely.MultiLineString([straight])} if with_areas else {}
+    elev = write_samples(out / "ski_elevation.gpkg", *samples)
+    write_area_layers(elev, cells, down, paths)
+
+    as_area = {"layer": "multipolygons", "kind": "run_area", "measure": "area", "mapped_as": "area", "area_m2": 5000.0,
+               "length_2d_m": np.nan, "length_3d_m": np.nan, "vertical_datum": "NAVD88", "resort": None, "name": None}
+    no_way_down = dict.fromkeys(("ele_start", "ele_end", "drop_m", "ascent_m", "descent_m"), np.nan)
+    level = no_way_down | dict.fromkeys(("avg_grade_pct", "max_grade_pct", "p90_grade_pct", "cross_p90_deg"), np.nan)
+    runs = [
         {"osm_key": "w1", "geometry": w1, "name": "Easy Street", "resort": "X", "vertical_datum": "NAVD88"},
         {"osm_key": "w2", "geometry": w2, "name": "Deep Glade", "resort": "X", "vertical_datum": "NAVD88",
          "gladed": "yes", "flags": "steep;coarse"},
         {"osm_key": "w3", "geometry": w3, "name": None, "resort": None, "vertical_datum": "CGVD2013"},
-    ], pd.concat(samples))
-    monkeypatch.setattr(bd, "read_feature_ids", lambda: {"w1": "w1", "w2": "w22"})
-    return tmp_path
+        as_area | {"osm_key": "r8", "geometry": r8, "path_length_m": 178.0, "flags": "path_straight;path_wide"} | no_way_down,
+        as_area | {"osm_key": "w7", "geometry": w7, "name": "Easy Street", "resort": "X", "gladed": "yes",
+                   "path_length_m": 200.0},
+        as_area | {"osm_key": "w9", "geometry": w9, "path_length_m": np.nan} | level]
+    write_run_features(out, runs if with_areas else runs[:3], pd.concat([*samples, *down]), pd.concat(cells or [cell_rows("w0", [])]))
+    return folder
+
+
+@pytest.fixture
+def data_dir(tmp_path, monkeypatch):
+    """The data folder of write_inputs with its areas. The database knows the way w7 as a line."""
+    monkeypatch.setattr(bd, "read_feature_ids", lambda: {"w1": "w1", "w2": "w22", "w7": "w7"})
+    return write_inputs(tmp_path)
 
 
 def build(data_dir, *options):
@@ -389,7 +546,8 @@ def build(data_dir, *options):
 
 def test_build_writes_one_row_per_run_line(data_dir):
     df = mc.read_table(build(data_dir)).set_index("osm_key")
-    assert df.index.tolist() == ["w1", "w2", "w3"]
+    assert df.index.tolist()[:3] == ["w1", "w2", "w3"]
+    df = df[df["is_area"] == 0]
     assert df["difficulty_raw"].tolist()[:2] == ["easy", "Intermediate "] and pd.isna(df.loc["w3", "difficulty_raw"])
     assert df.loc["w1", "group_id"] == df.loc["w2", "group_id"] != df.loc["w3", "group_id"]
     assert df["country"].tolist() == ["US", "US", "CA"]
@@ -409,10 +567,84 @@ def test_build_writes_one_row_per_run_line(data_dir):
     assert df.loc["w2", "avg_grade_pct"] == pytest.approx(100 * (80 - 2) / df.loc["w2", "length_m"])
 
 
-def test_dataset_says_line_or_area_but_no_model_reads_it(data_dir):
+def test_build_adds_one_row_per_run_area_after_the_lines(data_dir):
     df = mc.read_table(build(data_dir))
-    assert df["mapped_as"].tolist() == ["line"] * 3
-    assert df["path_length_m"].isna().all()             # only a run area has a path
+    assert df["osm_key"].tolist()[:3] == ["w1", "w2", "w3"] and set(df["osm_key"][3:]) == {"w7", "r8", "w9"} and len(df) == 6
+    assert df["is_area"].tolist() == [0, 0, 0, 1, 1, 1] and df["mapped_as"].tolist() == ["line"] * 3 + ["area"] * 3
+    df = df.set_index("osm_key").loc[["w7", "r8", "w9"]]
+    np.testing.assert_array_equal(df["length_m"], [200, 178, np.nan])
+    np.testing.assert_array_equal(df["length_m"], df["path_length_m"])
+    # Its own tags, two of which have no column in this layer.
+    assert df["difficulty_raw"].tolist()[:2] == ["expert", "easy"] and pd.isna(df.loc["w9", "difficulty_raw"])
+    assert df["oneway"].tolist() == [1, 0, 0] and df["is_road"].tolist() == [1, 0, 0]
+    assert df["gladed"].tolist() == [1, 0, 0] and df["grooming_cat"].tolist() == ["mogul", "untagged", "untagged"]
+    assert df["has_label_like_tag"].tolist() == [1, 0, 0] and df["merged_ids"].tolist() == ["w7", "r8;w88", "w9"]
+    assert df["n_parts"].tolist() == [1] * 3 and df["n_slope_samples"].tolist() == [20, 8, 6]
+    assert df["feature_id"].isna().all()                    # the permanent ids are for lines, also where a way has one
+    assert df["country"].tolist() == ["US", "US", "CA"]
+
+
+def test_an_area_joins_the_group_of_the_lines_around_it(data_dir):
+    group = mc.read_table(build(data_dir)).set_index("osm_key")["group_id"]
+    assert group["w7"] == group["w1"] and group["w9"] == group["w3"]
+    assert (group == group["r8"]).sum() == 1                # a resort without a line
+
+
+def test_the_place_of_an_area_lies_on_it(data_dir):
+    df = mc.read_table(build(data_dir)).set_index("osm_key")
+    shapes = bd.read_run_areas(data_dir / "out" / "ski_nature_merged.gpkg").set_index("osm_key")["geometry"]
+    for key, outline in shapes.items():
+        assert outline.contains(shapely.Point(df.loc[key, "lon"], df.loc[key, "lat"])), key
+        assert df.loc[key, "map_link"] == map_link(outline)
+
+
+def test_only_the_predictors_of_a_path_are_missing_without_one(data_dir):
+    df = mc.read_table(build(data_dir)).set_index("osm_key")
+    predictors = [c for c in mc.ALLOWLIST if c not in mc.BLOCKS["G"]]
+    missing = {key: {c for c in predictors if pd.isna(df.loc[key, c])} for key in df.index}
+    assert missing["w1"] == missing["w7"] == set()
+    assert missing["r8"] == set(mc.PATH_PREDICTORS)
+    assert missing["w9"] >= {*mc.PATH_PREDICTORS, "length_m", "along_p50_deg", "along_over_20_pct"}
+    assert df.loc["w9", ["flat_pct", "vertical_m", "forest_inside_pct"]].notna().all()
+    # The stretches of w7 are those of its path, which has the angles of w1; its shares are those of the ground.
+    assert df.loc["w7", "steepest_100m_deg"] == df.loc["w1", "steepest_100m_deg"]
+    assert df.loc["w7", "slope_over_30_pct"] == pytest.approx(100 / 3) and df.loc["w7", "sinuosity"] == pytest.approx(1, abs=1e-3)
+    assert df.loc["w7", ["descent_m", "avg_grade_pct"]].tolist() == [80, 1] and df.loc["r8", "avg_grade_pct"] == 1
+
+
+def test_run_areas_change_nothing_about_the_run_lines(data_dir, tmp_path):
+    with_areas = mc.read_table(build(data_dir))
+    alone = mc.read_table(build(write_inputs(tmp_path / "lines only", with_areas=False)))
+    assert alone["osm_key"].tolist() == ["w1", "w2", "w3"] and list(alone) == list(with_areas)
+    # A column with a gap in the row of an area is read as another type.
+    pd.testing.assert_frame_equal(with_areas[:3], alone, check_exact=True, check_dtype=False)
+
+
+def test_read_run_areas_gives_the_columns_of_the_lines(data_dir):
+    merged = data_dir / "out" / "ski_nature_merged.gpkg"
+    areas = bd.read_run_areas(merged)
+    assert list(areas) == list(bd.read_run_lines(merged))
+    assert sorted(areas["osm_key"]) == ["r8", "w7", "w9"]       # not the outline of a resort
+    w7 = areas.set_index("osm_key").loc["w7"]
+    assert (w7["piste_oneway"], w7["highway"], w7["piste_difficulty"]) == ("yes", "track", "expert")
+
+
+@pytest.mark.parametrize("layer", ["area_samples", "area_path_samples", "area_paths"])
+def test_an_elevation_file_without_run_areas_is_refused(data_dir, layer):
+    build(data_dir)                                         # the figures are at hand, and still it must stop
+    path, features = (data_dir / "out" / name for name in ("ski_elevation.gpkg", "run_features.json"))
+    others = {name: pyogrio.read_dataframe(path, layer=name) for name, _ in pyogrio.list_layers(path) if name != layer}
+    path.unlink()
+    write_layers(path, **others)
+    features.write_text(json.dumps(json.loads(features.read_text()) | {"elevation": file_signature(path)}))
+    with pytest.raises(SystemExit, match=f"has no layer {layer}. Run osm_data/elevation.py first"):
+        build(data_dir)
+
+
+def test_dataset_says_line_or_area_twice_and_models_read_only_one(data_dir):
+    df = mc.read_table(build(data_dir))
+    assert ((df["mapped_as"] == "area") == df["is_area"]).all()
+    assert df.loc[df["is_area"] == 0, "path_length_m"].isna().all()             # only a run area has a path
     assert not {"mapped_as", "path_length_m"} & {c for block in mc.BLOCKS.values() for c in block}
 
 
@@ -428,13 +660,15 @@ def test_build_manifest(data_dir):
     path = build(data_dir)
     manifest = json.loads(path.with_suffix(".json").read_text())
     assert {"input_snapshot", "inputs", "rules_hash", "rows_by_raw_label", "groups", "untagged_counts",
-            "feature_ids_attached"} <= set(manifest)
+            "feature_ids_attached", "rows_by_mapped_as"} <= set(manifest)
     assert manifest["input_snapshot"] == "2026-11-08T21:21:00Z" and manifest["feature_ids_attached"] is True
     assert manifest["inputs"] == {name: file_signature(data_dir / "out" / f"{name}.gpkg")
                                   for name in ("ski_nature_merged", "ski_elevation", "run_features")}
-    assert manifest["rows_by_raw_label"] == {"easy": 1, "Intermediate ": 1, "(no label)": 1}
-    assert manifest["groups"]["n_groups"] == 2 and set(manifest["groups"]) == {"n_groups", "largest_share", "rebuilt"}
-    assert manifest["untagged_counts"] == {"gladed": 2, "grooming_cat": 2, "lit": 2, "oneway": 2, "is_road": 2}
+    assert manifest["rows"] == 6 and manifest["rows_by_mapped_as"] == {"line": 3, "area": 3}
+    assert manifest["rows_by_raw_label"] == {"easy": 2, "Intermediate ": 1, "expert": 1, "(no label)": 2}
+    assert manifest["without_feature_id"] == 1                      # w3; areas never have one
+    assert manifest["groups"]["n_groups"] == 3 and set(manifest["groups"]) == {"n_groups", "largest_share", "rebuilt"}
+    assert manifest["untagged_counts"] == {"gladed": 4, "grooming_cat": 4, "lit": 5, "oneway": 4, "is_road": 3}
 
 
 def test_build_without_a_database(data_dir, monkeypatch):
@@ -452,6 +686,7 @@ def test_second_build_does_nothing_and_a_forced_one_reuses_the_samples(data_dir,
     path = build(data_dir)
     before, written = path.read_bytes(), path.stat().st_mtime_ns
     monkeypatch.setattr(bd, "iter_run_samples", no_scan)
+    monkeypatch.setattr(bd, "iter_area_samples", no_scan)
     build(data_dir)
     assert path.stat().st_mtime_ns == written
     build(data_dir, "--force")
@@ -479,15 +714,15 @@ def test_changed_input_rebuilds_the_dataset(data_dir):
     features.unlink()
     pyogrio.write_dataframe(changed, features, layer="run_features")
     build(data_dir)
-    assert mc.read_table(path)["resort"].tolist() == ["Y"] * 3
+    assert mc.read_table(path)["resort"].tolist() == ["Y"] * 6
 
 
-@pytest.mark.parametrize("part", ["elevation", "sample_features.py", "model_config.py", "elevation.py"])
+@pytest.mark.parametrize("part", ["elevation", "sample_features.py", "model_config.py", "elevation.py", "build_dataset.py"])
 def test_samples_are_read_again_when_their_file_or_code_changed(data_dir, monkeypatch, part):
     build(data_dir)
     cache = data_dir / "model" / "run_sample_features.json"
     recorded = json.loads(cache.read_text())
-    assert set(recorded) == {"elevation", "sample_features.py", "model_config.py", "elevation.py"}
+    assert set(recorded) == {"elevation", "sample_features.py", "model_config.py", "elevation.py", "build_dataset.py"}
     cache.write_text(json.dumps(recorded | {part: "something else"}))
     monkeypatch.setattr(bd, "iter_run_samples", no_scan)
     with pytest.raises(AssertionError, match="read again"):
@@ -496,7 +731,7 @@ def test_samples_are_read_again_when_their_file_or_code_changed(data_dir, monkey
 
 def test_report_writes_nothing(data_dir, capsys):
     build(data_dir, "--report")
-    assert not (data_dir / "model").exists() and '"n_groups": 2' in capsys.readouterr().out
+    assert not (data_dir / "model").exists() and '"n_groups": 3' in capsys.readouterr().out
 
 
 def test_failed_self_check_stops_before_writing(data_dir, monkeypatch):

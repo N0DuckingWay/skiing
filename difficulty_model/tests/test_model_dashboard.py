@@ -1825,9 +1825,9 @@ def test_a_block_that_joined_adds_to_the_funnel(art):
     log = art["selection_log"].copy()
     log.loc[(log["stage"] == "block join") & log["variable"].isin(mc.BLOCKS["F"]), "decision"] = "kept"
     [before] = [row["cells"] for row in table(section(art, "variables"), "Predictors left")["rows"]
-                if row["cells"][0]["text"].startswith("Tags and local context")]
+                if row["cells"][0]["text"].startswith("Tags, local context")]
     [after] = [row["cells"] for row in table(section(art | {"selection_log": log}, "variables"), "Predictors left")["rows"]
-               if row["cells"][0]["text"].startswith("Tags and local context")]
+               if row["cells"][0]["text"].startswith("Tags, local context")]
     assert after[3]["sort"] == before[3]["sort"] + len(mc.BLOCKS["F"])
 
 

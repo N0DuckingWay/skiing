@@ -56,7 +56,7 @@ CANADA_MIN_LON = -128       # ... east of this (so not in Alaska) is in Canada, 
 SHARE_SLACK_PCT = 0.15      # a share may pass 0 or 100 by this much: forest_total_pct adds two rounded shares
 BAND_GAP_MEDIAN_PCT = 0.05  # the bands worked out from the samples must match the pipeline's: median gap under this ...
 BAND_GAP_PCT = 2            # ... and a gap of more points than this ...
-BAND_GAP_SHARE = 0.01       # ... in less than this share of the runs
+BAND_GAP_SHARE = 0.01       # ... in less than this share of the run lines, and of each kind of run area by itself
 
 # ---------------------------------------------------------------- run rules
 
@@ -78,6 +78,9 @@ MAX_CLASS_GAP = 0.05        # each class's share of a fold may differ by this mu
 MIN_FOLD_CLASS_ROWS = 50    # every development fold must hold this many rows of each class
 MAX_SPLIT_TRIES = 50        # seeds tried for one split into folds before giving up
 IN_RESORT_SHARE = 0.15      # share of the trails outside the out-of-resort test set held out as the in-resort one
+AREA_LINK_M = 50            # a run area and a run line are on the same ground when this much of the line is inside the area ...
+AREA_LINK_SHARE = 0.5       # ... or, if that is less, this share of the line or of the area's longer side; and two areas are
+                            # when they share this much of the smaller one
 
 # ---------------------------------------------------------------- groups of runs
 
@@ -106,6 +109,8 @@ TRAVERSE_ALONG_DEG = 5                  # ... crossed with a slope along the run
 
 # ---------------------------------------------------------------- predictors
 
+# "Share of length" stands for a run line. Of a run area, a slope_ column is a share of its ground, and an along_ column one
+# of its path down (or of its ground too, where it has no path).
 RANGE_BAND_COLUMNS = [f"{kind}_{band}_pct" for kind in ("slope", "along")   # share of length in each steepness band
                       for band in ("10_20", "20_30", "30_40", "40_50", "50_90")]
 OVER_BAND_COLUMNS = [f"{kind}_over_{deg}_pct" for kind in ("slope", "along")  # share of length at or above each angle
@@ -120,7 +125,7 @@ NAME_KEYWORDS = {  # flag -> words that set it when one is a whole word of the r
     "name_park": ("park", "pipe"),
 }
 
-# Candidate predictors by block. A model may use blocks A-I only; X1 and X2 are diagnostics.
+# Candidate predictors by block. A model may use blocks A-J only; X1 and X2 are diagnostics.
 BLOCKS: dict[str, list[str]] = {
     # Slope summary.
     "A": ["slope_mean_deg", "slope_p90_deg", "slope_max_deg", "cross_p90_deg", "max_grade_pct", "p90_grade_pct",
@@ -148,11 +153,16 @@ BLOCKS: dict[str, list[str]] = {
     "H": ["dem_coarse"],
     # Aspect.
     "I": ["northness", "eastness", "aspect_spread"],
+    # Whether the run is mapped as an area, 1, or as a line, 0 (used only if it improves the models).
+    "J": ["is_area"],
     # Diagnostics only: geography and name keywords.
     "X1": ["lat", "lon", "country"],
     "X2": list(NAME_KEYWORDS),
 }
 ALLOWLIST = [c for block, columns in BLOCKS.items() if not block.startswith("X") for c in columns]  # models use only these
+PATH_PREDICTORS = ("steepest_50m_deg", "steepest_100m_deg", "steepest_200m_deg", "steepest_100m_along_deg",
+                   "longest_over_25_m", "longest_over_30_m", "len_over_30_m", "descent_m", "ascent_share",
+                   "sinuosity")     # missing for a run area whose path down gets stuck: they need one way from top to bottom
 LINEAR_EXCLUDE = RANGE_BAND_COLUMNS + ["slope_0_10_pct", "along_under_10_pct"]  # linear models use the "over" shares
 NEVER_COLUMNS = {"name", "resort", "lat", "lon", "country", "feature_id", "osm_key", "group_id", "merge_conflicts",
                  "merged_ids", "merged_count", "y", "y6", "difficulty_raw", "drop_m", "ele_start", "ele_end",
@@ -228,7 +238,7 @@ PO_LIMIT_SE = 2             # slopes of two thresholds further apart than this m
 # ---------------------------------------------------------------- choosing the predictors while training
 
 # Used by train_models.py.
-OPTIONAL_BLOCKS = ("F", "G")        # blocks that join the predictor lists only when they lower the RPS by more than one SE
+OPTIONAL_BLOCKS = ("F", "G", "J")   # blocks that join the predictor lists only when they lower the RPS by more than one SE
 DIAGNOSTIC_BLOCKS = ("X1", "X2")    # blocks whose effect is measured but that never join
 PROBE_COLUMNS = ("probe_1", "probe_2", "probe_3")   # columns of random numbers a predictor of the tree list must beat
 PERMUTATION_REPEATS = 5     # times each predictor is shuffled in each fold, or in the test runs, to measure its importance

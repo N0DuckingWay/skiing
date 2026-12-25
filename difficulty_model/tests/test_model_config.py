@@ -61,10 +61,26 @@ def test_no_label_derived_name_in_the_allowlist():
             "longest_over_30_m"} <= set(mc.ALLOWLIST)
 
 
-def test_allowlist_is_blocks_a_to_i_without_repeats():
-    assert mc.ALLOWLIST == [c for block in "ABCDEFGHI" for c in mc.BLOCKS[block]]
+def test_allowlist_is_blocks_a_to_j_without_repeats():
+    assert mc.ALLOWLIST == [c for block in "ABCDEFGHIJ" for c in mc.BLOCKS[block]]
     assert len(mc.ALLOWLIST) == len(set(mc.ALLOWLIST))
-    assert set(mc.BLOCKS) == set("ABCDEFGHI") | {"X1", "X2"} and mc.BLOCKS["X2"] == list(mc.NAME_KEYWORDS)
+    assert set(mc.BLOCKS) == set("ABCDEFGHIJ") | {"X1", "X2"} and mc.BLOCKS["X2"] == list(mc.NAME_KEYWORDS)
+
+
+def test_area_predictors_are_named_in_the_config():
+    assert "is_area" in mc.ALLOWLIST and set(mc.PATH_PREDICTORS) <= set(mc.ALLOWLIST)
+
+
+def test_is_area_must_earn_its_place():
+    """Whether a run is mapped as an area joins the lists like the tags and the local context: only if it helps."""
+    assert mc.BLOCKS["J"] == ["is_area"] and mc.OPTIONAL_BLOCKS == ("F", "G", "J")
+    assert mc.EXPECTED_SIGN["is_area"] == 0
+
+
+def test_path_predictors_are_the_stretches_and_what_needs_a_start_and_an_end():
+    stretches = {c for c in mc.BLOCKS["C"] if c.startswith(("steepest_", "longest_", "len_over_"))}
+    assert set(mc.PATH_PREDICTORS) == stretches | {"descent_m", "ascent_share", "sinuosity"}
+    assert len(mc.PATH_PREDICTORS) == len(set(mc.PATH_PREDICTORS)) == 10
 
 
 def test_blocks_name_the_columns_the_pipeline_writes():

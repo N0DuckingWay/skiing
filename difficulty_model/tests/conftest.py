@@ -40,6 +40,8 @@ PLACES = [(-121.5, 47.4, "US"), (-122.9, 50.1, "CA"),   # west of -115
 SCORE_ONLY_ROWS = 60                                    # half of them without a rating, half freeride
 LABEL_LIMITS = (10, 17, 23, 30, 36)                     # steepness at which the next harder rating starts
 WORDS = ("Ridge", "Glade", "Chute", "Meadow", "Way", "Park", "Main Street", "North Side")   # run names start with these
+AREA_SHARE, STRAIGHT_SHARE = 0.12, 0.2                  # share of the runs mapped as an area, and of those the share without a path
+AREA_SEED = 3   # with it the quick run has a boosted model among its candidates, which test_final_tree_count_... asks for
 SURFACE_ODDS = {"forest": 0.8, "scrub": 0.2, "grassland": 0.3}  # share of runs with some of it; other types: 0.05
 
 BASE = {"log": [], "share": [], "indicator": [], "spline": [], "categorical": [], "monotone": []}  # how no column is prepared
@@ -51,7 +53,7 @@ CANDS = [{"slot": slot, "family": family, "params": {}, "n_trees": None, "temper
          for slot, family in enumerate(("F1", "F4", "F5"), start=1)]    # the candidates of a candidates.json
 
 
-def make_model_frame(n: int = 600, groups: int = 30, seed: int = 0) -> pd.DataFrame:
+def make_model_frame(n: int = 600, groups: int = 30, seed: int = 0, areas: bool = True) -> pd.DataFrame:
     """Make up a modeling dataset as clean_dataset.py would write it.
 
     A run's slope angles follow a normal distribution, from which its percentiles and steepness
@@ -62,10 +64,16 @@ def make_model_frame(n: int = 600, groups: int = 30, seed: int = 0) -> pd.DataFr
     fifth one is the out-of-resort test set. One group is large, and with the default sizes two
     have too few runs for local context (block G is NaN there).
 
+    AREA_SHARE of the runs of every split are run areas, two of three with a run line on their
+    ground. STRAIGHT_SHARE of them have the flag path_straight, and so no PATH_PREDICTORS and no rank
+    for their steepest 100 m. They are ordinary rows until the end, so all their other values, and all
+    those of the lines, are the same with areas=False.
+
     Args:
         n: Number of rows with status "model". They come first.
         groups: Number of groups.
         seed: Seed of the random numbers.
+        areas: Whether some of the runs are run areas. Without, all are lines.
 
     Returns:
         n + SCORE_ONLY_ROWS rows with the columns of difficulty_model_data.csv that the later
@@ -204,6 +212,16 @@ def make_model_frame(n: int = 600, groups: int = 30, seed: int = 0) -> pd.DataFr
     for repeat in (1, 2, 3):
         fold = dict(zip(inside["group_id"].unique(), rng.permutation(inside["group_id"].nunique()) % mc.N_FOLDS))
         df[f"cv_fold_r{repeat}"] = df["group_id"].map(fold).where(df["split"] == "dev")
+
+    # Run areas, drawn within each split with random numbers of their own, so that no other value changes.
+    draw = pd.Series(np.random.default_rng([seed, AREA_SEED]).permutation(total)).groupby(df["split"].fillna("none")).rank(pct=True)
+    area, straight = areas & (draw <= AREA_SHARE), areas & (draw <= AREA_SHARE * STRAIGHT_SHARE)
+    df = df.assign(is_area=area.astype(int), mapped_as=np.where(area, "area", "line"),
+                   area_on_line=(area & (rows % 3 > 0)).astype(int))
+    df.loc[straight, [*mc.PATH_PREDICTORS, "steepest_100m_grp_rank"]] = np.nan
+    df.loc[straight, "closed_loop"] = 1             # as rule R19 has it: no sinuosity
+    df.loc[straight, "elevation_flags"] = [";".join(filter(None, [flags, "path_straight"]))
+                                           for flags in df.loc[straight, "elevation_flags"].fillna("")]
     return df.copy()        # one block of memory again after all the added columns
 
 
@@ -247,7 +265,8 @@ def make_manifests(frame: pd.DataFrame) -> dict[str, dict]:
     made_up = {"inputs": {"made_up": {"path": "made up", "size": 1, "mtime_ns": 1}}}
     return {
         "difficulty_dataset.json": made_up | {
-            "rules_hash": bd.rules_hash(), "input_snapshot": "2026-11-08T21:21:35Z",
+            "rules_hash": bd.rules_hash(), "input_snapshot": "2026-11-08T21:21:35Z", "rows": len(frame),
+            "rows_by_mapped_as": frame["mapped_as"].value_counts().to_dict(),
             "rows_by_raw_label": frame["difficulty_raw"].fillna(bd.NO_LABEL).value_counts().to_dict(),
             "groups": {"n_groups": int(frame["group_id"].nunique()),
                        "largest_share": float(frame["group_id"].value_counts(normalize=True).max()),

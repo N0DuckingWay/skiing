@@ -527,15 +527,16 @@ STEPS: tuple[Step, ...] = (
         )),
     Step(
         key="dataset", title="Build the dataset", scripts=("build_dataset.py", "sample_features.py", "run_groups.py"),
-        what="Puts everything that is known about a run into one table: a row per downhill run line, with its rating as it is in "
-             "OSM and the figures from which a model may learn. It judges nothing and leaves no run out.",
+        what="Puts everything that is known about a run into one table: a row per downhill run, whether it is mapped as a line "
+             "or as an area, with its rating as it is in OSM and the figures from which a model may learn. It judges nothing and "
+             "leaves no run out.",
         why="To learn from a run, a model needs its rating and its terrain side by side. They are spread over several files: the "
             "tags are in the map, the slopes in the elevation file, and the surroundings in a file of their own.",
-        reads=(("out/ski_nature_merged.gpkg", "the runs with their tags and lines"),
-               ("out/ski_elevation.gpkg", "every measured point of the runs"),
+        reads=(("out/ski_nature_merged.gpkg", "the runs with their tags, lines and outlines"),
+               ("out/ski_elevation.gpkg", "every measured point of the runs, and the paths down the run areas"),
                ("out/run_features.gpkg", "the surroundings of the runs, with the figures of the elevation step")),
         writes=(("model/difficulty_dataset.csv", "the table, a row per run"),
-                ("model/difficulty_dataset.json", "the record: ratings, groups, counts"),
+                ("model/difficulty_dataset.json", "the record: lines and areas, ratings, groups, counts"),
                 ("model/run_sample_features.csv", "the steepness figures of every run, kept because measuring them is most of "
                  "the work"),
                 ("model/run_sample_features.json", "which elevation file and code these figures were made with")),
@@ -553,32 +554,40 @@ STEPS: tuple[Step, ...] = (
                   Setting("NO_VALUES", "model_config"), Setting("GROOMING_TYPES", "model_config"),
                   Setting("CANADA_DATUM", "model_config"), Setting("CANADA_MIN_LAT", "model_config"),
                   Setting("CANADA_MIN_LON", "model_config")),
-        facts=(("The map as it was at", "input_snapshot"), ("Runs", "rows"), ("Groups of runs", "groups.n_groups"),
+        facts=(("The map as it was at", "input_snapshot"), ("Runs", "rows"), ("Of these mapped as a line", "rows_by_mapped_as.line"),
+               ("Of these mapped as an area", "rows_by_mapped_as.area"), ("Groups of runs", "groups.n_groups"),
                ("Largest group, as a share of all runs", "groups.largest_share"),
-               ("Runs without a permanent id", "without_feature_id")),
+               ("Run lines without a permanent id", "without_feature_id")),
         checks=("The file with the surroundings must have been made from the same map and the same heights, or the script stops.",
-                "There must be one row for every run line, none twice, none that is a lift, and each in a group.",
+                "The elevation file must hold the measurements of the run areas, or the script stops.",
+                "There must be one row for every run line and every run area, none twice, none that is a lift, and each in a "
+                "group.",
                 "Every share must lie between none and all of the run. Rounding may add {model_config.SHARE_SLACK_PCT} "
                 "percentage points.",
                 "The steepness bands are worked out a second time, from the measured points, and compared with those of the "
                 "elevation step. Their middle difference must be under {model_config.BAND_GAP_MEDIAN_PCT} percentage points, and "
                 "only a share under {model_config.BAND_GAP_SHARE} of the runs may differ by more than "
-                "{model_config.BAND_GAP_PCT}.",
+                "{model_config.BAND_GAP_PCT}. This must hold for each kind of run by itself: the lines, the areas with a path, "
+                "and the areas on which the path got stuck.",
                 "If any of this fails, nothing is written."),
         more=(
-            ("What a row is", "A row is a run line after joining, so a run that was in pieces in OSM is one row. The areas of "
-             "runs and the run routes are not in the table. So `mapped_as` is `line` in every row, and `path_length_m`, which "
-             "only areas have, is empty."),
+            ("What a row is", "A row is a run after joining, so a run that was in pieces in OSM is one row. It is a run line or a "
+             "run area, and the column `mapped_as` says which; the lines come first. A run that is mapped both ways has a row for "
+             "each, with the rating and the tags of its own, and nothing is passed from one to the other. The run routes are not "
+             "in the table. Only lines have a permanent id."),
             ("How groups are made", "Runs of one resort share the mountain and the habits of the people who rated them, so later "
              "steps must know which runs belong together. Two runs are in one group when a start, middle or end point of one "
              "lies within {model_config.GROUP_LINK_M} m of such a point of the other. If both carry the same resort name, "
-             "{model_config.NAME_LINK_M} m are enough. Links form chains: runs that are linked through others are in one group "
+             "{model_config.NAME_LINK_M} m are enough. For a run area the points are those of the way down it, or a point on its "
+             "ground if it has none. Links form chains: runs that are linked through others are in one group "
              "too. A group that holds more than a share of {model_config.MAX_GROUP_SHARE} of all runs is made again with half "
              "the first distance. Groups get new numbers with every build, so a number is no permanent id."),
             ("From many points to one figure", "The elevation step measured every run at many points. Here they become figures "
              "about the whole run: how steep its steepest stretch is, how much of it is flat, whether it leads across the slope. "
              "The points are not evenly spaced, so each counts for the length it stands for. A stretch never leads from one part "
-             "of a run into another."),
+             "of a run into another. A run area was measured twice: in the cells of a grid over its ground, where each cell "
+             "counts for the ground it stands for, and along its path. The figures of the ground come from the cells, those along "
+             "the run from the path."),
             ("Runs without a class", "Runs without a rating and runs rated freeride get a prediction in the end, but they teach "
              "the models nothing and test nothing. Without a rating there is no answer to learn from or to compare with. "
              "Freeride says what kind of skiing it is, not how hard it is, so it has no place on the scale from easy to expert."),
@@ -1447,6 +1456,9 @@ PREDICTORS: dict[str, str] = {  # every predictor of model_config.BLOCKS -> what
                 "that the elevation step found.",
     "aspect_spread": "Whether the ground faces one way all along the run (zero) or every way (one). A number, from the elevation "
                      "step.",
+    # J: line or area
+    "is_area": "Whether the run is mapped as an area and not as a line. One or zero, from the column `mapped_as` of the elevation "
+               "step.",
     # X1: where the run is
     "lat": "Latitude of the point halfway along the run. In degrees, from the line on the map.",
     "lon": "Longitude of the point halfway along the run. In degrees, from the line on the map.",
@@ -1791,6 +1803,15 @@ WORDS: dict[str, str] = {
     "predictors_note": "All figures that may help to predict a rating, by block. A model uses only some of them; the page about "
                        "choosing the predictors shows how the lists came about. The share that is missing was measured on the "
                        "development runs.",
+    "predictors_of_areas": "The definitions are worded for a run line. For a run area, the columns `slope_...`, `flat_pct`, the "
+                           "surroundings, the direction the ground faces and the highest and lowest point are about its whole "
+                           "ground, and a \"share of the run's length\" is a share of that ground. The rest is about its path "
+                           "down: the length is that of the path, the ends are where the path starts and ends, and a share is a "
+                           "share of its length. Where the path gets stuck, the length is that of the straight line that takes "
+                           "its place. The slope along the run, the slope to the side and the grades are then measured on the "
+                           "whole ground in the direction of this line, and a share is a share of the ground again. These are "
+                           "missing then: {model_config.PATH_PREDICTORS}. Latitude and longitude are those of a point on the "
+                           "ground.",
     "not_analysed": "not analysed",
     "never_used": "never a predictor",
     "used_by_none": "none",
@@ -1973,6 +1994,8 @@ WORDS: dict[str, str] = {
     "block:G": "How the run compares with the others of its resort. Resorts rate their runs against each other.",
     "block:H": "How good the heights are.",
     "block:I": "Which way the ground faces. The sun and the wind change the snow, but not the terrain.",
+    "block:J": "Whether the run is mapped as a line or as an area. The figures of an area mean something slightly different, and "
+               "this lets a model take that into account.",
     "block:X1": "Where the run is. A model must not learn resorts by heart, so these are never used. What they would add is only "
                 "measured, on the page about choosing the predictors.",
     "block:X2": "Words in the name. A name can give the rating away, so these are never used either. What they would add is only "
@@ -2166,19 +2189,19 @@ CHECKED: dict[str, str] = {
     "run_features.py": "f4734f6f96b9d6b78884834e40dcbb2f",
     "load_database.py": "e4370981bb755c02a2d0fe489511b070",
     "feature_ids.py": "ff537a0fd852e303eff7c19d1bdbd0cf",
-    "build_dataset.py": "64adecb0090efea5b99e232df54ab006",
-    "sample_features.py": "cff102684817b3bd3b76b8d316af5973",
+    "build_dataset.py": "49c287cd2c801d645d3bb880cdfc2eff",
+    "sample_features.py": "648e4ff5d60fb6e779b413cb74a4bb4e",
     "run_groups.py": "447c64418202264e1aedf08c66d4234a",
     "clean_dataset.py": "0718ac9c996685f42523287548e4ebd6",
     "variable_analysis.py": "f4ba1a55040f7ed96ae402e4c7d3fb98",
     "ordinal_models.py": "554738ca1b06ea94787816ecf6cbe43b",
-    "train_models.py": "fe9b92e0a80c324a1726e0a2b0f24827",
+    "train_models.py": "82d705f3b448680a85fab832b2247ed3",
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
     "evaluate_models.py": "858bbed69828119943b42c30bcc99f52",
-    "model_dashboard.py": "18d94410b5ef8357f6d55950c13f84dc",
+    "model_dashboard.py": "fdef32466086a16ae7797445e30d7512",
     "resort_viewer.py": "4149ccb8be72b7125c92eb9b4560839c",
     "resort_shapes.py": "97efd5ff8e7850a483c9eeca858d1ddc",
     "resort_page.py": "f1cf2f6f154f9f285de633e77b237bbe",
-    "model_config.py": "ac2cd12011718ffaced1f67707a622bb",
-    "process_pages.py": "84089ca1e403df782b8890a4dcfc4131",
+    "model_config.py": "9dc7fe20fbe500f26959c2c7deb8cc34",
+    "process_pages.py": "cceec25748bfdd0e71b201e92fcbebf7",
 }

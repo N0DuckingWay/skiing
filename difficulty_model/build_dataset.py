@@ -2,18 +2,27 @@
 """Build the modeling dataset: one row per downhill run, with its OSM rating and every candidate predictor.
 
 Reads <data-dir>/out/ski_nature_merged.gpkg (tags and geometry), ski_elevation.gpkg (the slope
-samples) and run_features.gpkg (surroundings, elevation figures, steepness bands); none is
-changed. Writes, under <data-dir>/model/:
+samples, and the ground and paths of run areas) and run_features.gpkg (surroundings, elevation
+figures, steepness bands); none is changed. Writes, under <data-dir>/model/:
 
-    difficulty_dataset.csv     one row per downhill run line. The rating as mapped
-                               (difficulty_raw), ids and links, what the tags say about the
-                               rating and the run's status, every run_features column, and the
-                               predictors of model_config.BLOCKS except block G, which
-                               clean_dataset.py adds. Read it with model_config.read_table.
-    difficulty_dataset.json    inputs, rules hash, runs per rating, groups, untagged runs
+    difficulty_dataset.csv     one row per downhill run line, then one per run area (is_area,
+                               mapped_as). The rating as mapped (difficulty_raw), ids and
+                               links, what the tags say about the rating and the run's status,
+                               every run_features column, and the predictors of
+                               model_config.BLOCKS except block G, which clean_dataset.py adds.
+                               Read it with model_config.read_table.
+    difficulty_dataset.json    inputs, rules hash, lines and areas, runs per rating, groups,
+                               untagged runs
     run_sample_features.csv    the figures of sample_features.py for every run, kept because
-                               measuring 14 million samples is most of the work
+                               measuring some 20 million samples is most of the work
     run_sample_features.json   the elevation file and code they were made with
+
+A run that is mapped both as a line and as an area has a row for each; nothing is passed from one
+to the other. The figures of an area describe its ground (the slope_* columns, vertical_m, the
+surroundings, the aspect) and one path down it (the along_* columns, the grades, the stretches,
+descent_m, sinuosity); its length_m is that of the path (path_length_m). Where the path gets stuck
+(flag path_straight) the ground was measured in one straight direction instead, and the predictors
+in model_config.PATH_PREDICTORS are missing.
 
 Four run_features columns get another name here, because a predictor takes theirs: n_samples ->
 n_coverage_samples (its own count of samples; n_slope_samples counts the slope samples),
@@ -22,8 +31,9 @@ direction), avg_grade_pct -> avg_grade_drawn_pct (between the first point of a r
 the last point of its last one, in the order they are stored; avg_grade_pct does not depend on that
 order) and gladed -> gladed_tag (the tag's value; gladed is 0 or 1).
 
-feature_id is the run's permanent id, asked from the PostGIS database. Without the database the
-column is empty and a warning is logged; run again with --force to fill it later.
+feature_id is the permanent id of a run line, asked from the PostGIS database; run areas have none.
+Without the database the column is empty and a warning is logged; run again with --force to fill it
+later.
 
 No run is dropped, repaired or judged here, so there is no review output: clean_dataset.py does that.
 
@@ -87,7 +97,7 @@ from load_database import (  # noqa: E402
 from merge_features import GEOD, map_link  # noqa: E402
 from run_features import DOWNHILL  # noqa: E402
 
-# Predictor of block F -> the tags that decide it, as columns of the lines layer or keys of other_tags.
+# Predictor of block F -> the tags that decide it, as columns of read_run_lines and read_run_areas or keys of other_tags.
 TAG_SOURCES = {
     "gladed": ("gladed",),
     "grooming_cat": ("piste_grooming",),
@@ -101,6 +111,10 @@ FIRST_COLUMNS = ["osm_key", "feature_id", "name", "resort", "group_id", "lat", "
                  "difficulty_raw", "merged_ids", "merged_count", "label_conflict_values", "tag_keys", "lifecycle",
                  "has_label_like_tag"]  # the dataset starts with these; all other columns follow
 NO_LABEL = "(no label)"                 # stands for a missing rating in the manifest's counts
+LINE_COLUMNS = ("piste_difficulty", "piste_grooming", "piste_oneway", "highway", "merged_ids", "merged_count",
+                "merge_conflicts")      # columns of the lines layer that are read as stored
+PATH_SAMPLE_COLUMNS = ["part", "dist_m", "slope_deg", "along_deg", "cross_deg"]     # of way_samples and area_path_samples
+CELL_COLUMNS = ["slope_deg", "weight_m2", "along_deg", "cross_deg"]     # of area_samples
 
 
 def code_md5(*files: str) -> dict[str, str]:
@@ -121,6 +135,19 @@ def rules_hash() -> str:
 
 
 # ---------------------------------------------------------------- one run at a time
+
+def has_flag(flags: str | None, flag: str) -> bool:
+    """Whether elevation.py gave a run a flag.
+
+    Args:
+        flags: The run's elevation_flags, joined with ";", or None / NaN.
+        flag: The flag, such as "coarse".
+
+    Returns:
+        True if it is one of them.
+    """
+    return flag in (text(flags) or "").split(";")
+
 
 def tag_values(tags: Mapping, row: Mapping, predictor: str) -> list[str]:
     """The values a run has for the tags behind one predictor.
@@ -183,7 +210,9 @@ def derived_features(row: Mapping) -> dict:
         stored value divides by too, but rounded to 0.1 m;
         forest_total_pct; northness and eastness of the main aspect (1 = faces that way, -1 =
         faces away, NaN without an aspect); dem_coarse (1 when some heights are from 10 m or
-        30 m data).
+        30 m data). For a run area, vertical_m, the forest and the aspect are about its
+        ground, and descent_m, ascent_share (both NaN without a path) and avg_grade_pct about
+        its way down.
     """
     ascent, descent = sorted((row["ascent_m"], row["descent_m"]))
     aspect = math.radians(row["aspect_main_deg"])
@@ -195,7 +224,7 @@ def derived_features(row: Mapping) -> dict:
         "forest_total_pct": row["forest_inside_pct"] + row["forest_near_pct"],
         "northness": math.cos(aspect),
         "eastness": math.sin(aspect),
-        "dem_coarse": int("coarse" in (text(row["elevation_flags"]) or "").split(";")),
+        "dem_coarse": int(has_flag(row["elevation_flags"], "coarse")),
     }
 
 
@@ -229,6 +258,28 @@ def shape_features(geom: shapely.LineString | shapely.MultiLineString, length_m:
         "lat": float(middle[1]), "lon": float(middle[0]), "map_link": map_link(geom),
         "points": np.array([ends[a[farthest]], middle, ends[b[farthest]]]),
     }
+
+
+def area_shape(geom: shapely.Polygon | shapely.MultiPolygon, path: shapely.MultiLineString | None,
+               length_m: float) -> dict:
+    """Describe where a run area is and how much its path winds.
+
+    Args:
+        geom: The run area in EPSG:4326.
+        path: Its line in area_paths: the path down it, or the two ends of the straight
+            direction. None for an area with neither, such as level ground.
+        length_m: The length of that line.
+
+    Returns:
+        The keys of shape_features. sinuosity: that of the path, NaN without one. lat, lon: a
+        point on the area's ground, never in a hole or between its parts. map_link: the area on
+        openstreetmap.org. points: start, middle and end of the path, or three times lon and lat
+        without one.
+    """
+    outline = shapely.make_valid(geom)      # an outline that crosses itself has no inside to find a point in
+    place = shapely.get_coordinates(shapely.point_on_surface(outline))[0]
+    way = {"sinuosity": math.nan, "points": np.array([place] * 3)} if path is None else shape_features(path, length_m)
+    return way | {"lat": float(place[1]), "lon": float(place[0]), "map_link": map_link(outline)}
 
 
 def country_of(vertical_datum: str, lat: float, lon: float) -> str:
@@ -294,24 +345,63 @@ def check_inputs(run_features_json: dict, elevation_sig: dict, merged_sig: dict)
             sys.exit(f"{RUN_FEATURES_NAME} was built from a different {name}. Run osm_data/run_features.py first.")
 
 
+def check_area_layers(gpkg: Path) -> None:
+    """Stop if ski_elevation.gpkg has no measurements of run areas, because an older elevation.py wrote it.
+
+    Args:
+        gpkg: Path to ski_elevation.gpkg.
+
+    Raises:
+        SystemExit: If a layer is missing, naming it. A layer without rows is fine.
+    """
+    layers = pyogrio.list_layers(gpkg)[:, 0]
+    missing = [layer for layer in (*elevation.AREA_LAYER_COLUMNS, "area_paths") if layer not in layers]
+    if missing:
+        sys.exit(f"{gpkg.name} has no layer {', '.join(missing)}. Run osm_data/elevation.py first, "
+                 "then osm_data/run_features.py.")
+
+
 def read_run_features(gpkg: Path) -> pd.DataFrame:
-    """Read the run lines of run_features.gpkg.
+    """Read the run lines and run areas of run_features.gpkg.
 
     Args:
         gpkg: Path to run_features.gpkg.
 
     Returns:
-        The rows of kind "run", with every column.
+        The rows of kind "run" and "run_area", with every column. length_m of an area, which is
+        empty in the file, is the length of its path (path_length_m).
 
     Raises:
-        SystemExit: If the steepness bands are missing, because an older elevation.py wrote them.
+        SystemExit: If the steepness bands or the columns about run areas are missing, because an
+            older elevation.py wrote them.
     """
-    df = pyogrio.read_dataframe(gpkg, layer="run_features", where="kind = 'run'", read_geometry=False)
-    missing = [c for c in elevation.BAND_COLUMNS if c not in df.columns]
+    df = pyogrio.read_dataframe(gpkg, layer="run_features", where="kind IN ('run', 'run_area')", read_geometry=False)
+    missing = [c for c in (*elevation.BAND_COLUMNS, "mapped_as", "path_length_m") if c not in df.columns]
     if missing:
         sys.exit(f"{gpkg.name} has no {', '.join(missing)}. Run osm_data/elevation.py first, "
                  "then osm_data/run_features.py.")
-    return df
+    return df.assign(length_m=df["length_m"].where(df["mapped_as"] == "line", df["path_length_m"]))
+
+
+def read_tags(gpkg: Path, layer: str, columns: tuple[str, ...]) -> pd.DataFrame:
+    """Read the tags of every downhill feature of one layer.
+
+    Args:
+        gpkg: Path to ski_nature_merged.gpkg.
+        layer: The layer.
+        columns: The columns wanted, as stored.
+
+    Returns:
+        One row per feature: osm_key, columns, and tags (other_tags as a dict).
+    """
+    ids = ["osm_id", "osm_way_id"] if layer == "multipolygons" else ["osm_id"]
+    # other_tags is JSON5 (single quotes); SQLite's json() rewrites it as standard JSON.
+    query = f"SELECT {', '.join([*ids, *columns])}, json(other_tags) AS other_tags FROM {layer} WHERE {DOWNHILL}"
+    with closing(connect_ro(gpkg)) as con:
+        rows = pd.read_sql_query(query, con)
+    keys = [osm_key(layer, *row) for row in rows[ids].itertuples(index=False)]
+    tags = [json.loads(text(tags) or "{}") for tags in rows["other_tags"]]
+    return rows[list(columns)].assign(osm_key=keys, tags=tags)
 
 
 def read_run_lines(gpkg: Path) -> pd.DataFrame:
@@ -327,23 +417,78 @@ def read_run_lines(gpkg: Path) -> pd.DataFrame:
     """
     ways = read_ski_ways(gpkg)
     lines = ways[(ways["layer"] == "lines") & ways["piste_type"].map(is_downhill)]
-    # other_tags is JSON5 (single quotes); SQLite's json() rewrites it as standard JSON.
-    query = ("SELECT osm_id, piste_difficulty, piste_grooming, piste_oneway, highway, merged_ids, merged_count, "
-             f"merge_conflicts, json(other_tags) AS other_tags FROM lines WHERE {DOWNHILL}")
-    with closing(connect_ro(gpkg)) as con:
-        rows = pd.read_sql_query(query, con)
-    rows["osm_key"] = [osm_key("lines", osm_id) for osm_id in rows["osm_id"]]
-    rows["tags"] = [json.loads(text(tags) or "{}") for tags in rows["other_tags"]]
     return pd.DataFrame(lines[["osm_key", "aerialway", "geometry"]]).merge(
-        rows.drop(columns=["osm_id", "other_tags"]), on="osm_key", how="left")
+        read_tags(gpkg, "lines", LINE_COLUMNS), on="osm_key", how="left")
+
+
+def read_run_areas(gpkg: Path) -> pd.DataFrame:
+    """Read the geometry and tags of every run area.
+
+    Args:
+        gpkg: Path to ski_nature_merged.gpkg.
+
+    Returns:
+        One row per area, with the columns of read_run_lines. The layer of the areas has no
+        columns piste_oneway and highway, so these two come from other_tags, where they stay in
+        tags too.
+    """
+    ways = read_ski_ways(gpkg)
+    rows = read_tags(gpkg, "multipolygons", tuple(c for c in LINE_COLUMNS if c not in ("piste_oneway", "highway")))
+    rows = rows.assign(piste_oneway=[tags.get("piste:oneway") for tags in rows["tags"]],
+                       highway=[tags.get("highway") for tags in rows["tags"]])
+    areas = pd.DataFrame(ways.loc[ways["kind"] == "run_area", ["osm_key", "aerialway", "geometry"]])
+    return areas.merge(rows[["osm_key", *LINE_COLUMNS, "tags"]], on="osm_key", how="left")
+
+
+def read_area_paths(gpkg: Path) -> dict[str, shapely.MultiLineString]:
+    """Read the path of every run area, or its straight direction.
+
+    Args:
+        gpkg: Path to ski_elevation.gpkg.
+
+    Returns:
+        osm_key to the line. An area with neither, such as level ground, is not in it.
+    """
+    paths = pyogrio.read_dataframe(gpkg, layer="area_paths", columns=["osm_key"])
+    return dict(zip(paths["osm_key"], paths.geometry))
+
+
+def iter_samples(gpkg: Path, layer: str, kind: str, columns: list[str], chunk_rows: int) -> Iterator[tuple]:
+    """Read a layer of samples, one run at a time.
+
+    It is read in blocks of rows, because all of it can take gigabytes. The samples of a run
+    follow each other in the file; a run that continues in the next block is kept back until it
+    is complete.
+
+    Args:
+        gpkg: Path to ski_elevation.gpkg.
+        layer: The layer.
+        kind: The kind of ski way wanted, such as "run".
+        columns: The columns wanted. All but part are read as numbers with a fraction.
+        chunk_rows: Rows of the file read at a time.
+
+    Yields:
+        (osm_key, ...) per run: its key, then an array for each of columns, in stored order.
+    """
+    query = f"SELECT osm_key, {', '.join(columns)} FROM {layer} WHERE fid BETWEEN ? AND ? AND kind = ? ORDER BY fid"
+    first, last = fid_range(gpkg, layer)
+    if first is None:
+        return
+    held = []           # the last run read so far, which may go on in the next block
+    with closing(connect_ro(gpkg)) as con:
+        for start in range(first, last + 1, chunk_rows):
+            rows = pd.concat([*held, pd.read_sql_query(query, con, params=(start, start + chunk_rows - 1, kind),
+                                                       dtype=dict.fromkeys(set(columns) - {"part"}, float))])
+            runs = [run for _, run in rows.groupby((rows["osm_key"] != rows["osm_key"].shift()).cumsum())]
+            held = runs[-1:]
+            for run in runs[:-1]:
+                yield run["osm_key"].iloc[0], *(run[c].to_numpy() for c in columns)
+    for run in held:
+        yield run["osm_key"].iloc[0], *(run[c].to_numpy() for c in columns)
 
 
 def iter_run_samples(gpkg: Path, chunk_rows: int = 1_000_000) -> Iterator[tuple]:
     """Read the slope samples of every run line, one run at a time.
-
-    way_samples is read in blocks of rows, because all of it takes gigabytes. The samples of a
-    way follow each other in the file; a run that continues in the next block is kept back
-    until it is complete.
 
     Args:
         gpkg: Path to ski_elevation.gpkg.
@@ -353,23 +498,27 @@ def iter_run_samples(gpkg: Path, chunk_rows: int = 1_000_000) -> Iterator[tuple]
         (osm_key, part, dist_m, slope, along, cross) per run: its key, then one array per
         argument of sample_features.run_sample_features, in stored order.
     """
-    columns = ["part", "dist_m", "slope_deg", "along_deg", "cross_deg"]
-    query = (f"SELECT osm_key, {', '.join(columns)} FROM way_samples "
-             "WHERE fid BETWEEN ? AND ? AND kind = 'run' ORDER BY fid")
-    first, last = fid_range(gpkg, "way_samples")
-    if first is None:
-        return
-    held = []           # the last run read so far, which may go on in the next block
-    with closing(connect_ro(gpkg)) as con:
-        for start in range(first, last + 1, chunk_rows):
-            rows = pd.concat([*held, pd.read_sql_query(query, con, params=(start, start + chunk_rows - 1),
-                                                       dtype=dict.fromkeys(columns[1:], float))])
-            runs = [run for _, run in rows.groupby((rows["osm_key"] != rows["osm_key"].shift()).cumsum())]
-            held = runs[-1:]
-            for run in runs[:-1]:
-                yield run["osm_key"].iloc[0], *(run[c].to_numpy() for c in columns)
-    for run in held:
-        yield run["osm_key"].iloc[0], *(run[c].to_numpy() for c in columns)
+    yield from iter_samples(gpkg, "way_samples", "run", PATH_SAMPLE_COLUMNS, chunk_rows)
+
+
+def iter_area_samples(gpkg: Path, chunk_rows: int = 1_000_000) -> Iterator[tuple]:
+    """Read the ground and the path of every run area, one area at a time.
+
+    The samples of all paths are read first. They are few beside the cells of the ground, and the
+    two layers need not have the areas in the same order.
+
+    Args:
+        gpkg: Path to ski_elevation.gpkg.
+        chunk_rows: Rows of the file read at a time.
+
+    Yields:
+        (osm_key, slope, weight, along, cross, path) per area with cells: its key, then the
+        arguments of sample_features.area_sample_features. path is a list of five arrays, or None
+        for an area without a path.
+    """
+    paths = {key: path for key, *path in iter_samples(gpkg, "area_path_samples", "run_area", PATH_SAMPLE_COLUMNS, chunk_rows)}
+    for key, *cells in iter_samples(gpkg, "area_samples", "run_area", CELL_COLUMNS, chunk_rows):
+        yield key, *cells, paths.get(key)
 
 
 def sample_table(gpkg: Path, cache: Path, key: dict) -> tuple[pd.DataFrame, bool]:
@@ -381,24 +530,26 @@ def sample_table(gpkg: Path, cache: Path, key: dict) -> tuple[pd.DataFrame, bool
         key: What the figures depend on now (see main).
 
     Returns:
-        A (table, cached) tuple: osm_key and SAMPLE_FEATURE_COLUMNS, one row per run, and
-        whether they came from the cache.
+        A (table, cached) tuple: osm_key and SAMPLE_FEATURE_COLUMNS, one row per run line, then
+        one per run area; and whether they came from the cache. Runs without samples have no row.
     """
     if cache.exists() and read_json(cache.with_suffix(".json")) == key:
         log.info("using %s", cache.name)
         # Without round_trip the last digit of some numbers changes, and with it every later file.
         return pd.read_csv(cache, float_precision="round_trip"), True
-    log.info("reading the slope samples")
     rows = []
-    for run_key, *samples in iter_run_samples(gpkg):
-        rows.append({"osm_key": run_key} | sample_features.run_sample_features(*samples))
-        if len(rows) % 5000 == 0:
-            log.info("  %d runs", len(rows))
+    for what, runs, figures in (("run lines", iter_run_samples(gpkg), sample_features.run_sample_features),
+                                ("run areas", iter_area_samples(gpkg), sample_features.area_sample_features)):
+        log.info("reading the slope samples of the %s", what)
+        for done, (run_key, *samples) in enumerate(runs, start=1):
+            rows.append({"osm_key": run_key} | figures(*samples))
+            if done % 5000 == 0:
+                log.info("  %d %s", done, what)
     return pd.DataFrame(rows, columns=["osm_key", *sample_features.SAMPLE_FEATURE_COLUMNS]), False
 
 
 def read_feature_ids() -> dict[str, str] | None:
-    """Ask the database for the permanent id of every run.
+    """Ask the database for the permanent id of every run line.
 
     Returns:
         osm_key to feature_id, or None (with a warning) when PostgreSQL is not installed, not
@@ -421,31 +572,45 @@ def read_feature_ids() -> dict[str, str] | None:
 
 # ---------------------------------------------------------------- the dataset
 
-def build_table(lines: pd.DataFrame, features: pd.DataFrame, samples: pd.DataFrame,
+def build_table(lines: pd.DataFrame, areas: pd.DataFrame, paths: Mapping[str, shapely.MultiLineString],
+                features: pd.DataFrame, samples: pd.DataFrame,
                 feature_ids: dict[str, str]) -> tuple[pd.DataFrame, dict, dict]:
     """Join everything known about the runs into one table.
 
     Args:
         lines: Output of read_run_lines.
+        areas: Output of read_run_areas.
+        paths: Output of read_area_paths.
         features: Output of read_run_features.
         samples: Output of sample_table.
-        feature_ids: osm_key to feature_id; runs that are not in it get none.
+        feature_ids: osm_key to feature_id; run lines that are not in it get none, and run areas
+            never get one.
 
     Returns:
         A (table, groups, untagged) tuple. table has the columns of difficulty_dataset.csv plus
-        aerialway and the chk_ bands, which only self_checks needs. groups is the summary of
-        run_groups.assign_groups. untagged counts, for each key of TAG_SOURCES, the runs
-        without any of its tags.
+        aerialway and the chk_ bands, which only self_checks needs. The lines come first, so that
+        the groups, which are numbered in the order in which they appear, have the same ids as
+        they would without areas. groups is the summary of run_groups.assign_groups. untagged
+        counts, for each key of TAG_SOURCES, the runs without any of its tags.
     """
     rows, points, untagged = [], [], dict.fromkeys(TAG_SOURCES, 0)
-    known = lines.merge(features, on="osm_key", how="left").merge(samples[["osm_key", "n_parts"]], on="osm_key", how="left")
+    known = (pd.concat([lines, areas], ignore_index=True)
+             .merge(features, on="osm_key", how="left")
+             .merge(samples[["osm_key", "n_parts"]], on="osm_key", how="left"))
     for run in known.to_dict("records"):
-        shape = shape_features(run["geometry"], run["length_m"])
+        is_area = run["mapped_as"] == "area"
+        if is_area:
+            shape = area_shape(run["geometry"], paths.get(run["osm_key"]), run["length_m"])
+            if has_flag(run["elevation_flags"], "path_straight"):
+                shape["sinuosity"] = math.nan       # a straight line says nothing about how the run winds
+        else:
+            shape = shape_features(run["geometry"], run["length_m"])
         points.append(shape.pop("points"))
         for predictor in TAG_SOURCES:
             untagged[predictor] += not tag_values(run["tags"], run, predictor)
         rows.append({
             **{c: run[c] for c in ("osm_key", "merged_ids", "merged_count", "aerialway")},
+            "is_area": int(is_area),
             "difficulty_raw": run["piste_difficulty"],
             "label_conflict_values": label_conflict(run["merge_conflicts"]),
             "tag_keys": ";".join(run["tags"]),
@@ -456,7 +621,7 @@ def build_table(lines: pd.DataFrame, features: pd.DataFrame, samples: pd.DataFra
           .merge(features.rename(columns=RENAMED), on="osm_key", how="left")
           .merge(samples, on="osm_key", how="left"))
     group, groups = run_groups.assign_groups(np.concatenate(points), np.repeat(np.arange(len(rows)), 3), df["resort"])
-    df = df.assign(feature_id=df["osm_key"].map(feature_ids), group_id=[f"g{g}" for g in group])
+    df = df.assign(feature_id=df["osm_key"].map(feature_ids).where(df["is_area"] == 0), group_id=[f"g{g}" for g in group])
     return df[FIRST_COLUMNS + [c for c in df if c not in FIRST_COLUMNS]], groups, untagged
 
 
@@ -465,7 +630,7 @@ def self_checks(df: pd.DataFrame, n_runs: int) -> list[str]:
 
     Args:
         df: The table from build_table.
-        n_runs: Number of run lines in run_features.gpkg.
+        n_runs: Number of run lines and run areas in run_features.gpkg.
 
     Returns:
         Failure messages (empty if all is well).
@@ -483,14 +648,20 @@ def self_checks(df: pd.DataFrame, n_runs: int) -> list[str]:
     fail(df["group_id"].isna(), "no group_id")
     for c in df.columns[df.columns.str.endswith("_pct") & ~df.columns.str.contains("_grade_")]:      # grades can exceed 100%
         fail((df[c] < -mc.SHARE_SLACK_PCT) | (df[c] > 100 + mc.SHARE_SLACK_PCT), f"{c} outside 0..100")
-    off = []
-    for c in elevation.BAND_COLUMNS:
-        ours, stored = df[f"chk_{c}"], df[c]
-        gap = (ours - stored).abs().fillna(np.inf).mask(ours.isna() & stored.isna(), 0)     # inf: only one is missing
-        if gap.median() >= mc.BAND_GAP_MEDIAN_PCT or (gap > mc.BAND_GAP_PCT).mean() >= mc.BAND_GAP_SHARE:
-            off.append(c)
-    if off:
-        fails.append(f"steepness bands of {RUN_FEATURES_NAME} differ from those of the slope samples: {', '.join(off)}")
+    # Each kind of run by itself: all areas without a path are fewer runs than may differ among all rows.
+    area = df["is_area"] == 1
+    straight = area & pd.Series([has_flag(flags, "path_straight") for flags in df["elevation_flags"]], index=df.index)
+    for kind, rows in (("run lines", df[~area]), ("run areas with a path", df[area & ~straight]),
+                       ("run areas measured in the straight direction", df[straight])):
+        off = []
+        for c in elevation.BAND_COLUMNS:
+            ours, stored = rows[f"chk_{c}"], rows[c]
+            gap = (ours - stored).abs().fillna(np.inf).mask(ours.isna() & stored.isna(), 0)     # inf: only one is missing
+            if gap.median() >= mc.BAND_GAP_MEDIAN_PCT or (gap > mc.BAND_GAP_PCT).mean() >= mc.BAND_GAP_SHARE:
+                off.append(c)
+        if off:
+            fails.append(f"steepness bands of {RUN_FEATURES_NAME} differ from those of the slope samples for "
+                         f"{kind}: {', '.join(off)}")
     return fails
 
 
@@ -526,19 +697,21 @@ def main(argv: list[str] | None = None) -> None:
     started = now_iso()
     built_from = read_json(features_path.with_suffix(".json")) or {}
     check_inputs(built_from, inputs[elev.stem], inputs[merged.stem])
+    check_area_layers(elev)
     features = read_run_features(features_path)
-    lines = read_run_lines(merged)
     cache = dst.with_name("run_sample_features.csv")
     cache_key = {"elevation": inputs[elev.stem],
-                 **code_md5(sample_features.__file__, mc.__file__, elevation.__file__)}
+                 **code_md5(__file__, sample_features.__file__, mc.__file__, elevation.__file__)}
     samples, cached = sample_table(elev, cache, cache_key)
     feature_ids = read_feature_ids()
-    df, groups, untagged = build_table(lines, features, samples, feature_ids or {})
+    df, groups, untagged = build_table(read_run_lines(merged), read_run_areas(merged), read_area_paths(elev), features,
+                                       samples, feature_ids or {})
 
-    summary = {"rows": len(df),
+    summary = {"rows": len(df), "rows_by_mapped_as": df["mapped_as"].value_counts().to_dict(),
                "rows_by_raw_label": df["difficulty_raw"].fillna(NO_LABEL).value_counts().to_dict(),
                "groups": groups, "untagged_counts": untagged,
-               "feature_ids_attached": feature_ids is not None, "without_feature_id": int(df["feature_id"].isna().sum())}
+               "feature_ids_attached": feature_ids is not None,
+               "without_feature_id": int(df.loc[df["is_area"] == 0, "feature_id"].isna().sum())}     # areas never have one
     print(json.dumps(summary, indent=2))
     failures = self_checks(df, len(features))
     for f in failures:

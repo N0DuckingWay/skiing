@@ -145,8 +145,8 @@ LIST_NAMES = {  # list of feature_spec.json -> its name on the page
     "linear": "short list for linear models", "linear_full": "full list for linear models", "tree": "list for tree models"}
 BLOCK_NAMES = {  # block of predictors (model_config.BLOCKS) -> what is in it; B_alone is a trial of its own
     "A": "slope summary", "B": "steepness bands", "C": "figures from the per-metre samples", "D": "size and shape",
-    "E": "surroundings", "F": "OSM tags", "G": "local context", "H": "measurement quality", "I": "aspect", "X1": "geography",
-    "X2": "words in the name", "B_alone": "steepness bands, beside the slope summary alone"}
+    "E": "surroundings", "F": "OSM tags", "G": "local context", "H": "measurement quality", "I": "aspect",
+    "J": "line or area", "X1": "geography", "X2": "words in the name", "B_alone": "steepness bands, beside the slope summary alone"}
 GROUP_CONSTANTS = ("grp_n_runs", "grp_vertical_m", "grp_slope_p90_median", "grp_slope_p90_iqr")     # block G: one value per group
 BAND_COLUMNS = {  # column of a steepness band -> (what the slope is that of, the band in degrees), in the order of the page
     f"{kind}_{band.replace(' ', '_').replace('-', '_')}_pct": (measured, band)
@@ -163,8 +163,9 @@ STAGES = {  # stage of selection_log.csv -> (its name on the page, what it does)
                                  "at a time until none can be worked out from the others (VIF). That is asked of the values as "
                                  "measured, before caps and logarithms. Where one removal is enough for it, the weakest "
                                  "predictor that does it goes, so that a stronger one can stay."),
-    "block join": ("Tags and local context", "OSM tags (F) and local context (G) are tried as whole blocks, and join only if "
-                                             "they lower the RPS by more than one standard error."),
+    "block join": ("Tags, local context, line or area", "OSM tags (F), local context (G) and whether a run is mapped as a line "
+                                                        "or an area (J) are tried as whole blocks, and join only if they lower "
+                                                        "the RPS by more than one standard error."),
     tm.AGAIN: ("Repetition, once more", "the linear lists are checked again after a block has joined."),
     "pruning": ("Tree pruning", "the list for tree models loses what tells XGBoost no more than random numbers do."),
     tm.BACKWARD: ("Backward elimination", "the list of the ordered logit (F1) loses one predictor at a time, as long as that "
@@ -2401,10 +2402,10 @@ def ablation_part(art: dict) -> dict:
                     ("RPS before", "rps_before", "score"), ("RPS after", "rps", "score"), ("Gain in RPS", "gain", "change"),
                     ("Standard error", "se", "score"), ("More than one standard error", "clear", "yes_no"),
                     ("Joined the lists", "joins", "yes_no")], records),
-        text="All trials but the last start from the list for tree models as it was before F and G could join and before "
+        text="All trials but the last start from the list for tree models as it was before F, G and J could join and before "
              "pruning; the last one starts from the slope summary alone. A block that hardly matters here can still say a lot on "
-             "its own, because the blocks repeat each other. OSM tags "
-             "(F) and local context (G) join the lists only if they lower the RPS by more than one standard error. Geography and "
+             "its own, because the blocks repeat each other. OSM tags (F), local context (G) and whether a run is mapped as a "
+             "line or an area (J) join the lists only if they lower the RPS by more than one standard error. Geography and "
              "words in the name are measured for information and never used.",
         points=["Local context compares a run with the other runs of its resort. The whole resort must be mapped first, a "
                 f"prediction can change when runs are added to it, and groups of fewer than {mc.MIN_GROUP_RUNS} runs get no "

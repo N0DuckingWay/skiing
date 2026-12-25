@@ -1044,6 +1044,17 @@ def test_dataset_page_defines_every_predictor(quick_model_dir):
     assert bare["length_m"] == ["not recorded", "not recorded"] and bare["lat"] == ["not analysed", "never a predictor"]
 
 
+def test_dataset_page_says_what_the_predictors_of_a_run_area_are_about():
+    records = {"model/difficulty_dataset.json": {"rows": 5, "rows_by_mapped_as": {"line": 3, "area": 2}}}
+    words = words_of(pp.step_html(STEP["dataset"], records))
+    assert words.index("For a run area, the columns") < words.index("Slope of the ground at the steepest point.")
+    [missing] = re.findall(r"These are missing then: (.*?)\. Latitude", words)
+    assert missing.split(", ") == list(mc.PATH_PREDICTORS)
+    facts = {row["label"]: row["value"] for row in pp.fact_rows(STEP["dataset"], records)}
+    assert (facts["Of these mapped as a line"], facts["Of these mapped as an area"]) == ("3", "2")
+    assert "mapped as an area" in pt.PREDICTORS["is_area"]
+
+
 def test_splits_page_shows_sizes_seeds_and_classes(quick_model_dir):
     splits = json.loads((quick_model_dir / "model" / "difficulty_cleaning.json").read_text())["splits"]
     rows = rows_of(text_of(process(quick_model_dir), "splits"))
@@ -1290,7 +1301,7 @@ def test_figures_of_the_runs_a_model_was_fitted_on_are_never_shown(copy_of_quick
     before = process(quick_model_dir)
     html = rebuilt("development.json", train_metrics={m: dict.fromkeys(mm.METRIC_KEYS, 0.12345) for m in tm.MODEL_NAMES})
     assert all(text_of(html, step.key) == text_of(before, step.key) for step in pt.STEPS if step.key != "provenance")
-    assert "0.123" not in html and "12.3%" not in text_of(html, "provenance")
+    assert all(html.count(shown) == before.count(shown) for shown in ("0.123", "12.3%"))      # a true figure can look the same
 
 
 def test_settings_changed_since_the_freeze_are_announced(copy_of_quick):
