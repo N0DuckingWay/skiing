@@ -1243,6 +1243,10 @@ def test_area_whose_heights_only_its_grid_finds_is_partial_not_empty():
     a_line = {"layer": "lines", "kind": "run", "mapped_as": "line", "path_length_m": None}
     for change in ({"flags": "path_wide"}, a_line, {"kind": "resort"}, {"nodata_samples": 50}):
         assert any("without heights" in f for f in el.self_checks(band_table(**row | change), 1)), change
+    # Nor does a missing count excuse a row. main turns the counts into this type, in which a missing one compares as unknown.
+    counts = dict.fromkeys(("n_samples", "nodata_samples"))
+    unknown = band_table(**row | counts).astype(dict.fromkeys(counts, "Int64"))
+    assert any("without heights" in f for f in el.self_checks(unknown, 1))
 
 
 def test_closed_run_lines():

@@ -2162,7 +2162,7 @@ CHECKED: dict[str, str] = {
     "clean_features.py": "2e53fe9820b1d12c17b257a16c4293aa",
     "merge_features.py": "0fbcd772b346aefdccf2c36bc1f89be0",
     "download_dem.py": "9d2fbe105c32883a143cbaacc5bf39d6",
-    "elevation.py": "4fa1a3e90fa952c5a23eea7d6c07ff48",
+    "elevation.py": "6f6d81e217c5795e7d2193f3c2822bb6",
     "run_features.py": "f4734f6f96b9d6b78884834e40dcbb2f",
     "load_database.py": "e4370981bb755c02a2d0fe489511b070",
     "feature_ids.py": "ff537a0fd852e303eff7c19d1bdbd0cf",

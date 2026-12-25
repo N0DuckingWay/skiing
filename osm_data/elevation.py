@@ -60,8 +60,9 @@ How it measures (details in osm_data/README.md):
               more below its start; lifts are drawn bottom to top), steep (ground grade
               over 100%; not for lifts, whose profile is the ground under the cable), coarse (some height from 10 m or 30 m data), mixed_sources,
               mixed_datum, partial_data, no_data; and for run areas path_straight (the path
-              gets stuck), path_wide (100 m wide or more on average: the path is one way
-              down of many) and few_pixels (under 20 height pixels).
+              gets stuck), path_wide (the area has a path or a straight direction and is
+              100 m wide or more on average, so its path is one way down of many) and
+              few_pixels (under 20 height pixels).
     points    peaks, saddles and lift stations with an OSM ele tag are compared with the
               DEM; differences over 25 m are listed for review.
 Heights are in metres above the source's vertical datum (NAVD88 in the US, CGVD2013 in
@@ -1837,7 +1838,7 @@ def self_checks(table: pd.DataFrame, n_ways: int, along: dict | None = None, are
     flags = table["flags"].fillna("")
     # A run area is flagged partial_data instead when only the grid laid over it found heights (see main).
     partial = (table["kind"].isin(AREA_SAMPLE_KINDS) & flags.str.contains("partial_data")
-               & (table["n_samples"] > table["nodata_samples"]))
+               & (table["n_samples"] > table["nodata_samples"])).fillna(False)      # a missing count excuses nothing
     empty = table["ele_min"].isna() & ~flags.str.contains("no_data") & ~partial
     if empty.any():
         fails.append(f"{empty.sum():,} ways without heights are not flagged no_data")
