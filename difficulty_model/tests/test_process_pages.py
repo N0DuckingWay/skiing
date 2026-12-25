@@ -1299,9 +1299,10 @@ def test_times_of_files_without_their_own_come_from_the_training(copy_of_quick):
 def test_figures_of_the_runs_a_model_was_fitted_on_are_never_shown(copy_of_quick, quick_model_dir):
     _, rebuilt = copy_of_quick
     before = process(quick_model_dir)
-    html = rebuilt("development.json", train_metrics={m: dict.fromkeys(mm.METRIC_KEYS, 0.12345) for m in tm.MODEL_NAMES})
+    planted = -987.6543             # nothing on the pages is that far below zero
+    html = rebuilt("development.json", train_metrics={m: dict.fromkeys(mm.METRIC_KEYS, planted) for m in tm.MODEL_NAMES})
     assert all(text_of(html, step.key) == text_of(before, step.key) for step in pt.STEPS if step.key != "provenance")
-    assert all(html.count(shown) == before.count(shown) for shown in ("0.123", "12.3%"))      # a true figure can look the same
+    assert not re.search(r"987\.6|98,?76[56]", html)         # as a number or in percent
 
 
 def test_settings_changed_since_the_freeze_are_announced(copy_of_quick):

@@ -671,6 +671,12 @@ def test_build_manifest(data_dir):
     assert manifest["untagged_counts"] == {"gladed": 4, "grooming_cat": 4, "lit": 5, "oneway": 4, "is_road": 3}
 
 
+def test_build_manifest_counts_no_areas_as_none(tmp_path, monkeypatch):
+    monkeypatch.setattr(bd, "read_feature_ids", lambda: {})
+    manifest = json.loads(build(write_inputs(tmp_path, with_areas=False)).with_suffix(".json").read_text())
+    assert manifest["rows_by_mapped_as"] == {"line": 3, "area": 0}
+
+
 def test_build_without_a_database(data_dir, monkeypatch):
     monkeypatch.setattr(bd, "read_feature_ids", lambda: None)
     path = build(data_dir)
@@ -741,13 +747,24 @@ def test_failed_self_check_stops_before_writing(data_dir, monkeypatch):
     assert not (data_dir / "model").exists()
 
 
-def test_old_run_features_without_bands_are_refused(data_dir):
+@pytest.mark.parametrize("missing", [["slope_over_30_pct", "along_10_20_pct"], ["mapped_as", "path_length_m"], ["path_length_m"]])
+def test_old_run_features_without_bands_or_areas_are_refused(data_dir, missing):
     path = data_dir / "out" / "run_features.gpkg"
     old = pyogrio.read_dataframe(path, layer="run_features", read_geometry=False)
     path.unlink()
-    pyogrio.write_dataframe(old.drop(columns=["slope_over_30_pct", "along_10_20_pct"]), path, layer="run_features")
-    with pytest.raises(SystemExit, match="has no slope_over_30_pct, along_10_20_pct. Run osm_data/elevation.py first"):
+    pyogrio.write_dataframe(old.drop(columns=missing), path, layer="run_features")
+    with pytest.raises(SystemExit, match=f"has no {', '.join(missing)}. Run osm_data/elevation.py first"):
         build(data_dir)
+
+
+def test_an_id_used_by_a_line_and_an_area_is_named(data_dir):
+    """The joins go by osm_key alone, so such a run would get the figures of the other one."""
+    merged = data_dir / "out" / "ski_nature_merged.gpkg"
+    lines, areas = bd.read_run_lines(merged), bd.read_run_areas(merged)
+    areas["osm_key"] = areas["osm_key"].replace("w9", "w3")
+    nothing = pd.DataFrame({"osm_key": []})
+    with pytest.raises(SystemExit, match="ski_nature_merged.gpkg.* w3"):
+        bd.build_table(lines, areas, {}, nothing, nothing, {})
 
 
 def test_changed_elevation_file_is_refused(data_dir):

@@ -21,8 +21,8 @@ A run that is mapped both as a line and as an area has a row for each; nothing i
 to the other. The figures of an area describe its ground (the slope_* columns, vertical_m, the
 surroundings, the aspect) and one path down it (the along_* columns, the grades, the stretches,
 descent_m, sinuosity); its length_m is that of the path (path_length_m). Where the path gets stuck
-(flag path_straight) the ground was measured in one straight direction instead, and the predictors
-in model_config.PATH_PREDICTORS are missing.
+(flag path_straight) the ground was measured in one straight direction instead: length_m is then the
+length of that straight line, and the predictors in model_config.PATH_PREDICTORS are missing.
 
 Four run_features columns get another name here, because a predictor takes theirs: n_samples ->
 n_coverage_samples (its own count of samples; n_slope_samples counts the slope samples),
@@ -592,9 +592,16 @@ def build_table(lines: pd.DataFrame, areas: pd.DataFrame, paths: Mapping[str, sh
         the groups, which are numbered in the order in which they appear, have the same ids as
         they would without areas. groups is the summary of run_groups.assign_groups. untagged
         counts, for each key of TAG_SOURCES, the runs without any of its tags.
+
+    Raises:
+        SystemExit: If two runs have the same osm_key, by which everything is joined.
     """
+    runs = pd.concat([lines, areas], ignore_index=True)
+    repeated = runs.loc[runs["osm_key"].duplicated(), "osm_key"]
+    if len(repeated):
+        sys.exit(f"{INPUT_NAME} has several runs with the same id, such as a line and an area: {', '.join(repeated.unique())}")
     rows, points, untagged = [], [], dict.fromkeys(TAG_SOURCES, 0)
-    known = (pd.concat([lines, areas], ignore_index=True)
+    known = (runs
              .merge(features, on="osm_key", how="left")
              .merge(samples[["osm_key", "n_parts"]], on="osm_key", how="left"))
     for run in known.to_dict("records"):
@@ -707,7 +714,7 @@ def main(argv: list[str] | None = None) -> None:
     df, groups, untagged = build_table(read_run_lines(merged), read_run_areas(merged), read_area_paths(elev), features,
                                        samples, feature_ids or {})
 
-    summary = {"rows": len(df), "rows_by_mapped_as": df["mapped_as"].value_counts().to_dict(),
+    summary = {"rows": len(df), "rows_by_mapped_as": {kind: int((df["mapped_as"] == kind).sum()) for kind in ("line", "area")},
                "rows_by_raw_label": df["difficulty_raw"].fillna(NO_LABEL).value_counts().to_dict(),
                "groups": groups, "untagged_counts": untagged,
                "feature_ids_attached": feature_ids is not None,

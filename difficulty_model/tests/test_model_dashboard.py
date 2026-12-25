@@ -1871,11 +1871,20 @@ def test_heatmap_puts_predictors_that_go_together_side_by_side(art):
     assert names == list(cells.y) and sorted(names) == sorted(art["correlation"]["Unnamed: 0"])
     stored = art["correlation"].set_index("Unnamed: 0")
     i, j = names.index("slope_p95_deg"), names.index("slope_p99_deg")
-    assert cells.z[i][j] == pytest.approx(stored.loc["slope_p95_deg", "slope_p99_deg"], abs=0.01) and abs(i - j) < 12
+    assert cells.z[i][j] == pytest.approx(stored.loc["slope_p95_deg", "slope_p99_deg"], abs=0.01)
     assert (cells.zmin, cells.zmax) == (-1, 1)                              # so grey, the middle colour, is no correlation
     alike = {how: np.nanmean([abs(stored.loc[a, b]) for a, b in zip(order, order[1:])])
              for how, order in (("drawn", names), ("stored", list(stored.index)))}
     assert alike["drawn"] > alike["stored"]                                 # neighbours go together more than in the file
+
+
+def test_heatmap_order_goes_by_the_size_of_the_correlation():
+    """Steep goes with fast, and short against long: each pair is side by side, although the file has them mixed."""
+    names = ["steep", "short", "fast", "long"]
+    matrix = pd.DataFrame([[1, 0.1, 0.9, 0], [0.1, 1, 0, -0.9], [0.9, 0, 1, 0.1], [0, -0.9, 0.1, 1]], index=names, columns=names)
+    [cells] = md.correlation_chart(matrix).data
+    assert {frozenset(cells.x[:2]), frozenset(cells.x[2:])} == {frozenset({"steep", "fast"}), frozenset({"short", "long"})}
+    assert [list(row) for row in cells.z] == matrix.loc[list(cells.y), list(cells.x)].to_numpy().tolist()
 
 
 @pytest.mark.parametrize("quick", [True, False])
@@ -1951,6 +1960,10 @@ PO_ROW = {"variable": "x", "column": "x", "slope_0": 1.0, "slope_1": 1.1, "slope
 
 
 def test_each_candidate_has_a_tab(art):
+    interpretation = copy.deepcopy(art["metrics"]["interpretation"])        # which families there are depends on the made-up data
+    interpretation["contributions"] = {"candidate_2": [{"variable": "slope_p90_deg", "class_0": 0.5, "class_1": 0.1, "class_2": 0.1,
+                                                        "class_3": 0.5, "mean": 0.3}]}
+    art = changed(art, "metrics", interpretation=interpretation)
     part = section(art, "candidates")
     [tabs] = [item for step in part["parts"] for item in step["items"] if "options" in item]
     assert [option["name"] for option in tabs["options"]] == [md.model_name(art, model) for model in CANDIDATES]
@@ -1961,9 +1974,8 @@ def test_each_candidate_has_a_tab(art):
         assert [c["sort"] for c in column(ranked, "Rise of the RPS")] == [row["importance"] for row in stored]
         curves = figure(part, f"Effect of the main predictors, {name}")
         assert len(curves.data) == len(art["metrics"]["interpretation"]["partial_dependence"][model])
-    boosted = [model for model, family in md.candidate_families(art).items() if family in ("F4", "F5")]
     assert [f.layout.meta["title"] for f in part["figures"] if "Contributions" in f.layout.meta["title"]] == [
-        f"Contributions to the prediction, {md.model_name(art, model)}" for model in boosted] != []
+        f"Contributions to the prediction, {md.model_name(art, 'candidate_2')}"]
 
 
 def test_coefficients_come_with_odds_ratios(art):
@@ -2072,18 +2084,20 @@ def test_reliability_and_class_shares_are_those_saved(art, test_set):
 
 
 def test_temperature_is_shown_before_and_after(art):
-    calibration = section(art, "calibration")
-    scaled = [c for c in art["candidates"]["candidates"] if c["temperature"] is not None]
-    assert len(scaled) == 1
-    tests, model = table(calibration, "Calibration error before and after", "out"), f"candidate_{scaled[0]['slot']}"
-    stored = art["metrics"]["calibration"]["out"][model]
-    assert [c["sort"] for c in column(tests, "Harder than easy")] == [
-        stored[k]["thresholds"][0]["ece"] for k in ("raw", "scaled")]
-    assert texts(tests, "Temperature") == ["before", "after"]
+    """Which candidates have a temperature is set here, because it is chance on the made-up data."""
+    frozen = art["candidates"]["candidates"]
+    two = [c | {"temperature": t} for c, t in zip(frozen, (1.2, None, 0.8), strict=True)]
+    errors = copy.deepcopy(art["metrics"]["calibration"])
+    for slot, key, error in ((1, "raw", 0.11), (1, "scaled", 0.07), (2, "raw", 0.05), (3, "raw", 0.13), (3, "scaled", 0.09)):
+        errors["out"][f"candidate_{slot}"][key]["thresholds"][0]["ece"] = error
+    calibration = section(changed(changed(art, "candidates", candidates=two), "metrics", calibration=errors), "calibration")
+    tests = table(calibration, "Calibration error before and after", "out")
+    assert [c["sort"] for c in column(tests, "Harder than easy")] == [0.11, 0.07, 0.13, 0.09]
+    assert texts(tests, "Temperature") == ["before", "after"] * 2
     development = table(calibration, "Temperature scaling on the development runs")
     assert texts(development, "Used") == ["yes" if art["development"]["calibration"][m]["used"] else "no" for m in CANDIDATES]
     assert "all held-out runs of repeat 1 together" in development["how"]
-    none = [c | {"temperature": None} for c in art["candidates"]["candidates"]]
+    none = [c | {"temperature": None} for c in frozen]
     html = shown(changed(art, "candidates", candidates=none), "calibration")
     assert "No candidate uses a temperature" in html and "Calibration error before and after" not in html
 

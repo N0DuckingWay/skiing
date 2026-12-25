@@ -70,8 +70,8 @@ The dataset has every column of `run_features.gpkg`. `mapped_as` says whether a 
 The figures of a run area mean something slightly different:
 
 - The columns `slope_*`, `flat_pct`, the height range (`vertical_m`), the surroundings and the aspect are about its whole ground, so shares are shares of the ground.
-- The columns `along_*` and `cross_*`, the grades, the stretches (`steepest_*`, `longest_*`, `len_over_*`), `descent_m` and `sinuosity` are about one path down it. `length_m` is the length of that path, the same as `path_length_m`.
-- Where the path gets stuck (flag `path_straight`), the slope along the run is measured on the whole ground in one straight direction. The predictors in `model_config.PATH_PREDICTORS`, which need a path, are then empty.
+- The columns `along_*` and `cross_*`, `fall_line_ratio`, `traverse_pct`, `uphill_pct`, the grades, the stretches (`steepest_*`, `longest_*`, `len_over_*`), `descent_m`, `ascent_share` and `sinuosity` are about one path down it. `length_m` is the length of that path, the same as `path_length_m`.
+- Where the path gets stuck (flag `path_straight`), the slope along the run is measured on the whole ground in one straight direction, and `length_m` is the length of that straight line. The predictors in `model_config.PATH_PREDICTORS`, which need a path, are then empty.
 
 Runs within 2 km of each other, or within 25 km when they belong to the same resort, form a **group** (`group_id`): a resort with its neighbours. The distance is measured between the starts, middles and ends of the runs; for a run area these are the points of the way down it, or a point on its ground if it has none.
 

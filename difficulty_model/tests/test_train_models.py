@@ -1338,6 +1338,13 @@ def test_training_stops_after_stage_7_when_a_baseline_failed(dev, short_search, 
     assert "stage 7" in caplog.text and "stage 8" not in caplog.text
 
 
+def trees_of(saved):
+    """The trees that a fitted XGBoost model grew: a number, or for F5 one per threshold."""
+    fitted = saved["model"][-1].estimator_
+    counts = [booster.get_booster().num_boosted_rounds() for booster in getattr(fitted, "estimators_", [fitted])]
+    return counts if len(counts) > 1 else counts[0]
+
+
 def test_the_two_final_repeats_are_used_where_they_should_be(dev, model_frame, short_search, monkeypatch):
     """Stages 6 to 12 with repeats 2 and 3, as in a full run. A quick run has one repeat, so it can't mix them up."""
     grow = {"max_depth": [2], "min_child_weight": [1, 5], "reg_lambda": [1], "gamma": [0], "learning_rate": [0.3],
@@ -1372,11 +1379,11 @@ def test_the_two_final_repeats_are_used_where_they_should_be(dev, model_frame, s
         half = {repeat: tm.learning_curves([candidate], spec, dev, final, repeat, (0.5,), jobs=2)["rps"][0] for repeat in (2, 3)}
         assert curves.loc[(candidate["slot"], 0.5), "rps"] == pytest.approx(half[2]) and half[2] != pytest.approx(half[3])
 
-        # The number of trees is the median over the folds of both repeats.
+        # The number of trees is the median over the folds of both repeats, and the final model has as many.
         if candidate["n_trees"]:
             best = {repeat: np.array(r["best_iteration"].tolist()) + 1 for repeat, r in rows.items()}
             both, first = (np.rint(np.median(trees, axis=0)).tolist() for trees in (np.concatenate([best[2], best[3]]), best[2]))
-            assert candidate["n_trees"] == both
+            assert candidate["n_trees"] == both == trees_of(found["models"][name])
             count_matters |= both != first
     assert count_matters                        # or the last check could not tell one repeat from two
 
@@ -1615,20 +1622,17 @@ def test_quick_run_leaves_out_its_stand_in_test_fold(quick_model_dir, model_fram
 
 
 def test_final_tree_count_comes_from_the_folds(quick_model_dir):
+    """Which families are candidates depends on the made-up data; the test of the two final repeats always has boosted ones."""
     q = quick_model_dir / "model" / "quick"
     c = json.loads((q / "candidates.json").read_text())
-    assert any(x["n_trees"] for x in c["candidates"])           # or the rest of this test would check nothing
-    assert all(x["n_trees"] for x in c["candidates"] if x["family"] in ("F4", "F5"))
-    assert all(x["n_trees"] is None for x in c["candidates"] if x["family"] not in ("F4", "F5"))
+    assert [x["n_trees"] is not None for x in c["candidates"]] == [x["family"] in ("F4", "F5") for x in c["candidates"]]
     rows = pd.read_csv(q / "cv_results.csv").query("stage == 'final'")
     for x in c["candidates"]:
         if x["n_trees"]:
             own = rows["setting_id"] == tm.setting_name(x["family"], x["params"])
             best = [json.loads(text) for text in rows.loc[own, "best_iteration"].astype(str)]
             assert np.shape(best)[0] == 4 and x["n_trees"] == np.rint(np.median(np.array(best) + 1, axis=0)).tolist()
-            fitted = joblib.load(q / "models" / f"candidate_{x['slot']}.joblib")["model"][-1].estimator_
-            boosters = getattr(fitted, "estimators_", [fitted])
-            assert [b.get_booster().num_boosted_rounds() for b in boosters] == np.atleast_1d(x["n_trees"]).tolist()
+            assert trees_of(joblib.load(q / "models" / f"candidate_{x['slot']}.joblib")) == x["n_trees"]
 
 
 def test_quick_run_writes_nothing_outside_its_folder(quick_model_dir):

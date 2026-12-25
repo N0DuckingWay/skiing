@@ -585,9 +585,10 @@ STEPS: tuple[Step, ...] = (
             ("From many points to one figure", "The elevation step measured every run at many points. Here they become figures "
              "about the whole run: how steep its steepest stretch is, how much of it is flat, whether it leads across the slope. "
              "The points are not evenly spaced, so each counts for the length it stands for. A stretch never leads from one part "
-             "of a run into another. A run area was measured twice: in the cells of a grid over its ground, where each cell "
-             "counts for the ground it stands for, and along its path. The figures of the ground come from the cells, those along "
-             "the run from the path."),
+             "of a run into another. A run area was measured in the cells of a grid over its ground, where each cell counts for "
+             "the ground it stands for, and along its path. The figures of the ground come from the cells, those along the run "
+             "from the path. Where the path got stuck there is none, and these come from the cells too. What that means for each "
+             "predictor is said above the tables of the predictors."),
             ("Runs without a class", "Runs without a rating and runs rated freeride get a prediction in the end, but they teach "
              "the models nothing and test nothing. Without a rating there is no answer to learn from or to compare with. "
              "Freeride says what kind of skiing it is, not how hard it is, so it has no place on the scale from easy to expert."),
@@ -2189,7 +2190,7 @@ CHECKED: dict[str, str] = {
     "run_features.py": "f4734f6f96b9d6b78884834e40dcbb2f",
     "load_database.py": "e4370981bb755c02a2d0fe489511b070",
     "feature_ids.py": "ff537a0fd852e303eff7c19d1bdbd0cf",
-    "build_dataset.py": "49c287cd2c801d645d3bb880cdfc2eff",
+    "build_dataset.py": "505e1676c05377c7957a793f92c8a9b8",
     "sample_features.py": "648e4ff5d60fb6e779b413cb74a4bb4e",
     "run_groups.py": "447c64418202264e1aedf08c66d4234a",
     "clean_dataset.py": "0718ac9c996685f42523287548e4ebd6",

@@ -41,7 +41,6 @@ SCORE_ONLY_ROWS = 60                                    # half of them without a
 LABEL_LIMITS = (10, 17, 23, 30, 36)                     # steepness at which the next harder rating starts
 WORDS = ("Ridge", "Glade", "Chute", "Meadow", "Way", "Park", "Main Street", "North Side")   # run names start with these
 AREA_SHARE, STRAIGHT_SHARE = 0.12, 0.2                  # share of the runs mapped as an area, and of those the share without a path
-AREA_SEED = 3   # with it the quick run has a boosted model among its candidates, which test_final_tree_count_... asks for
 SURFACE_ODDS = {"forest": 0.8, "scrub": 0.2, "grassland": 0.3}  # share of runs with some of it; other types: 0.05
 
 BASE = {"log": [], "share": [], "indicator": [], "spline": [], "categorical": [], "monotone": []}  # how no column is prepared
@@ -214,7 +213,7 @@ def make_model_frame(n: int = 600, groups: int = 30, seed: int = 0, areas: bool 
         df[f"cv_fold_r{repeat}"] = df["group_id"].map(fold).where(df["split"] == "dev")
 
     # Run areas, drawn within each split with random numbers of their own, so that no other value changes.
-    draw = pd.Series(np.random.default_rng([seed, AREA_SEED]).permutation(total)).groupby(df["split"].fillna("none")).rank(pct=True)
+    draw = pd.Series(np.random.default_rng([seed, 1]).permutation(total)).groupby(df["split"].fillna("none")).rank(pct=True)
     area, straight = areas & (draw <= AREA_SHARE), areas & (draw <= AREA_SHARE * STRAIGHT_SHARE)
     df = df.assign(is_area=area.astype(int), mapped_as=np.where(area, "area", "line"),
                    area_on_line=(area & (rows % 3 > 0)).astype(int))
