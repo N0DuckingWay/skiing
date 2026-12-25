@@ -247,7 +247,7 @@ When the runs allow no fit, the figures are missing and `note` says why; the log
 ## Step 5: the 3D page (`resort_viewer.py`)
 Draws every resort in 3D with its ground, runs, run areas and lifts, and sets the official rating of each run line beside what the three candidates predict. It only shows predictions that steps 3 and 4 stored; it fits and predicts nothing.
 
-**The page is about runs mapped as lines.** The models rate run areas like any other run, but here a run that is mapped only as an area is an outline with a name, without rating and prediction. So only run lines count for the shares of a resort, for the usual range of each figure and for how often predictions as sure as the one shown were right. The shares differ from those of the dashboard, which counts areas too. Only the rank of a run beside its neighbours, and how many these are, count lines and areas; the page then says "runs and run areas".
+**The page is about runs mapped as lines.** The models rate run areas too, but here a run that is mapped only as an area is an outline with a name, without rating and prediction. So only run lines count for the shares of a resort, for the usual range of each figure and for how often predictions as sure as the one shown were right. The shares differ from those of the dashboard, which counts areas too. Only the rank of a run beside its neighbours, and how many these are, count lines and areas; the page then says "runs and run areas".
 
 It reads heights, as `elevation.py` does. So activate the conda env before you run it (`conda activate coding-projects`; it sets `PROJ_NETWORK=ON`), and make sure that `cdn.proj.org` can be reached. Otherwise heights on USGS data differ by up to 0.3 m.
 
@@ -270,6 +270,7 @@ The script stops and leaves the old files as they are, among others:
 
 - when the map or the heights changed since step 1: run the steps again from step 1 first;
 - when step 1 ran again and step 2 did not, so that the runs are those of an older dataset: run `clean_dataset.py` first;
+- when a run line got lost: as many must be read as `difficulty_dataset.json` counts;
 - when the results of the final test are not complete (`metrics.json`, `predictions_all_runs.csv` and `test_predictions.csv`), or the shares counted on the page are not those of the run lines in the stored predictions;
 - when fewer than half of the points of a resort's runs have known ground below them. Then the heights could not be read, most likely because `cdn.proj.org` was out of reach.
 

@@ -63,8 +63,8 @@ KINDS = {   # kind of run -> (what a comparison with its rating is worth: "dev",
     "test_out": ("test", "Final test: resort not seen",
                  "Final test. The model never saw this resort, in training or while it was being designed."),
     "test_in": ("test", "Final test: run not seen, resort seen",
-                "Final test. The model never saw this trail, but it did train on other runs of this resort. Expect slightly "
-                "better results than at a new resort."),
+                "Final test. The model never saw this trail, but it did train on other runs of this resort, so this may be "
+                "easier than at a new resort."),
     "pretend_test": ("test", "Smoke test: pretend test run",
                      "Smoke test only: a development run that was left out of a small training to try the scripts. It says "
                      "nothing about the models."),
@@ -79,8 +79,8 @@ KINDS = {   # kind of run -> (what a comparison with its rating is worth: "dev",
                  "trained on such runs."),
     "dropped": ("", "Left out", "Left out of the modeling:"),       # the page adds the rule that dropped it
     "area": ("", "Mapped as an area",
-             "Mapped as an area without a centre line. The models rate this area, but this page shows ratings and predictions of "
-             "lines only."),
+             "Mapped as an area without a centre line. The models rate run areas too, but this page shows ratings and predictions "
+             "of lines only."),
 }
 WARNINGS = {    # code -> what to be careful about, in the order in which a run's warnings are listed
     "tiny_group": "No comparison with neighbouring runs: too few runs here.",

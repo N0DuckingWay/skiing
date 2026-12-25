@@ -708,7 +708,8 @@ def test_the_page_says_what_it_counts():
     assert "of the development runs of each class that are mapped as lines" in html.replace('" + `', "").replace('" + "', "")
     texts = " ".join([html, *(text for _, _, text in rs.KINDS.values()), *(label for label, _, _ in rs.FIGURES.values())])
     assert not re.search("rate lines|only rate|rate only", texts) and "among the runs around" not in texts
-    assert rs.KINDS["area"][2].endswith("The models rate this area, but this page shows ratings and predictions of lines only.")
+    assert rs.KINDS["area"][2].endswith(
+        "The models rate run areas too, but this page shows ratings and predictions of lines only.")
 
 
 def test_the_page_holds_no_control_character_and_the_sorted_column_an_arrow():
@@ -1250,8 +1251,8 @@ def test_the_panel_of_the_other_kinds_of_runs(tmp_path):
     assert unrated["parts"][3] == "Official: none. Model: Expert." and "Outlined" not in unrated["parts"][4]
     assert unrated["parts"][6] == UNCHECKED
     assert len(area["parts"]) == 3 and area["parts"][0] == "Bowl"
-    assert area["parts"][2] == ("Mapped as an area Mapped as an area without a centre line. The models rate this area, but this "
-                                "page shows ratings and predictions of lines only.")
+    assert area["parts"][2] == ("Mapped as an area Mapped as an area without a centre line. The models rate run areas too, but "
+                                "this page shows ratings and predictions of lines only.")
     assert area["profile"] is False and area["warnings"] == ""
 
 

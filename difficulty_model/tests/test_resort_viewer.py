@@ -139,7 +139,8 @@ def record_inputs(data_dir):
     """The records of build_dataset.py for the map as it is now and of clean_dataset.py for the dataset as it is now."""
     paths, model = [data_dir / "out" / name for name in ("ski_nature_merged.gpkg", "ski_elevation.gpkg")], data_dir / "model"
     inputs = {path.stem: file_signature(path) for path in paths}
-    (model / "difficulty_dataset.json").write_text(json.dumps({"inputs": inputs}))
+    counts = {"line": len(RUNS), "area": len(AREAS)}
+    (model / "difficulty_dataset.json").write_text(json.dumps({"inputs": inputs, "rows_by_mapped_as": counts}))
     (model / "difficulty_dataset.csv").write_text("only its size and time matter here")
     cleaned = {"inputs": {"difficulty_dataset": file_signature(model / "difficulty_dataset.csv")}}
     (model / "difficulty_cleaning.json").write_text(json.dumps(cleaned))
@@ -432,11 +433,11 @@ def change_oof(folder, **changes):
     change_json(folder / "development.json", oof_md5=tm.oof_md5(folder))
 
 
-def miscount(folder):
-    """test_predictions.csv with another prediction by candidate_2 for w8 than predictions_all_runs.csv has."""
+def miscount(folder, key="w8"):
+    """test_predictions.csv with another prediction by candidate_2 for one run than predictions_all_runs.csv has."""
     def column_of_next(i):
         own = ev.PROBA[(i + 1) % len(ev.PROBA)]
-        return lambda t: t[ev.PROBA[i]].mask((t["osm_key"] == "w8") & (t["model"] == "candidate_2"), t[own])
+        return lambda t: t[ev.PROBA[i]].mask((t["osm_key"] == key) & (t["model"] == "candidate_2"), t[own])
 
     path = folder / "test_predictions.csv"
     table = pd.read_csv(path)
@@ -477,6 +478,35 @@ def test_predictions_that_cannot_be_trusted_stop_the_build(tmp_path, state, spoi
     with pytest.raises(SystemExit, match=re.escape(words)):
         rv.main(["--data-dir", str(data_dir)])
     assert not (data_dir / "model" / "resorts").exists()
+
+
+def test_other_shares_of_the_pretend_test_runs_stop_a_quick_build(tmp_path, monkeypatch):
+    """A quick run opens no test sets, but it has pretend test runs whose shares the page shows."""
+    monkeypatch.setattr(ev, "test_set_labels", pretend)
+    data_dir = make_viewer_dir(tmp_path, "open", quick=True)
+    miscount(data_dir / "model" / "quick", key="w2")
+    with pytest.raises(SystemExit, match="the test shares of candidate_2 are not those of test_predictions.csv"):
+        rv.main(["--data-dir", str(data_dir), "--quick"])
+    assert not (data_dir / "model" / "quick" / "resorts").exists()
+
+
+def test_a_run_line_that_gets_lost_stops_the_build(tmp_path, monkeypatch):
+    """All other checks compare with the runs that were read, so none of them notices that w3 is gone."""
+    def read_without_w3(*args):
+        df = read_runs(*args)
+        return df[df["osm_key"] != "w3"].reset_index(drop=True)
+
+    data_dir, read_runs = make_viewer_dir(tmp_path), rv.read_runs
+    monkeypatch.setattr(rv, "read_runs", read_without_w3)
+    words = "11 run lines were read from difficulty_model_data.csv, but difficulty_dataset.json counts 12"
+    for flags in ([], ["--report"], ["--resorts", "beta"]):
+        with pytest.raises(SystemExit, match=re.escape(words)):
+            rv.main(["--data-dir", str(data_dir), *flags])
+    monkeypatch.setattr(rv, "read_runs", read_runs)
+    change_json(data_dir / "model" / "difficulty_dataset.json", rows_by_mapped_as={})
+    with pytest.raises(SystemExit, match="but difficulty_dataset.json does not say how many there are"):
+        rv.main(["--data-dir", str(data_dir)])
+    assert not list((data_dir / "model").glob("*resorts*"))
 
 
 @pytest.mark.parametrize("name", ["ski_nature_merged.gpkg", "ski_elevation.gpkg"])
@@ -875,6 +905,20 @@ def test_the_page_is_built_again_on_its_own(tmp_path, monkeypatch):
     written = page.stat().st_mtime_ns
     built(data_dir)
     assert page.stat().st_mtime_ns == written
+
+
+def test_other_test_predictions_build_the_files_again(tmp_path):
+    """The shares of the page are compared with them, so files that were built before they changed are not up to date."""
+    data_dir = make_viewer_dir(tmp_path, "open")
+    built(data_dir)
+    index, stored = data_dir / "model" / "resorts" / "index.js", data_dir / "model" / "test_predictions.csv"
+    written, changed = index.stat().st_mtime_ns, stored.stat().st_mtime_ns + 10 ** 9
+    os.utime(stored, ns=(changed, changed))                                    # as if evaluate_models.py had written it again
+    built(data_dir)
+    assert index.stat().st_mtime_ns != written
+    written = index.stat().st_mtime_ns
+    built(data_dir)
+    assert index.stat().st_mtime_ns == written
 
 
 @pytest.mark.parametrize("state, quick, words", [

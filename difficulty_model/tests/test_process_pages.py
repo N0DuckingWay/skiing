@@ -1413,7 +1413,7 @@ def test_the_pages_say_that_run_areas_are_rated_too():
     assert "fitted again on the run lines only" in words["analyses"]
     assert not re.search("models rate lines|only rate lines|rate lines only", " ".join(words.values()))
     assert "Run areas are rated too" in words["limits"]
-    assert "The models rate it like any other run, but this page shows ratings and predictions of lines only" in words["viewer"]
+    assert "The models rate run areas too, but this page shows ratings and predictions of lines only" in words["viewer"]
     assert "3D map counts the runs mapped as lines only" in words["match"]
 
 

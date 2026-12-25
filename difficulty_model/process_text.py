@@ -493,8 +493,8 @@ STEPS: tuple[Step, ...] = (
         )),
     Step(
         key="database", title="Load the database", scripts=("load_database.py", "feature_ids.py"),
-        what="Loads the map, the heights and the surroundings into a database on this computer and gives every run and lift an "
-             "id that never changes.",
+        what="Loads the map, the heights and the surroundings into a database on this computer and gives every run line and "
+             "every lift an id that never changes. Run areas and run routes have none.",
         why="Later parts of the app need answers to questions such as which runs lie near a place, and a database gives them "
             "quickly. And what a skier saves about a run must still find that run after the map was updated, although OSM may "
             "have cut, joined or redrawn it.",
@@ -1159,7 +1159,8 @@ STEPS: tuple[Step, ...] = (
         why="A table cannot show why a run is as hard as it is. On its own ground and among its neighbours one sees at a "
             "glance whether a prediction makes sense, and whether a rating does.",
         reads=(("model/difficulty_model_data.csv", "the runs with their figures and ratings"),
-               ("model/difficulty_dataset.json", "the record of the dataset: from which map and heights it was made"),
+               ("model/difficulty_dataset.json", "the record of the dataset: from which map and heights it was made, and "
+                "how many run lines it has"),
                ("model/difficulty_cleaning.json", "the record of the cleaning: from which dataset the runs were made"),
                ("model/difficulty_dataset.csv", "that dataset; only its size and time are looked at"),
                ("model/candidates.json", "the frozen candidates, and how far their test is"),
@@ -1200,6 +1201,7 @@ STEPS: tuple[Step, ...] = (
                 "holds test runs, also when these are all run areas, and whatever rule left it out: it may be a test run mapped "
                 "a second time.",
                 "Of a run area a file may hold only its id, its name, its place and its outline, also after the test.",
+                "As many run lines must be read as the record of the dataset counts, so that none gets lost.",
                 "Every run line that has heights must be in exactly one file, with a line that can be drawn.",
                 "The shares of agreement counted from the files must be those of the run lines in the results of the training "
                 "and of the test.",
@@ -1220,8 +1222,8 @@ STEPS: tuple[Step, ...] = (
              "{resort_shapes.PEAK_REACH_M} m, or else after its position."),
             ("Runs that are only areas", "Some runs are mapped as an area without a line. An area counts as such when it has "
              "less than {resort_shapes.AREA_LINE_M} m of run line inside. It is drawn at the resort of the nearest run within "
-             "{resort_shapes.JOIN_REACH_M} m, as an outline with a name. The models rate it like any other run, but this page "
-             "shows ratings and predictions of lines only."),
+             "{resort_shapes.JOIN_REACH_M} m, as an outline with a name. The models rate run areas too, but this page shows "
+             "ratings and predictions of lines only."),
             ("What is counted", "Only runs mapped as lines count for the shares of agreement, for the usual range of each figure "
              "and for how often predictions as sure as the one shown were right. The dashboard counts run areas too, so its "
              "shares differ. The rank of a run in its group and the size of that group come from the dataset, and they count "
@@ -1244,8 +1246,9 @@ STEPS: tuple[Step, ...] = (
              "rating of a test run nor a prediction for it. A run that the cleaning dropped shows no rating either when its "
              "group holds test runs, lines or areas. It may be one of them, mapped a second time, and which run it repeats is "
              "not stored. Its panel says why the rating is missing. This is stricter than the review files of the cleaning, "
-             "which still say of a dropped run that it is freeride. No such rating or prediction is in the files, because "
-             "whoever has a file can read it. The page of a quick run keeps the real test runs back for good."),
+             "which still say of a dropped run that it is freeride. No such rating or prediction is in the data files "
+             "of the page, because whoever has a file can read it. The page of a quick run keeps the real test runs back for "
+             "good."),
             ("How to run it for real", "The ground is measured as in the elevation step, so this script needs the same "
              "correction grids from the internet. Activate the conda env before you run it (`conda activate "
              "coding-projects`; it sets `PROJ_NETWORK=ON`), and make sure that `cdn.proj.org` can be reached. Otherwise "
@@ -2273,8 +2276,8 @@ CHECKED: dict[str, str] = {
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
     "evaluate_models.py": "f5a756bc172c676d5620fd89c65b1b93",
     "model_dashboard.py": "cc0c89fe1261d2c366b4c0915ba87fe7",
-    "resort_viewer.py": "d46a339383683914000017a50b06d3d2",
-    "resort_shapes.py": "c278d0ad554fa472d4a208b8b419e81e",
+    "resort_viewer.py": "ed1ead88a9c3d5d71101ece7b83179ee",
+    "resort_shapes.py": "5ba335c505cbe9fbc088edc0c5a78f22",
     "resort_page.py": "03095538c0dffcca54cc8057cb123525",
     "model_config.py": "9dc7fe20fbe500f26959c2c7deb8cc34",
     "process_pages.py": "84ff02548c737e5b4a597a0733f54295",

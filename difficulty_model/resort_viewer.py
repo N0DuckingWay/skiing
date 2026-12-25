@@ -6,10 +6,10 @@ lies on. A browser may not read other files from a page opened from disk, but it
 file is a script of three lines that stores one JSON object (read_js reads it back). resort_shapes.py says
 what a resort is and which shape everything has; resort_page.py holds the text of the page.
 
-The page rates runs mapped as lines only. A run that is mapped only as an area is an outline with a name,
-although the models rate it like any other run. So every count, share, range and band of the page is about
-lines. Only two figures of a line come from all runs, areas included: its rank in its group and the size of
-the group (clean_dataset.py).
+The page rates runs mapped as lines only. The models rate run areas too, but here a run that is mapped only
+as an area is an outline with a name. So every count, share, range and band of the page is about lines.
+Only two figures of a line come from all runs, areas included: its rank in its group and the size of the
+group (clean_dataset.py).
 
 This script only reads predictions that train_models.py and evaluate_models.py stored. It never fits a
 model and never predicts.
@@ -94,7 +94,7 @@ FOLDER_NAME = "resorts"                         # folder of the data files; with
 INDEX_NAME = "index.js"                         # the file about all resorts
 MANIFEST_NAME = "manifest.json"                 # the record of the build
 DATASET_NAME = "difficulty_dataset.csv"         # the dataset before the cleaning; only its size and time are looked at
-DATASET_RECORD = "difficulty_dataset.json"      # the record of build_dataset.py: which map the dataset was built from
+DATASET_RECORD = "difficulty_dataset.json"      # the record of build_dataset.py: its map and its number of runs
 ALL_RUNS_NAME = "predictions_all_runs.csv"      # the predictions evaluate_models.py stores for every run
 STATES_NAME = "features_near_runs.gpkg"         # the only file with the outlines of the states and provinces
 OSM_CREDIT = "Map data: OpenStreetMap contributors (ODbL)"      # first line of the credits
@@ -997,6 +997,26 @@ def share_problems(counts: dict, stored: dict) -> list[str]:
     return problems
 
 
+def lost_lines(data: Path, df: pd.DataFrame) -> list[str]:
+    """Compare the number of run lines that were read with the number that build_dataset.py wrote.
+
+    All other checks compare the files with the runs that were read, so none of them notices a run that got lost before.
+
+    Args:
+        data: The data directory.
+        df: The runs (read_runs).
+
+    Returns:
+        A failure message if the numbers differ or the record of the dataset has none, else an empty list.
+    """
+    record = read_json(mc.model_dir(data) / DATASET_RECORD) or {}
+    counted = record.get("rows_by_mapped_as", {}).get("line")
+    if counted == len(df):
+        return []
+    says = "does not say how many there are" if counted is None else f"counts {counted:,}"
+    return [f"{len(df):,} run lines were read from {tm.DATA_NAME}, but {DATASET_RECORD} {says}"]
+
+
 def self_checks(shapes: list[dict], entries: list[dict], df: pd.DataFrame, opened: bool, full: bool,
                 sizes: dict[str, int]) -> list[str]:
     """Check the finished files before they replace the old ones.
@@ -1226,6 +1246,7 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     df = read_runs(data_path, quick, opened)
+    stop_on_failures(lost_lines(data, df))
     if metrics is not None and metrics["candidates_md5"] != frozen["candidates_md5"]:
         metrics = None          # the results of earlier candidates, and the predictions beside them are theirs
     oof = mc.read_table(folder / "oof_predictions.csv")
