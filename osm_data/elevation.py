@@ -135,6 +135,12 @@ PATH_STEP_RANGE_M = (2.0, 5.0)    # shortest and longest step of the path; in be
 PATH_PATIENCE_M = 50.0            # after so many metres without getting lower the path is caught in a dip or a hollow
 PATH_GAIN_M = 0.05                # a point must lie more than this under another to count as lower
 PATH_RISE_M = 1.0                 # rises along the outline under this height are passed; higher ones stop the path
+PATH_WIDE_M = 100.0               # an area is wide from this average width on (area / longer side): its path is one way down of many
+FEW_PIXELS = 20                   # with fewer height pixels than this in an area its shares rest on almost nothing
+SINK_CELLS = 200_000              # cells of areas collected before they are written; changes no figure, so not in rules()
+PATH_COLUMNS = [                  # way_elevation columns that an area takes from its path, or from its straight direction
+    "ele_start", "ele_end", "drop_m", "ascent_m", "descent_m", "avg_grade_pct", "max_grade_pct", "p90_grade_pct",
+    "cross_p90_deg", *ALONG_BAND_COLUMNS]
 # Columns of way_elevation after layer, osm_key, kind, name and resort, in output order.
 ELEVATION_TABLE_COLUMNS = [
     "ele_start", "ele_end", "ele_min", "ele_max", "ele_mean", "drop_m", "ascent_m", "descent_m",
@@ -153,7 +159,7 @@ def rules() -> dict:
         "area_step_range_m": list(AREA_STEP_RANGE_M), "area_min_cells": AREA_MIN_CELLS,
         "path_end_share": PATH_END_SHARE, "path_min_drop_m": PATH_MIN_DROP_M,
         "path_step_range_m": list(PATH_STEP_RANGE_M), "path_patience_m": PATH_PATIENCE_M,
-        "path_gain_m": PATH_GAIN_M, "path_rise_m": PATH_RISE_M,
+        "path_gain_m": PATH_GAIN_M, "path_rise_m": PATH_RISE_M, "path_wide_m": PATH_WIDE_M, "few_pixels": FEW_PIXELS,
         "uphill_m": UPHILL_M, "lift_reversed_m": LIFT_REVERSED_M, "steep_pct": STEEP_PCT,
         "grade_window_m": GRADE_WINDOW_M, "hysteresis_m": HYSTERESIS_M, "ascent_step_m": ASCENT_STEP_M,
         "coarse_res_m": COARSE_RES_M, "fine_res_m": FINE_RES_M, "spacing_m": [MIN_SPACING_M, MAX_SPACING_M],
@@ -1123,6 +1129,293 @@ def area_path(surface: Surface, poly: shapely.Geometry, x: np.ndarray, y: np.nda
     if math.dist(top[:2], bottom[:2]) < surface.step:
         return None, False, None
     return shapely.LineString([top, bottom]), True, rise
+
+
+def p90_by_area(values: np.ndarray, weight: np.ndarray) -> float:
+    """The value that at most a tenth of an area exceeds.
+
+    Args:
+        values: One value per cell, at least one of them finite. NaN where unknown: such
+            cells do not count.
+        weight: Square metres each cell stands for.
+
+    Returns:
+        The 90th percentile weighted by area, always the value of one of the cells.
+    """
+    known = np.isfinite(values)
+    return float(np.percentile(values[known], 90, weights=weight[known], method="inverted_cdf"))
+
+
+def ground_summary(slope_deg: np.ndarray, aspect_deg: np.ndarray, weight: np.ndarray) -> dict:
+    """Slope and aspect figures of the ground of an area (way_elevation columns).
+
+    The same figures as those of a line (terrain_summary), but all of them weighted by area.
+
+    Args:
+        slope_deg, aspect_deg: Angles at the area's cells (terrain_angles), NaN where unknown.
+        weight: Square metres each cell stands for.
+
+    Returns:
+        slope_mean_deg, slope_p90_deg (a tenth of the area is steeper), slope_max_deg, the
+        SLOPE_BAND_COLUMNS, aspect_main_deg (circular mean), aspect_main (8-point compass)
+        and aspect_spread (0 = all one direction, 1 = no main direction). Each figure is
+        made from the cells that have its own angle, and left out when there is none.
+    """
+    out = slope_bands(slope_deg, weight)
+    known = np.isfinite(slope_deg)
+    if known.any():
+        out |= {"slope_mean_deg": float(np.average(slope_deg[known], weights=weight[known])),
+                "slope_p90_deg": p90_by_area(slope_deg, weight), "slope_max_deg": float(slope_deg[known].max())}
+    known = np.isfinite(aspect_deg)
+    if known.any():
+        aspect, w = np.radians(aspect_deg[known]), weight[known]
+        e, n = np.average(np.sin(aspect), weights=w), np.average(np.cos(aspect), weights=w)
+        main = math.degrees(math.atan2(e, n)) % 360
+        out |= {"aspect_main_deg": main, "aspect_main": COMPASS[int((main + 22.5) // 45) % 8],
+                "aspect_spread": 1 - math.hypot(e, n)}
+    return out
+
+
+def direction_grades(dem: Dem, poly: shapely.Geometry, x: np.ndarray, y: np.ndarray, epsg: int,
+                     bearing: float) -> np.ndarray:
+    """Grade of the ground in one direction, over GRADE_WINDOW_M centred on each cell of an area.
+
+    Args:
+        dem: The DEM cells.
+        poly: The area, in its UTM zone.
+        x, y: Centres of the cells, in the same zone.
+        epsg: EPSG code of that zone.
+        bearing: The direction as a grid bearing (degrees, 0 = grid north, clockwise).
+
+    Returns:
+        One grade per cell in percent, positive where the ground drops in that direction.
+        NaN where an end of the window lies outside the area or has no height.
+    """
+    half = GRADE_WINDOW_M / 2
+    dx, dy = half * math.sin(math.radians(bearing)), half * math.cos(math.radians(bearing))
+    shapely.prepare(poly)               # makes the many tests for "inside" fast
+    fits = np.flatnonzero(shapely.contains_xy(poly, x - dx, y - dy) & shapely.contains_xy(poly, x + dx, y + dy))
+    ends = np.concatenate([x[fits] - dx, x[fits] + dx]), np.concatenate([y[fits] - dy, y[fits] + dy])
+    z, _ = dem.sample(*transformer(f"EPSG:{epsg}", "EPSG:4326").transform(*ends))
+    behind, ahead = z.reshape(2, -1)
+    grades = np.full(len(x), np.nan)
+    grades[fits] = 100 * (behind - ahead) / GRADE_WINDOW_M
+    return grades
+
+
+def direction_summary(along_deg: np.ndarray, cross_deg: np.ndarray, weight: np.ndarray, grades: np.ndarray) -> dict:
+    """Figures of an area that is measured in one straight direction (way_elevation columns).
+
+    Args:
+        along_deg, cross_deg: Ground angle along and across the direction at the area's
+            cells (terrain_angles), NaN where unknown.
+        weight: Square metres each cell stands for.
+        grades: Grade around each cell in percent (direction_grades), NaN where unknown.
+
+    Returns:
+        The ALONG_BAND_COLUMNS, cross_p90_deg (absolute), avg_grade_pct (the mean of
+        tan(along_deg), negative when the direction leads uphill), max_grade_pct and
+        p90_grade_pct (sizes of the grades, up or down; that of avg_grade_pct when there is
+        no grade). All are weighted by area and made from the cells that have the value.
+        Empty when no cell has an angle.
+    """
+    known = np.isfinite(along_deg)
+    if not known.any():
+        return {}
+    average = 100 * float(np.average(np.tan(np.radians(along_deg[known])), weights=weight[known]))
+    size = np.abs(grades)
+    if not np.isfinite(size).any():
+        size = np.full(len(along_deg), abs(average))
+    return {"avg_grade_pct": average, "max_grade_pct": float(np.nanmax(size)), "p90_grade_pct": p90_by_area(size, weight),
+            "cross_p90_deg": p90_by_area(np.abs(cross_deg), weight), **slope_bands(along_deg, weight, prefix="along")}
+
+
+def area_surface(dem: Dem, poly: shapely.Geometry, step: float, epsg: int) -> tuple[Surface, np.ndarray, np.ndarray]:
+    """Read the ground of an area, and a little around it, from the DEM.
+
+    Args:
+        dem: The DEM cells.
+        poly: The area, in its UTM zone.
+        step: Width of the grid cells in metres. They are those of area_grid(poly, step).
+        epsg: EPSG code of the zone.
+
+    Returns:
+        (surface, cell, north). The surface reaches three steps beyond the outline, so that
+        a point on the outline can be read between cells; further out it has no heights.
+        The two arrays are indexed like its grids: the index of the DEM cell each height
+        came from (-1 where none) and the grid bearing of true north (terrain_gradient; NaN
+        where there is no height).
+    """
+    x, y, _ = area_grid(poly.buffer(3 * step), step)
+    lon, lat = transformer(f"EPSG:{epsg}", "EPSG:4326").transform(x, y)
+    z, cell = dem.sample(lon, lat)
+    gx, gy, north = np.full((3, len(z)), np.nan)
+    has = np.flatnonzero(cell >= 0)
+    gx[has], gy[has], north[has] = terrain_gradient(dem, x[has], y[has], lon[has], lat[has],
+                                                    np.full(len(has), epsg), cell[has])
+    x0, y0 = float(x.min()), float(y.min())
+    place = np.rint((y - y0) / step).astype(int), np.rint((x - x0) / step).astype(int)
+
+    def grid(values: np.ndarray, empty: float) -> np.ndarray:
+        full = np.full([k.max() + 1 for k in place], empty, dtype=values.dtype)
+        full[place] = values
+        return full
+
+    return Surface(x0, y0, step, grid(z, np.nan), grid(gx, np.nan), grid(gy, np.nan)), grid(cell, -1), grid(north, np.nan)
+
+
+def measure_run_area(geom: shapely.Geometry, dem: Dem) -> tuple[dict, shapely.Geometry | None, dict | None]:
+    """Measure the ground of one run area and find its way down.
+
+    Args:
+        geom: The area's polygon (EPSG:4326). An invalid outline is repaired first.
+        dem: The DEM cells.
+
+    Returns:
+        (row, path, cells):
+        row: the area's entry in the first list of measure_run_areas, still without the
+            flag steep, and without PATH_COLUMNS and path_length_m if it has a path.
+        path: its path as a LineString in lon/lat, or its straight line as a 3D
+            MultiLineString (then row has the flag path_straight). None without either.
+        cells: the arrays measure_run_areas gives its sink, without way. None when no cell
+            has a height.
+    """
+    row = {"spacing_m": None, "n_samples": 0, "nodata_samples": 0, "rise_m": None, "extra_flags": []}
+    geom = polygonal(shapely.make_valid(geom))
+    if geom is None:                    # an outline without any extent
+        return row, None, None
+    epsg = utm_epsg(geom.centroid.x, geom.centroid.y)
+    to_utm, to_lonlat = transformer("EPSG:4326", f"EPSG:{epsg}"), transformer(f"EPSG:{epsg}", "EPSG:4326")
+    poly = shapely.transform(geom, lambda xy: np.column_stack(to_utm.transform(xy[:, 0], xy[:, 1])))
+    step = area_step(poly.area)
+    x, y, weight = area_grid(poly, step)
+    surface, cell, north = area_surface(dem, poly, step, epsg)
+    at = np.rint((y - surface.y0) / step).astype(int), np.rint((x - surface.x0) / step).astype(int)
+    seq = np.flatnonzero(cell[at] >= 0)
+    row |= {"spacing_m": step, "n_samples": len(x), "nodata_samples": len(x) - len(seq)}
+    if not len(seq):
+        return row, None, None
+    # Holes must run the other way round than the outline, or their area would be added.
+    geodesic = abs(pyproj.Geod(ellps="WGS84").geometry_area_perimeter(shapely.orient_polygons(geom))[0])
+    scale = geodesic / weight.sum()     # over all cells, so that those without height keep their share of the area
+    x, y, weight, at = x[seq], y[seq], weight[seq], tuple(k[seq] for k in at)
+    z, gx, gy, cell, north = (grid[at] for grid in (surface.z, surface.gx, surface.gy, cell, north))
+
+    path, straight = None, False
+    if np.isfinite(gx + gy).any():      # without any slope nothing can be measured along a path
+        path, straight, row["rise_m"] = area_path(surface, poly, x, y, z, weight)
+    bearing = grid_headings(shapely.get_coordinates(path))[0] if straight else math.nan
+    angles = terrain_angles(gx, gy, north, np.full(len(x), bearing))
+    along, cross = angles["along_deg"], angles["cross_deg"]
+    row |= ground_summary(angles["slope_deg"], angles["aspect_deg"], weight)
+    if path is not None:
+        px, py = to_lonlat.transform(*shapely.get_coordinates(path).T)
+        if straight:
+            row |= direction_summary(along, cross, weight, direction_grades(dem, poly, x, y, epsg, bearing))
+            row["extra_flags"].append("path_straight")
+            line = shapely.LineString(np.column_stack([px, py, shapely.get_coordinates(path, include_z=True)[:, 2]]))
+            row["path_length_m"] = float(ground_lengths([line])[0])
+            path = shapely.MultiLineString([line])
+        else:
+            path = shapely.LineString(np.column_stack([px, py]))
+        corners = shapely.get_coordinates(shapely.minimum_rotated_rectangle(poly))
+        if poly.area / np.hypot(*np.diff(corners[:3], axis=0).T).max() >= PATH_WIDE_M:
+            row["extra_flags"].append("path_wide")
+    if poly.area / dem.res[cell].max() ** 2 < FEW_PIXELS:
+        row["extra_flags"].append("few_pixels")
+    lon, lat = to_lonlat.transform(x, y)
+    return row, path, {"seq": seq, "lon": lon, "lat": lat, "weight_m2": weight * scale, "z": z,
+                       "slope_deg": angles["slope_deg"], "aspect_deg": angles["aspect_deg"],
+                       "along_deg": along, "cross_deg": cross, "dem_source": dem.source[cell]}
+
+
+def measure_run_areas(ways: gpd.GeoDataFrame, dem: Dem, sink=None, path_sink=None) -> tuple[list[dict], list, dict]:
+    """Steepness figures of every run area: of its ground, and of one way down it.
+
+    The ground is measured on a grid, weighted by area. The way down is the most downhill
+    path (area_path), measured by measure_lines like a run line. Where that path gets
+    stuck, the ground is measured in the straight direction from top to bottom instead. No
+    run line is looked at.
+
+    Args:
+        ways: The run areas (kind run_area), polygons in EPSG:4326.
+        dem: The DEM cells.
+        sink: Called with the cells that have a height, of many areas together: whenever at
+            least SINK_CELLS have been collected, and once at the end. Gets a dict of
+            equal-length arrays: way (row in `ways`), seq (number of the cell in its area's
+            grid, row by row from the north-west, cells without height counted), lon, lat,
+            weight_m2 (square metres of the cell inside the area; those of a whole grid add
+            up to the area's geodesic size), z, slope_deg, aspect_deg, along_deg, cross_deg
+            (both NaN unless the area is measured in the straight direction), dem_source.
+            None skips them.
+        path_sink: Called with the points of the paths, with the arrays that measure_lines
+            gives its sink; way is the row in `ways`. The straight direction has no points.
+            None skips them.
+
+    Returns:
+        (rows, paths, check):
+        rows: one dict per area (same order as `ways`) with the columns of ground_summary;
+            PATH_COLUMNS and path_length_m if it has a path (without ele_start, ele_end,
+            drop_m, ascent_m and descent_m if it is measured in the straight direction);
+            spacing_m, n_samples and nodata_samples of its grid; rise_m, the rise along the
+            outline in metres (third value of area_path); and extra_flags, a list with any
+            of steep, path_straight, path_wide and few_pixels, in this order.
+        paths: one 3D MultiLineString in lon/lat per area: its path, or the straight line of
+            two points. None for an area with neither.
+        check: n, median_gap_deg and p90_gap_deg of the paths (see measure_lines);
+            rising_pct, the share of the areas whose path or direction does not lead down;
+            straight_pct, the share measured in the straight direction (both in percent of
+            the areas with a path or a direction); and passed, the number of areas whose
+            path passed a rise along the outline. None where there is nothing to measure.
+    """
+    rows: list = [None] * len(ways)
+    paths: list = [None] * len(ways)
+    check = {"n": 0} | dict.fromkeys(("median_gap_deg", "p90_gap_deg", "rising_pct", "straight_pct", "passed"))
+    if not len(ways):
+        return rows, paths, check
+    geoms = ways.geometry.to_numpy()
+    batch, waiting = [], 0              # cells that sink has not got yet, and their number
+
+    def write_batch() -> None:
+        nonlocal batch, waiting
+        if sink is not None and batch:
+            sink({c: np.concatenate([cells[c] for cells in batch]) for c in batch[0]})
+        batch, waiting = [], 0
+
+    # Neighbours one after the other, so that the DEM cells they need stay in memory.
+    order = np.argsort(ways.geometry.hilbert_distance().to_numpy(), kind="stable")
+    for done, w in enumerate(order):
+        rows[w], paths[w], cells = measure_run_area(geoms[w], dem)
+        if sink is not None and cells is not None:
+            batch.append({"way": np.full(len(cells["seq"]), w)} | cells)
+            waiting += len(cells["seq"])
+            if waiting >= SINK_CELLS:
+                write_batch()
+        if done % 500 == 0:
+            log.info("  run areas: %d / %d", done, len(ways))
+    write_batch()
+
+    found = [w for w in order if paths[w] is not None]
+    straight = [w for w in found if "path_straight" in rows[w]["extra_flags"]]
+    traced = np.array([w for w in found if "path_straight" not in rows[w]["extra_flags"]], dtype=int)
+    if len(traced):
+        # A frame of their own: among the real lines the paths would get into way_samples and change the batches.
+        frame = gpd.GeoDataFrame({"kind": ["run"] * len(traced)}, geometry=[paths[w] for w in traced], crs=4326)
+        to_path_sink = None if path_sink is None else lambda cols: path_sink(cols | {"way": traced[cols["way"]]})
+        measured, profiles, gaps = measure_lines(frame, dem, sink=to_path_sink)
+        check |= gaps
+        for w, m, profile in zip(traced, measured, profiles):
+            rows[w] |= {c: m.get(c) for c in PATH_COLUMNS} | {"path_length_m": m["length_2d_m"]}
+            paths[w] = profile
+    for w in found:
+        if (rows[w]["max_grade_pct"] or 0) > STEEP_PCT:
+            rows[w]["extra_flags"].insert(0, "steep")
+    if found:
+        drops = [rows[w]["drop_m"] for w in traced] + [rows[w]["avg_grade_pct"] for w in straight]
+        check |= {"rising_pct": 100 * sum((drop or 0) <= 0 for drop in drops) / len(found),
+                  "straight_pct": 100 * len(straight) / len(found),
+                  "passed": sum(rows[w]["rise_m"] is not None for w in traced)}
+    return rows, paths, check
 
 
 # ---------------------------------------------------------------- OSM ele tags

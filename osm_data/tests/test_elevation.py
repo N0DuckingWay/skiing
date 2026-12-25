@@ -820,3 +820,331 @@ def test_path_follows_the_outline_to_the_side_with_a_height(known, first):
     points, _, _ = el.downhill_path(surface, track, (200.0, 0.0), -10.0)
     assert tuple(points[1]) == pytest.approx((first, 0))
     assert all(np.isfinite(surface.at(*p)[0]) for p in points)
+
+
+# ---------------------------------------------------------------- run areas: figures
+
+def run_areas(*polys) -> gpd.GeoDataFrame:
+    """Run areas from polygons in the test planes' UTM grid."""
+    return gpd.GeoDataFrame({"kind": ["run_area"] * len(polys)}, geometry=list(polys), crs=dem_fixtures.UTM).to_crs(4326)
+
+
+def one_tile(tmp_path, **coef) -> el.Dem:
+    return make_dem(tmp_path, [(write_plane(tmp_path / "a.tif", **coef), "usgs-1m", 2, "NAVD88")])
+
+
+TAN35 = np.tan(np.radians(35))
+
+
+def test_area_down_the_fall_line(tmp_path):
+    ((r,), (path,), check) = el.measure_run_areas(run_areas(area(100, 250, 500, 340)), one_tile(tmp_path, a=TAN35, b=0.0))
+    for c in ("slope_mean_deg", "slope_p90_deg", "slope_max_deg"):
+        assert r[c] == pytest.approx(35, abs=0.02)
+    for c in ("slope_30_40_pct", "slope_over_30_pct", "along_30_40_pct", "along_over_30_pct"):
+        assert r[c] == pytest.approx(100)
+    assert r["slope_over_40_pct"] == 0 and r["cross_p90_deg"] == pytest.approx(0, abs=0.2)
+    for c in ("avg_grade_pct", "max_grade_pct", "p90_grade_pct"):
+        assert r[c] == pytest.approx(100 * TAN35, abs=0.2)
+    assert r["path_length_m"] == pytest.approx(340, abs=8) and r["ascent_m"] == 0
+    assert r["drop_m"] == pytest.approx(TAN35 * r["path_length_m"], rel=0.002) and r["ele_start"] - r["ele_end"] == r["drop_m"]
+    z = shapely.get_coordinates(path, include_z=True)[:, 2]
+    assert (z[0], z[-1]) == (r["ele_start"], r["ele_end"])
+    assert r["aspect_main"] == "W" and r["extra_flags"] == []
+    assert check["n"] > 0 and check["median_gap_deg"] < 0.1 and check["rising_pct"] == 0 and check["straight_pct"] == 0
+    # Nothing else of the path's own row may get in, such as its height range or sources.
+    assert set(r) == {*el.ground_summary(*np.ones((3, 1))), *el.PATH_COLUMNS, "path_length_m", "spacing_m", "n_samples",
+                      "nodata_samples", "rise_m", "extra_flags"}
+
+
+def test_path_follows_a_trough(tmp_path):
+    # Two planes that meet in a trough at Y0 + 300. Both also fall to the west, so the path runs into the trough and then along it.
+    dem = make_dem(tmp_path, [(write_plane(tmp_path / "n.tif", y0=Y0 + 900, a=0.3, b=0.5, c=2500.0), "usgs-1m", 2, "NAVD88"),
+                              (write_plane(tmp_path / "s.tif", y0=Y0 + 300, a=0.3, b=-0.5, c=2800.0), "usgs-1m", 2, "NAVD88")])
+    ((r,), (path,), _) = el.measure_run_areas(run_areas(area(100, 270, 500, 360)), dem)
+    y = np.array(gpd.GeoSeries([path], crs=4326).to_crs(dem_fixtures.UTM).get_coordinates()["y"]) - Y0
+    assert r["extra_flags"] == [] and y[0] > 325 and np.abs(y[-50:] - 300).max() < 6
+
+
+def test_cat_track_is_gentle_along_and_steep_across(tmp_path):
+    # 10 m wide, across a 35 degree face, dropping 0.1 per metre on its way north. Only the first step goes down the face.
+    ((r,), _, _) = el.measure_run_areas(run_areas(area(300, 100, 310, 500)), one_tile(tmp_path, a=TAN35, b=-0.1))
+    assert r["slope_30_40_pct"] == pytest.approx(100)
+    assert r["along_over_20_pct"] < 4 and r["cross_p90_deg"] > 34 and r["avg_grade_pct"] < 15
+
+
+def test_area_bands_are_shares_of_area_across_parts(tmp_path):
+    dem = make_dem(tmp_path, [
+        (write_plane(tmp_path / "a.tif", a=np.tan(np.radians(15)), b=0.0), "usgs-1m", 2, "NAVD88"),
+        (steep_plane(tmp_path, "b.tif", x0=X0 + 2000), "usgs-1m", 2, "NAVD88")])
+    parts = shapely.union_all([area(100, 100, 200, 200), area(2100, 100, 2200, 400)])
+    ((r,), _, check) = el.measure_run_areas(run_areas(parts), dem)
+    assert r["slope_10_20_pct"] == pytest.approx(25, abs=0.05) and r["slope_30_40_pct"] == pytest.approx(75, abs=0.05)
+    assert r["slope_mean_deg"] == pytest.approx(30, abs=0.05)
+    assert "path_straight" in r["extra_flags"] and check["straight_pct"] == 100
+    assert r["along_10_20_pct"] == pytest.approx(25, abs=0.05) and r["along_30_40_pct"] == pytest.approx(75, abs=0.05)
+
+
+def test_level_area_has_slope_but_no_path(tmp_path):
+    ((r,), paths, _) = el.measure_run_areas(run_areas(area(100, 100, 300, 300)), one_tile(tmp_path, a=0.0, b=0.0))
+    assert r["slope_max_deg"] == pytest.approx(0, abs=1e-3) and r["slope_over_20_pct"] == 0
+    assert all(r.get(c) is None for c in [*el.PATH_COLUMNS, "path_length_m"])
+    assert paths == [None] and r["extra_flags"] == []
+
+
+def test_wide_area_is_flagged_and_still_measured(tmp_path):
+    # 280 x 102 m, 280 x 98 m, and an L with arms 40 m wide; "wide" is area / longer side, not the shorter side of the rectangle.
+    bent = shapely.union_all([area(100, 100, 400, 140), area(100, 100, 140, 400)])
+    rows, _, _ = el.measure_run_areas(run_areas(area(100, 100, 380, 202), area(100, 300, 380, 398), bent), one_tile(tmp_path, a=TAN35, b=0.0))
+    assert ["path_wide" in r["extra_flags"] for r in rows] == [True, False, False]
+    assert all(r["along_over_30_pct"] == pytest.approx(100) for r in rows[:2])
+
+
+def test_stuck_area_gets_the_other_flags_too(tmp_path):
+    dem = one_tile(tmp_path, a=1.2, b=0.0, nan_box=(280, 0, 320, 600))
+    ((r,), _, _) = el.measure_run_areas(run_areas(area(100, 200, 500, 340)), dem)
+    assert r["extra_flags"] == ["steep", "path_straight", "path_wide"]
+
+
+def test_path_of_a_wide_tilted_face(tmp_path):
+    # Falls 27 degrees to the south and a little to the east: down the face first, then along its lower edge.
+    ((r,), _, _) = el.measure_run_areas(run_areas(area(100, 200, 500, 350)), one_tile(tmp_path, a=-0.1, b=0.5))
+    assert r["slope_over_20_pct"] == pytest.approx(100) and 40 < r["along_over_20_pct"] < 90
+
+
+def test_bank_beside_an_area_does_not_make_it_steep(tmp_path):
+    # 10% inside, 150% right behind the eastern edge.
+    dem = make_dem(tmp_path, [(write_plane(tmp_path / "a.tif", a=0.1, b=0.0), "usgs-1m", 2, "NAVD88"),
+                              (write_plane(tmp_path / "b.tif", x0=X0 + 600, a=1.5, b=0.0, c=1660.0), "usgs-1m", 2, "NAVD88")])
+    ((r,), _, _) = el.measure_run_areas(run_areas(area(400, 250, 599, 300)), dem)
+    assert r["max_grade_pct"] == pytest.approx(10, abs=0.2) and r["extra_flags"] == []
+
+
+def test_steep_area_is_flagged(tmp_path):
+    ((r,), _, _) = el.measure_run_areas(run_areas(area(100, 250, 500, 340)), one_tile(tmp_path, a=1.2, b=0.0))
+    assert r["max_grade_pct"] == pytest.approx(120, abs=0.5) and r["extra_flags"] == ["steep"]
+
+
+def test_tiny_and_thin_areas_get_figures(tmp_path):
+    tiny = area(100.3, 100.3, 105.3, 103.3)
+    thin = shapely.LineString([(X0 + 100, Y0 + 200), (X0 + 500, Y0 + 240)]).buffer(1.5)
+    rows, _, _ = el.measure_run_areas(run_areas(tiny, thin), one_tile(tmp_path, a=TAN35, b=0.0))
+    for r in rows:
+        assert all(r[c] is not None for c in el.BAND_COLUMNS) and r["slope_30_40_pct"] == pytest.approx(100)
+
+
+def test_ground_figures_are_weighted_and_skip_missing_values():
+    nan = np.nan
+    weight = np.array([85.0, 10.0, 5.0, 1000.0])        # the last cell has a height, but no angle
+    out = el.ground_summary(np.array([10.0, 20, 30, nan]), np.array([90.0, 180, 180, nan]), weight)
+    assert out["slope_mean_deg"] == pytest.approx(12) and out["slope_max_deg"] == 30 and out["slope_p90_deg"] == 20
+    assert out["aspect_main_deg"] == pytest.approx(100.01, abs=0.01) and out["aspect_main"] == "E"
+    assert out["slope_20_30_pct"] == pytest.approx(10) and out["slope_over_20_pct"] == pytest.approx(15)
+
+
+def test_level_part_has_no_say_in_the_aspect(tmp_path):
+    dem = make_dem(tmp_path, [(write_plane(tmp_path / "a.tif", a=0.0, b=0.0), "usgs-1m", 2, "NAVD88"),
+                              (write_plane(tmp_path / "b.tif", x0=X0 + 600, a=0.7, b=0.0, c=2080.0), "usgs-1m", 2, "NAVD88")])
+    ((r,), _, _) = el.measure_run_areas(run_areas(area(400, 100, 800, 200)), dem)
+    assert r["aspect_main"] == "W" and r["aspect_spread"] < 0.01
+    assert r["slope_over_20_pct"] == pytest.approx(50, abs=2) and r["along_over_20_pct"] > 90      # half the ground, nearly all of the path
+
+
+def test_check_sees_paths_and_directions_that_lead_uphill(tmp_path, monkeypatch):
+    right, ways, dem = el.area_path, run_areas(area(100, 250, 500, 340)), one_tile(tmp_path, a=TAN35, b=0.0)
+    monkeypatch.setattr(el, "area_path", lambda *args: (right(*args)[0].reverse(), False, 0.3))
+    (r,), _, check = el.measure_run_areas(ways, dem)
+    assert check["rising_pct"] == 100 and check["passed"] == 1 and r["rise_m"] == 0.3
+
+    def upward(surface, poly, x, y, z, weight):
+        return shapely.LineString([(x[k], y[k], z[k]) for k in (z.argmin(), z.argmax())]), True, 1.4
+    monkeypatch.setattr(el, "area_path", upward)
+    (r,), _, check = el.measure_run_areas(ways, dem)
+    assert check["rising_pct"] == 100 and check["passed"] == 0 and r["rise_m"] == 1.4
+
+
+def test_area_on_coarse_data(tmp_path):
+    dem = make_dem(tmp_path, [(steep_plane(tmp_path, "c.tif", res=30, size=40), "mrdem-30", 9, "CGVD2013")])
+    ((r,), _, check) = el.measure_run_areas(run_areas(area(300, 0, 450, 80)), dem)      # 13 pixels
+    assert r["slope_30_40_pct"] == pytest.approx(100) and r["extra_flags"] == ["few_pixels"]
+    assert check["n"] == 0 and check["median_gap_deg"] is None                          # nothing fine enough to compare
+
+
+def test_area_partly_without_data(tmp_path):
+    dem = one_tile(tmp_path, a=TAN35, b=0.0, nan_box=(0, 0, 300, 600))           # nothing west of X0 + 300
+    got = []
+    rows, paths, _ = el.measure_run_areas(run_areas(area(200, 250, 400, 350), area(50, 50, 150, 90)), dem, sink=got.append)
+    r, none = rows
+    assert r["slope_30_40_pct"] == pytest.approx(100) and 0 < r["nodata_samples"] < r["n_samples"]
+    for c in ("slope_mean_deg", "slope_p90_deg", "slope_max_deg"):       # some cells have a height, but no slope
+        assert r[c] == pytest.approx(35, abs=0.02)
+    assert r["p90_grade_pct"] == pytest.approx(100 * TAN35, abs=0.2)
+    assert none.get("slope_max_deg") is None and none["nodata_samples"] == none["n_samples"] and paths[1] is None
+    seq = np.concatenate([s["seq"][s["way"] == 0] for s in got])     # counted before the cells without height are left out
+    assert len(seq) == r["n_samples"] - r["nodata_samples"]
+    assert seq[0] > 0 and seq[-1] == r["n_samples"] - 1              # no height in the north-west, but in the south-east
+
+
+def test_stuck_area_is_measured_in_the_straight_direction(tmp_path):
+    import pyproj
+    # No height between 280 and 320 m, so no path gets across. The ground falls to the west and a little to the south.
+    dem, cells, points = one_tile(tmp_path, a=0.5, b=0.1, nan_box=(280, 0, 320, 600)), [], []
+    ((r,), (path,), check) = el.measure_run_areas(run_areas(area(100, 250, 500, 340)), dem, sink=cells.append, path_sink=points.append)
+    assert r["extra_flags"] == ["path_straight"] and check["straight_pct"] == 100 and check["rising_pct"] == 0 and points == []
+    (xa, ya, za), (xb, yb, zb) = shapely.get_coordinates(path.geoms[0], include_z=True)
+    azimuth, _, length = pyproj.Geod(ellps="WGS84").inv(xa, ya, xb, yb)
+    assert za > zb and r["path_length_m"] == pytest.approx(length)
+    turn = np.radians(azimuth % 360 - true_bearing(X0 + 300, Y0 + 300, -0.5, -0.1))
+    along, cross = np.hypot(0.5, 0.1) * np.cos(turn), np.hypot(0.5, 0.1) * np.sin(turn)
+    for c in ("avg_grade_pct", "max_grade_pct", "p90_grade_pct"):
+        assert r[c] == pytest.approx(100 * along, abs=0.3)
+    assert r["cross_p90_deg"] == pytest.approx(np.degrees(np.arctan(abs(cross))), abs=0.2) and r["along_20_30_pct"] == pytest.approx(100)
+    assert all(r.get(c) is None for c in ("ele_start", "ele_end", "drop_m", "ascent_m", "descent_m"))
+    shown = np.isfinite(cells[0]["along_deg"])
+    assert (shown == np.isfinite(cells[0]["slope_deg"])).all()                          # every cell, not those near the line
+    assert np.allclose(cells[0]["along_deg"][shown], np.degrees(np.arctan(along)), atol=0.2)
+    assert np.allclose(cells[0]["cross_deg"][shown], -np.degrees(np.arctan(cross)), atol=0.2)       # + = falls to the right
+
+
+def test_figures_of_the_straight_direction_are_weighted_and_skip_missing_values():
+    nan, weight = np.nan, np.array([85.0, 10.0, 5.0, 1000.0])
+    along, cross = np.array([5.0, 10, 20, nan]), np.array([-4.0, 8, -25, nan])
+    out = el.direction_summary(along, cross, weight, np.array([5.0, -15, 60, nan]))
+    assert (out["cross_p90_deg"], out["p90_grade_pct"], out["max_grade_pct"]) == (8, 15, 60)
+    assert out["avg_grade_pct"] == pytest.approx(100 * np.average(np.tan(np.radians([5, 10, 20])), weights=weight[:3]))
+    assert out["along_10_20_pct"] == pytest.approx(10) and out["along_over_20_pct"] == pytest.approx(5)
+    up = el.direction_summary(-along, cross, weight, np.array([-5.0, 15, -60, nan]))    # a direction that leads uphill
+    assert up["avg_grade_pct"] == pytest.approx(-out["avg_grade_pct"]) and (up["p90_grade_pct"], up["max_grade_pct"]) == (15, 60)
+    none = el.direction_summary(along, cross, weight, np.full(4, nan))                  # no 20 m window fits
+    assert none["max_grade_pct"] == none["p90_grade_pct"] == pytest.approx(out["avg_grade_pct"])
+
+
+def test_grade_windows_of_the_straight_direction_stay_inside(tmp_path):
+    # 10% inside, 150% right behind the eastern edge.
+    dem = make_dem(tmp_path, [(write_plane(tmp_path / "a.tif", a=0.1, b=0.0), "usgs-1m", 2, "NAVD88"),
+                              (write_plane(tmp_path / "b.tif", x0=X0 + 600, a=1.5, b=0.0, c=1660.0), "usgs-1m", 2, "NAVD88")])
+    poly = area(400, 250, 599, 300)
+    x, y, _ = el.area_grid(poly, 5.0)
+    epsg = int(dem_fixtures.UTM.split(":")[1])
+    grades = el.direction_grades(dem, poly, x, y, epsg, 270.0)
+    near_an_end = (x < X0 + 410) | (x > X0 + 589)
+    assert np.isnan(grades[near_an_end]).all() and np.allclose(grades[~near_an_end], 10, atol=0.1)
+
+
+def test_no_run_area_is_no_error(tmp_path):
+    got = []
+    none = run_areas(area(0, 0, 9, 9)).iloc[:0]
+    rows, paths, check = el.measure_run_areas(none, one_tile(tmp_path, a=TAN35, b=0.0), sink=got.append, path_sink=got.append)
+    assert rows == [] and paths == [] and got == [] and check.pop("n") == 0 and set(check.values()) == {None}
+
+
+def test_invalid_outline_is_measured(tmp_path):
+    bow_tie = shapely.Polygon([(X0 + a, Y0 + b) for a, b in ((100, 100), (300, 200), (300, 100), (100, 200))])
+    ((r,), _, _) = el.measure_run_areas(run_areas(bow_tie), one_tile(tmp_path, a=TAN35, b=0.0))
+    assert r["slope_30_40_pct"] == pytest.approx(100)
+
+
+def test_samples_hold_what_the_figures_were_made_from(tmp_path):
+    import pyproj
+    cells, points = [], []
+    level, big, small = area(100, 400, 200, 430), area(100, 250, 500, 350), area(100, 100, 200, 130)
+    dem = make_dem(tmp_path, [(steep_plane(tmp_path, "a.tif"), "usgs-1m", 2, "NAVD88"),
+                              (write_plane(tmp_path / "b.tif", x0=X0 + 2000, a=0.0, b=0.0), "usgs-1m", 2, "NAVD88")])
+    ways = run_areas(shapely.affinity.translate(level, 2000), big, small)          # the first has no path
+    rows, _, _ = el.measure_run_areas(ways, dem, sink=cells.append, path_sink=points.append)
+    assert len(cells) == 1                       # all areas in one batch
+    for w in range(3):
+        mine = cells[0]["way"] == w
+        size = abs(pyproj.Geod(ellps="WGS84").geometry_area_perimeter(ways.geometry.iloc[w])[0])       # not the UTM area
+        assert cells[0]["weight_m2"][mine].sum() == pytest.approx(size, rel=1e-5)
+        assert np.isnan(cells[0]["along_deg"][mine]).all() and np.isnan(cells[0]["cross_deg"][mine]).all()      # no direction
+        assert mine.sum() == rows[w]["n_samples"] - rows[w]["nodata_samples"] and (np.diff(cells[0]["seq"][mine]) > 0).all()
+    way, dist = (np.concatenate([p[c] for p in points]) for c in ("way", "dist_m"))
+    assert set(way) == {1, 2}
+    for w in (1, 2):
+        assert dist[way == w].max() == pytest.approx(rows[w]["path_length_m"], rel=1e-6)
+
+
+def test_weights_leave_out_a_hole_however_it_is_drawn(tmp_path):
+    import pyproj
+    outer, hole = area(100, 100, 400, 400), area(200, 200, 300, 300)
+    size = [abs(pyproj.Geod(ellps="WGS84").geometry_area_perimeter(g)[0]) for g in run_areas(outer, hole).geometry]
+    for ring in (hole.exterior.coords, hole.exterior.coords[::-1]):         # one of them runs the same way round as the outline
+        got = []
+        ways = run_areas(shapely.Polygon(outer.exterior.coords, [ring]))
+        el.measure_run_areas(ways, one_tile(tmp_path, a=TAN35, b=0.0), sink=got.append)
+        assert got[0]["weight_m2"].sum() == pytest.approx(size[0] - size[1], rel=1e-5)
+
+
+def test_cells_are_handed_on_in_batches(tmp_path, monkeypatch):
+    ways, dem = run_areas(area(100, 100, 200, 130), area(100, 200, 200, 230), area(100, 300, 200, 330)), one_tile(tmp_path, a=TAN35, b=0.0)
+    whole, batches = [], []
+    rows, _, _ = el.measure_run_areas(ways, dem, sink=whole.append)
+    assert len(whole) == 1
+    monkeypatch.setattr(el, "SINK_CELLS", rows[0]["n_samples"] + 1)         # full after two of the three equal areas
+    el.measure_run_areas(ways, dem, sink=batches.append)
+    assert [len(np.unique(b["way"])) for b in batches] == [2, 1]
+    for c, values in whole[0].items():
+        np.testing.assert_array_equal(np.concatenate([b[c] for b in batches]), values)
+
+
+def test_area_without_any_slope_has_no_path(tmp_path):
+    # Heights on 8 x 8 m only, so that every cell lacks a height 5 m away on some side.
+    dem = make_dem(tmp_path, [(write_plane(tmp_path / "a.tif", size=8, a=TAN35, b=0.0), "usgs-1m", 2, "NAVD88")])
+    ((r,), paths, check) = el.measure_run_areas(run_areas(area(0, 592, 8, 600)), dem)
+    assert r["n_samples"] > r["nodata_samples"] and paths == [None] and r["extra_flags"] == []
+    assert all(r.get(c) is None for c in [*el.BAND_COLUMNS, "slope_max_deg", "path_length_m"])
+    assert check["straight_pct"] is None and check["rising_pct"] is None and check["passed"] is None
+
+
+def test_straight_direction_without_room_for_a_grade_window(tmp_path):
+    # Two pieces 12 m wide: no window of 20 m has both ends inside, so the grades are those of the mean.
+    ((r,), _, _) = el.measure_run_areas(run_areas(shapely.union_all([area(100, 100, 112, 112), area(300, 100, 312, 112)])),
+                                        one_tile(tmp_path, a=0.5, b=0.0))
+    assert "path_straight" in r["extra_flags"]
+    assert r["avg_grade_pct"] == r["max_grade_pct"] == r["p90_grade_pct"] == pytest.approx(50, abs=0.1)
+
+
+def test_cells_keep_their_size_where_others_have_no_height(tmp_path):
+    got, whole = [], []
+    ways = run_areas(area(200, 250, 400, 350))
+    el.measure_run_areas(ways, one_tile(tmp_path, a=TAN35, b=0.0), sink=whole.append)
+    el.measure_run_areas(ways, one_tile(tmp_path, a=TAN35, b=0.0, nan_box=(0, 0, 300, 600)), sink=got.append)
+    sizes = dict(zip(whole[0]["seq"], whole[0]["weight_m2"]))
+    assert len(got[0]["seq"]) < len(sizes)
+    assert got[0]["weight_m2"] == pytest.approx([sizes[k] for k in got[0]["seq"]])
+
+
+def test_path_follows_an_outline_that_is_not_parallel_to_the_grid(tmp_path):
+    # Along the outline the ground is read between cells of which some lie outside the area.
+    track = shapely.affinity.rotate(area(100, 290, 500, 300), 30)
+    ((r,), _, _) = el.measure_run_areas(run_areas(track), one_tile(tmp_path, a=0.1, b=0.7))
+    assert r["extra_flags"] == [] and r["path_length_m"] > 250
+
+
+def test_aspect_of_an_area_is_from_true_north(tmp_path):
+    # As for lines: 230 km east of the central meridian, where grid north is about 2 degrees off.
+    far = X0 + 230_000
+    dem = make_dem(tmp_path, [(write_plane(tmp_path / "f.tif", x0=far, c=2500 - 0.3 * 230_000), "usgs-1m", 2, "NAVD88")])
+    ((r,), _, _) = el.measure_run_areas(run_areas(area(230_100, 250, 230_500, 340)), dem)
+    assert r["aspect_main_deg"] == pytest.approx(true_bearing(far + 300, Y0 + 300, -0.3, 0.2), abs=0.05)
+
+
+def test_all_flags_of_an_area_and_their_order(tmp_path):
+    # 133 x 133 m on 30 m data, with a gap in the heights across it.
+    dem = make_dem(tmp_path, [(write_plane(tmp_path / "c.tif", res=30, size=40, a=1.2, b=0.0, nan_box=(12, 0, 13, 40)), "mrdem-30", 9, "CGVD2013")])
+    ((r,), _, _) = el.measure_run_areas(run_areas(area(308.5, 0, 441.5, 133)), dem)
+    assert r["extra_flags"] == ["steep", "path_straight", "path_wide", "few_pixels"]
+
+
+def test_outline_without_extent_has_no_figures(tmp_path):
+    got, ways = [], run_areas(area(100, 100, 200, 200), area(100, 250, 500, 340))
+    lon, lat = to_lonlat(X0 + 100, Y0 + 100)
+    ways.loc[0, "geometry"] = shapely.Polygon([(lon, lat), (lon, lat + 0.002), (lon, lat + 0.001)])       # three points on one line
+    (none, r), paths, _ = el.measure_run_areas(ways, one_tile(tmp_path, a=TAN35, b=0.0), sink=got.append)
+    assert none == {"spacing_m": None, "n_samples": 0, "nodata_samples": 0, "rise_m": None, "extra_flags": []} and paths[0] is None
+    assert r["slope_30_40_pct"] == pytest.approx(100) and set(got[0]["way"]) == {1}
+
+
+def test_settings_of_the_area_figures():
+    assert (el.PATH_WIDE_M, el.FEW_PIXELS) == (100.0, 20)
+    assert (el.rules()["path_wide_m"], el.rules()["few_pixels"]) == (el.PATH_WIDE_M, el.FEW_PIXELS)
