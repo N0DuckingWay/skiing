@@ -1234,6 +1234,13 @@ def test_ground_bands_and_areas_without_heights():
     assert el.self_checks(band_table(**AREA_ROW | nothing | {"flags": "no_data"}), 1) == []
 
 
+def test_area_whose_heights_only_its_grid_finds_is_partial_not_empty():
+    none = {"ele_min": None, "ele_max": None}           # but a slope: measure_areas counted no height, the grid found some
+    assert el.self_checks(band_table(**AREA_ROW | none | {"flags": "partial_data;path_wide"}), 1) == []
+    for row in (AREA_ROW | {"flags": "path_wide"}, {"flags": "partial_data"}):          # a line has both heights and slope, or neither
+        assert any("without heights" in f for f in el.self_checks(band_table(**row | none), 1))
+
+
 def test_closed_run_lines():
     loop = [(0, 0), (1, 0), (1, 1), (0, 0)]
     shapes = {"open": shapely.LineString(loop[:3]), "loop": shapely.LineString(loop),
@@ -1250,6 +1257,16 @@ def test_review_explains_the_flags_of_areas():
     assert details["path_wide"] == "wide area: along_* figures say little about the whole face; use slope_*"
     assert details["path_straight"].startswith("the most downhill path gets stuck: whole area measured in the straight direction")
     assert details["few_pixels"] == "only 13 height pixels in the area"
+
+
+def test_review_explains_an_area_whose_heights_only_its_grid_finds():
+    empty = dict.fromkeys(("ele_min", "ele_start", "ele_end", "drop_m", "max_grade_pct", "dem_res_m"), np.nan)
+    texts = dict.fromkeys(("name", "resort", "dem_source", "dem_sources", "vertical_datum")) | {"map_link": ""}
+    row = band_table(**AREA_ROW, flags="partial_data;few_pixels", area_m2=11700.0).assign(**empty, **texts)
+    details = {r["flag"]: r["detail"] for r in el.review_rows(row, {})}
+    assert details == {"partial_data": "too little DEM data for ele_min, ele_max and ele_mean; the steepness is that of the "
+                                       "part with heights",
+                       "few_pixels": "under 20 height pixels in the area"}
 
 
 # ---------------------------------------------------------------- the whole script
@@ -1381,13 +1398,36 @@ def test_main_writes_a_stuck_area_and_a_level_one(tmp_path, monkeypatch):
     assert table.loc["r101", "flags"] == "partial_data;path_straight"
     assert table.loc[["r101", "r102", "r103", "r104"], "path_length_m"].notna().tolist() == [True, False, True, True]
     cells, paths = layers["area_samples"].set_index("osm_key"), layers["area_paths"].set_index("osm_key")
-    assert cells.loc["r101", "along_deg"].notna().any() and cells.loc["r103", "along_deg"].isna().all()
+    angles = cells.loc["r101", ["along_deg", "slope_deg"]].notna()
+    assert (angles["along_deg"] == angles["slope_deg"]).all() and set(angles["slope_deg"]) == {True, False}     # none beside the gap
+    assert cells.loc["r103", "along_deg"].isna().all()
     assert set(cells.index) == {"r101", "r102", "r103", "r104"} and set(paths.index) == {"r101", "r103", "r104"}
     assert shapely.get_num_coordinates(paths.loc["r101", "geometry"]) == 2
     assert set(layers["area_path_samples"]["osm_key"]) == {"r103", "r104"}
     rows = {r["osm_key"]: r for r in review_table(out / "run_area_review.csv")}
     assert height_at(rows["r101"]["top_link"], a=0.5, b=0.1) > height_at(rows["r101"]["bottom_link"], a=0.5, b=0.1) + 100
     assert rows["r102"]["map_link"] and rows["r102"]["top_link"] == rows["r102"]["bottom_link"] == rows["r102"]["path_length_m"] == ""
+
+
+def test_main_calls_an_area_partial_when_only_its_grid_finds_heights(tmp_path, monkeypatch):
+    # The outline of the valid data ends at X0 + 592 (blocks of 16 pixels), the heights themselves at X0 + 600.
+    # The other two areas keep the share of stuck ones under its limit.
+    areas = [area(592.5, 250, 700, 340), area(610, 100, 700, 190), area(20, 20, 250, 80), area(330, 20, 580, 80)]
+    out = run_main(tmp_path / "data", monkeypatch, lines=[line(*RUN)], run_areas=areas)
+    table = read_layers(out)["way_elevation"].set_index("osm_key")
+    assert table.loc["r101", "flags"].split(";")[0] == "partial_data" and table.loc["r102", "flags"] == "no_data"
+    assert table.loc[["r101", "r102"], "ele_min"].isna().all()
+    assert table.loc[["r101", "r102"], "slope_max_deg"].notna().tolist() == [True, False]
+    details = {(r["osm_key"], r["flag"]): r["detail"] for r in review_table(out / "elevation_review.csv")}
+    assert details["r101", "partial_data"].startswith("too little DEM data for ele_min")
+
+
+def test_manifest_without_run_areas_has_no_nan(tmp_path, monkeypatch):
+    import json
+    text = (run_main(tmp_path / "data", monkeypatch, lines=[line(*RUN)]) / "ski_elevation.json").read_text()
+    summary = json.loads(text, parse_constant=lambda name: pytest.fail(f"{name} is no JSON"))["summary"]
+    assert summary["slope_band_mean_pct_areas"] == dict.fromkeys(el.SLOPE_BAND_COLUMNS)
+    assert summary["along_band_mean_pct_areas"] == dict.fromkeys(el.ALONG_BAND_COLUMNS)
 
 
 def test_main_names_the_areas_whose_path_leads_uphill(tmp_path, monkeypatch, caplog):

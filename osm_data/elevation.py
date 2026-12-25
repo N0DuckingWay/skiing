@@ -1574,13 +1574,16 @@ def review_rows(table: pd.DataFrame, profiles: dict) -> list[dict]:
                 "coarse": f"some heights from {num(r.dem_res_m)} m data",
                 "mixed_sources": f"sources {r.dem_sources}",
                 "mixed_datum": f"vertical datums {r.vertical_datum}",
-                "partial_data": "no DEM data for part of the way",
+                "partial_data": "no DEM data for part of the way" if pd.notna(r.ele_min) else
+                                "too little DEM data for ele_min, ele_max and ele_mean; the steepness is that of the "
+                                "part with heights",
                 "no_data": "no DEM data at all",
                 "path_wide": "wide area: along_* figures say little about the whole face; use slope_*",
                 "path_straight": "the most downhill path gets stuck: whole area measured in the straight direction from top "
                                  "to bottom; on a wide face this can run across the slope, and along_* then reads far too "
                                  "gentle (near 0 at worst): use slope_*",
-                "few_pixels": f"only {r.area_m2 / r.dem_res_m ** 2:.0f} height pixels in the area",
+                "few_pixels": f"only {r.area_m2 / r.dem_res_m ** 2:.0f} height pixels in the area" if pd.notna(r.dem_res_m)
+                              else f"under {FEW_PIXELS} height pixels in the area",
             }.get(flag, "")
             rows.append({"flag": flag, "layer": r.layer, "osm_key": r.osm_key,
                          "osm_link": osm_link(kind, int(r.osm_key[1:])), "map_link": r.map_link, "kind": r.kind,
@@ -1589,6 +1592,21 @@ def review_rows(table: pd.DataFrame, profiles: dict) -> list[dict]:
                          "dem_source": text(r.dem_source) or "", "dem_res_m": num(r.dem_res_m, 2), "detail": detail,
                          "profile": prof})
     return rows
+
+
+def mean_shares(areas: pd.DataFrame, columns: list[str]) -> dict[str, float | None]:
+    """Mean of some band shares over the run areas, every area counted once (for the manifest).
+
+    Args:
+        areas: The way_elevation rows of the run areas.
+        columns: The band columns.
+
+    Returns:
+        The mean in percent per column, None where no area has the share: NaN is no valid
+        JSON.
+    """
+    means = areas[columns].mean().round(2).to_dict()
+    return {column: None if math.isnan(mean) else mean for column, mean in means.items()}
 
 
 def closed_run_lines(ways: gpd.GeoDataFrame) -> np.ndarray:
@@ -1811,7 +1829,10 @@ def self_checks(table: pd.DataFrame, n_ways: int, along: dict | None = None, are
     dup = table.duplicated(["layer", "osm_key"])
     if dup.any():
         fails.append(f"{dup.sum():,} repeated layer + osm_key, e.g. {table[dup].iloc[0]['osm_key']}")
-    empty = table["ele_min"].isna() & ~table["flags"].fillna("").str.contains("no_data")
+    flags = table["flags"].fillna("")
+    # An area is flagged partial_data instead when only the grid laid over it found heights (see main).
+    partial = (table["layer"] == "multipolygons") & flags.str.contains("partial_data")
+    empty = table["ele_min"].isna() & ~flags.str.contains("no_data") & ~partial
     if empty.any():
         fails.append(f"{empty.sum():,} ways without heights are not flagged no_data")
     lo, hi = ELE_RANGE_M
@@ -1948,8 +1969,11 @@ def main() -> None:
     path_writer = None if args.report else SampleWriter(tmp, run_areas, "area_path_samples")
     steepness, area_paths, area_check = measure_run_areas(run_areas, dem, sink=cell_writer, path_sink=path_writer)
     for i, found in zip(np.flatnonzero(is_run_area), steepness):
-        flags = [area_rows[i]["flags"], *found["extra_flags"]]
-        area_rows[i] |= found | {"flags": ";".join(flag for flag in flags if flag) or None}
+        flags = area_rows[i]["flags"]
+        if flags == "no_data" and found["n_samples"] > found["nodata_samples"]:
+            # measure_areas counts heights only inside the cautious outline of the valid data, the grid takes any pixel.
+            flags = "partial_data"
+        area_rows[i] |= found | {"flags": ";".join(flag for flag in (flags, *found["extra_flags"]) if flag) or None}
     log.info("== checking OSM ele tags")
     ele_rows, ele_stats = check_ele_tags(src, dem)
 
@@ -1985,8 +2009,8 @@ def main() -> None:
                "along_band_mean_pct_runs": runs[ALONG_BAND_COLUMNS].mean().round(2).to_dict(),
                "area_samples": cell_writer.rows if cell_writer else None,
                "area_path_samples": path_writer.rows if path_writer else None, "area_check": area_check,
-               "slope_band_mean_pct_areas": areas[SLOPE_BAND_COLUMNS].mean().round(2).to_dict(),
-               "along_band_mean_pct_areas": areas[ALONG_BAND_COLUMNS].mean().round(2).to_dict()}
+               "slope_band_mean_pct_areas": mean_shares(areas, SLOPE_BAND_COLUMNS),
+               "along_band_mean_pct_areas": mean_shares(areas, ALONG_BAND_COLUMNS)}
     print(json.dumps(summary, indent=2))
     for f in failures:
         print("SELF-CHECK FAILED:", f)
