@@ -437,8 +437,8 @@ def test_self_checks():
 def band_table(**changes):
     """A one-run way_elevation table that passes self_checks, with some columns changed."""
     import pandas as pd
-    row = {"layer": "lines", "osm_key": "w1", "ele_min": 2000.0, "ele_max": 2100.0, "flags": None,
-           "slope_max_deg": 38.0} | dict.fromkeys(el.BAND_COLUMNS, 0.0)
+    row = {"layer": "lines", "osm_key": "w1", "kind": "run", "mapped_as": "line", "ele_min": 2000.0, "ele_max": 2100.0,
+           "flags": None, "path_length_m": None, "slope_max_deg": 38.0} | dict.fromkeys(el.BAND_COLUMNS, 0.0)
     row |= {"slope_10_20_pct": 45.0, "slope_20_30_pct": 30.0, "slope_30_40_pct": 25.0,
             "slope_over_20_pct": 55.0, "slope_over_30_pct": 25.0,
             "along_10_20_pct": 40.0, "along_20_30_pct": 30.0, "along_over_20_pct": 30.0}
@@ -460,7 +460,7 @@ def test_band_self_check():
 
 def test_band_self_check_needs_bands_exactly_where_there_is_slope():
     none = dict.fromkeys(el.BAND_COLUMNS)
-    assert el.self_checks(band_table(slope_max_deg=None, **none), 1) == []     # a run area, for one
+    assert el.self_checks(band_table(slope_max_deg=None, **none), 1) == []     # a way whose neighbour heights are missing, for one
     for table in (band_table(slope_max_deg=None), band_table(**none), band_table(along_10_20_pct=None)):
         assert any("slope_max_deg" in f for f in el.self_checks(table, 1))
 
@@ -1163,3 +1163,262 @@ def test_outline_without_extent_has_no_figures(tmp_path):
 def test_settings_of_the_area_figures():
     assert (el.PATH_WIDE_M, el.FEW_PIXELS) == (100.0, 20)
     assert (el.rules()["path_wide_m"], el.rules()["few_pixels"]) == (el.PATH_WIDE_M, el.FEW_PIXELS)
+
+
+# ---------------------------------------------------------------- run areas: output
+
+def test_area_columns_are_registered():
+    assert {"path_length_m", *el.PATH_COLUMNS} <= set(el.ELEVATION_TABLE_COLUMNS)
+    assert el.ELEVATION_TABLE_COLUMNS[-17:] == ["heading_reversed", *el.BAND_COLUMNS]
+    assert el.MAPPED_AS == {"lines": "line", "multilinestrings": "line", "multipolygons": "area"}
+    assert el.rules()["area_sample_kinds"] == ["run_area"]
+
+
+AREA_ROW = {"layer": "multipolygons", "kind": "run_area", "mapped_as": "area", "path_length_m": 300.0}
+
+
+def test_self_check_of_areas():
+    along = dict.fromkeys(el.ALONG_BAND_COLUMNS)
+    assert el.self_checks(band_table(**AREA_ROW), 1) == []
+    assert el.self_checks(band_table(**AREA_ROW | {"path_length_m": None}, **along), 1) == []        # level ground
+    assert any("along" in f for f in el.self_checks(band_table(**AREA_ROW, **along), 1))             # a path, but no bands
+    assert any("mapped_as" in f for f in el.self_checks(band_table(**AREA_ROW | {"mapped_as": "line"}), 1))
+    # Every run area with heights must have a slope; a resort outline has none.
+    none = dict.fromkeys([*el.BAND_COLUMNS, "slope_max_deg", "path_length_m"])
+    assert any("run area" in f for f in el.self_checks(band_table(**AREA_ROW | none), 1))
+    assert el.self_checks(band_table(**AREA_ROW | none | {"kind": "resort"}), 1) == []
+
+
+def test_only_an_area_may_be_steeper_along_than_its_ground():
+    # Its path can lie in the steepest part. For a line both figures are about the same points.
+    more = {"along_20_30_pct": 60.0, "along_over_20_pct": 60.0}
+    assert el.self_checks(band_table(**AREA_ROW | more), 1) == []
+    assert any("along_over_20_pct above" in f for f in el.self_checks(band_table(**more), 1))
+    # In the straight direction both figures are about the same cells.
+    assert any("along_over_20_pct above" in f for f in el.self_checks(band_table(**AREA_ROW | more | {"flags": "steep;path_straight"}), 1))
+    assert el.self_checks(band_table(**AREA_ROW | {"flags": "steep;path_straight"}), 1) == []
+
+
+def test_area_review_lists_areas_and_closed_lines(tmp_path):
+    import pandas as pd
+    links = {"name": "Bowl", "resort": "Alta", "map_link": "m", "top_link": "t", "bottom_link": "b"}
+    row = lambda **c: pd.DataFrame([dict.fromkeys(el.ELEVATION_TABLE_COLUMNS) | band_table(**c).iloc[0].to_dict() | links])
+    rows = el.area_review_rows(row(**AREA_ROW, osm_key="r7", flags="path_straight").assign(rise_m=1.425), row(osm_key="w8").assign(rise_m=None))
+    el.write_csv(tmp_path / "a.csv", rows)              # fails when a row has a column that the first one lacks
+    a, b = pd.read_csv(tmp_path / "a.csv", keep_default_na=False, dtype=str).to_dict("records")
+    assert a["osm_link"] == "https://www.openstreetmap.org/relation/7" and a["note"] == "" and a["flags"] == "path_straight"
+    assert float(a["rise_m"]) == 1.425 and float(a["slope_over_20_pct"]) == 55
+    assert (a["kind"], b["kind"]) == ("run_area", "run")
+    assert b["osm_link"] == "https://www.openstreetmap.org/way/8" and b["note"].startswith("closed line") and b["rise_m"] == ""
+
+
+AREA_CHECK = {"n": 100, "median_gap_deg": 0.5, "p90_gap_deg": 2.3, "rising_pct": 0.0, "straight_pct": 12.0, "passed": 219}
+
+
+@pytest.mark.parametrize("change", [{"median_gap_deg": 9.0},             # a wrong sign or swapped axes in the gradient
+                                    {"rising_pct": 100.0},               # every path leads uphill
+                                    {"straight_pct": 60.0}])             # the search for the way down fails
+def test_area_checks_have_limits(change):
+    t = band_table(**AREA_ROW)
+    assert el.self_checks(t, 1, area_check=AREA_CHECK | {"rising_pct": 0.1}) == []      # one odd area is no failure
+    assert any("run areas" in f for f in el.self_checks(t, 1, area_check=AREA_CHECK | change))
+    assert el.self_checks(t, 1, area_check=dict.fromkeys(AREA_CHECK) | {"n": 0}) == []      # nothing to check
+
+
+def test_ground_bands_and_areas_without_heights():
+    no_ground = dict.fromkeys(el.SLOPE_BAND_COLUMNS)
+    for row in ({}, AREA_ROW):              # with a slope, the ground of a line and of an area has its bands
+        assert any("slope_* band" in f for f in el.self_checks(band_table(**row, **no_ground), 1))
+    # Only an area with heights must have a slope.
+    nothing = dict.fromkeys([*el.BAND_COLUMNS, "ele_min", "ele_max", "slope_max_deg", "path_length_m"])
+    assert el.self_checks(band_table(**AREA_ROW | nothing | {"flags": "no_data"}), 1) == []
+
+
+def test_closed_run_lines():
+    loop = [(0, 0), (1, 0), (1, 1), (0, 0)]
+    shapes = {"open": shapely.LineString(loop[:3]), "loop": shapely.LineString(loop),
+              "one part": shapely.MultiLineString([loop]), "two parts": shapely.MultiLineString([loop, [(5, 5), (6, 5), (6, 6), (5, 5)]])}
+    ways = gpd.GeoDataFrame({"kind": ["run"] * 4 + ["lift", "run_route"]}, geometry=[*shapes.values(), *[shapes["loop"]] * 2], crs=4326)
+    assert el.closed_run_lines(ways).tolist() == [False, True, True, False, False, False]
+
+
+def test_review_explains_the_flags_of_areas():
+    row = band_table(**AREA_ROW, flags="path_wide;path_straight;few_pixels", area_m2=11700.0, dem_res_m=30.0)
+    texts = {"name": None, "resort": None, "map_link": "", "dem_source": "mrdem-30", "dem_sources": "mrdem-30", "vertical_datum": "CGVD2013"}
+    rows = el.review_rows(row.assign(**dict.fromkeys(("ele_start", "ele_end", "drop_m", "max_grade_pct"), np.nan), **texts), {})
+    details = {r["flag"]: r["detail"] for r in rows}
+    assert details["path_wide"] == "wide area: along_* figures say little about the whole face; use slope_*"
+    assert details["path_straight"].startswith("the most downhill path gets stuck: whole area measured in the straight direction")
+    assert details["few_pixels"] == "only 13 height pixels in the area"
+
+
+# ---------------------------------------------------------------- the whole script
+
+def run_main(data, monkeypatch, *options, lines, run_areas=(), resorts=(), tiles=({},)) -> Path:
+    """Run elevation.py on a made-up map and made-up heights.
+
+    Args:
+        data: The data folder. Its map and heights are written when it does not exist yet.
+        monkeypatch: pytest's fixture, for the command line.
+        *options: Further command-line options.
+        lines: Run lines (EPSG:4326): the ways w1, w2, ...
+        run_areas: Polygons in the test planes' UTM grid: the relations r101, r102, ...
+        resorts: Resort outlines in the same grid: the ways w901, w902, ...
+        tiles: Per 1 m raster what write_plane gets.
+
+    Returns:
+        The out/ folder.
+    """
+    import pandas as pd
+    import pyogrio
+    out = data / "out"
+    if not data.exists():
+        make_dem(data / "dem", [(write_plane(data / "dem" / f"{k}.tif", **tile), "usgs-1m", 2, "NAVD88") for k, tile in enumerate(tiles)])
+        polygons = [*resorts, *run_areas]
+        rows = {
+            "lines": [{"osm_id": f"{k}", "name": f"Line {k}", "piste_type": "downhill"} for k in range(1, len(lines) + 1)],
+            "multilinestrings": [], "points": [],
+            "multipolygons": [{"osm_way_id": f"{k}", "name": "Alta", "landuse": "winter_sports"} for k in range(901, 901 + len(resorts))]
+            + [{"osm_id": f"{k}", "name": f"Area {k}", "piste_type": "downhill"} for k in range(101, 101 + len(run_areas))]}
+        shapes = {"lines": list(lines), "multipolygons": gpd.GeoSeries(polygons, crs=dem_fixtures.UTM).to_crs(4326).tolist()}
+        columns = dd.SKI_COLUMNS | {"points": ["osm_id", "name", "natural", "aerialway", "ele"]}
+        types = {"lines": "Unknown", "multilinestrings": "MultiLineString", "multipolygons": "Unknown", "points": "Point"}
+        out.mkdir()
+        for layer, records in rows.items():
+            frame = gpd.GeoDataFrame(pd.DataFrame(records, columns=columns[layer], dtype="str"), geometry=shapes.get(layer, []), crs=4326)
+            pyogrio.write_dataframe(frame, out / "ski_nature_merged.gpkg", layer=layer, geometry_type=types[layer])
+    monkeypatch.setattr(sys, "argv", ["elevation.py", "--data-dir", str(data), *options])
+    el.main()
+    return out
+
+
+def read_layers(out) -> dict:
+    """Every layer of ski_elevation.gpkg: name -> table, in lon/lat where it has shapes."""
+    import pyogrio
+    path = out / "ski_elevation.gpkg"
+    return {name: pyogrio.read_dataframe(path, layer=name) for name, _ in pyogrio.list_layers(path)}
+
+
+def review_table(path) -> list[dict]:
+    """The rows of a review file, everything as text."""
+    import pandas as pd
+    return pd.read_csv(path, keep_default_na=False, dtype=str).to_dict("records")
+
+
+def height_at(link: str, **coef) -> float:
+    """Height of the test plane at the marker of an openstreetmap.org map link."""
+    import pyproj
+    from urllib.parse import parse_qs, urlparse
+    marker = {k: float(v[0]) for k, v in parse_qs(urlparse(link).query).items()}
+    return plane(*pyproj.Transformer.from_crs(4326, dem_fixtures.UTM, always_xy=True).transform(marker["mlon"], marker["mlat"]), **coef)
+
+
+RUN = ([X0 + 500, X0 + 100], [Y0 + 450, Y0 + 450])        # 400 m down the default plane
+
+
+def test_main_writes_areas(tmp_path, monkeypatch):
+    import json
+
+    import pandas as pd
+    run, bowl, outline = line(*RUN), area(100, 100, 400, 300), area(50, 50, 550, 550)
+    out = run_main(tmp_path / "with", monkeypatch, lines=[run], run_areas=[bowl], resorts=[outline])
+    layers = read_layers(out)
+    table = layers["way_elevation"].set_index("osm_key")
+    assert table["mapped_as"].to_dict() == {"w1": "line", "r101": "area", "w901": "area"}
+    assert list(layers["way_elevation"]) == ["layer", "osm_key", "kind", "mapped_as", "name", "resort", *el.ELEVATION_TABLE_COLUMNS]
+    assert "rise_m" not in table
+    assert table.loc["r101", el.BAND_COLUMNS].notna().all() and table.loc["w901", el.BAND_COLUMNS].isna().all()
+    assert table.loc["r101", "slope_10_20_pct"] == 100 and table.loc["r101", ["path_length_m", "drop_m", "n_samples"]].min() > 0
+    assert np.isnan(table.loc["w1", "path_length_m"])                                  # a line has no path of ours
+
+    assert table.loc["r101", "flags"] == "path_wide"
+    (flagged,) = [r for r in review_table(out / "elevation_review.csv") if r["flag"] == "path_wide"]
+    assert flagged["osm_key"] == "r101" and flagged["detail"]
+
+    for name in ("area_samples", "area_path_samples", "area_paths"):
+        assert len(layers[name]) and set(layers[name]["osm_key"]) == {"r101"} and set(layers[name]["kind"]) == {"run_area"}
+    for name in ("way_samples", "way_profiles"):
+        assert len(layers[name]) and set(layers[name]["osm_key"]) == {"w1"}
+    cells = layers["area_samples"]
+    assert list(cells) == ["layer", "osm_key", "kind", "seq", "weight_m2", "z", "slope_deg", "aspect_deg", "along_deg", "cross_deg",
+                           "dem_source", "geometry"]
+    assert cells["along_deg"].isna().all() and cells["cross_deg"].isna().all()         # its path has a direction, the ground has none
+    assert cells["weight_m2"].sum() == pytest.approx(table.loc["r101", "area_m2"], rel=1e-6)
+    assert list(layers["area_path_samples"]) == list(layers["way_samples"])
+    (path,) = layers["area_paths"].geometry
+    z = shapely.get_coordinates(path, include_z=True)[:, 2]
+    assert path.geom_type == "MultiLineString" and z[0] - z[-1] == pytest.approx(table.loc["r101", "drop_m"], abs=0.01)
+
+    (row,) = review_table(out / "run_area_review.csv")
+    assert row["osm_link"] == "https://www.openstreetmap.org/relation/101" and row["resort"] == "Alta"
+    assert height_at(row["top_link"]) > height_at(row["bottom_link"]) + 20
+    assert float(row["avg_grade_pct"]) == table.loc["r101", "avg_grade_pct"] and int(row["n_samples"]) == table.loc["r101", "n_samples"]
+    page = (out / "run_area_review.html").read_text(encoding="utf-8")
+    shown = json.loads(page.split('type="application/json">')[1].split("</script>")[0])["rows"]
+    assert [{k: str(v) for k, v in r.items()} for r in shown] == [row] and "<title>Run area review</title>" in page
+
+    summary = json.loads((out / "ski_elevation.json").read_text())["summary"]
+    assert (summary["terrain_samples"], summary["area_samples"], summary["area_path_samples"]) \
+        == tuple(len(layers[name]) for name in ("way_samples", "area_samples", "area_path_samples"))
+    assert summary["area_check"]["straight_pct"] == 0 and summary["area_check"]["median_gap_deg"] < 0.1
+    assert summary["slope_band_mean_pct_areas"]["slope_10_20_pct"] == summary["along_band_mean_pct_areas"]["along_10_20_pct"] == 100
+
+    # The figures of the line do not depend on the area.
+    alone = read_layers(run_main(tmp_path / "without", monkeypatch, lines=[run], resorts=[outline]))
+    pd.testing.assert_frame_equal(alone["way_elevation"].query("osm_key == 'w1'"), layers["way_elevation"].query("osm_key == 'w1'"),
+                                  check_exact=True, check_dtype=False)         # a column without any value is read as another type
+    for name in ("way_samples", "way_profiles"):
+        pd.testing.assert_frame_equal(pd.DataFrame(alone[name]), pd.DataFrame(layers[name]), check_exact=True)
+
+
+def test_main_writes_a_stuck_area_and_a_level_one(tmp_path, monkeypatch):
+    # No height between 280 and 320 m on the slope, and level ground 2 km to the east.
+    slope, level = {"a": 0.5, "b": 0.1, "nan_box": (280, 200, 320, 600)}, {"a": 0.0, "b": 0.0, "x0": X0 + 2000}
+    areas = [area(100, 250, 500, 340), area(2100, 100, 2300, 180), area(20, 20, 250, 80), area(330, 20, 580, 80)]
+    out = run_main(tmp_path / "data", monkeypatch, lines=[line(*RUN)], run_areas=areas, tiles=[slope, level])
+    layers = read_layers(out)
+    table = layers["way_elevation"].set_index("osm_key")
+    assert table.loc["r101", "flags"] == "partial_data;path_straight"
+    assert table.loc[["r101", "r102", "r103", "r104"], "path_length_m"].notna().tolist() == [True, False, True, True]
+    cells, paths = layers["area_samples"].set_index("osm_key"), layers["area_paths"].set_index("osm_key")
+    assert cells.loc["r101", "along_deg"].notna().any() and cells.loc["r103", "along_deg"].isna().all()
+    assert set(cells.index) == {"r101", "r102", "r103", "r104"} and set(paths.index) == {"r101", "r103", "r104"}
+    assert shapely.get_num_coordinates(paths.loc["r101", "geometry"]) == 2
+    assert set(layers["area_path_samples"]["osm_key"]) == {"r103", "r104"}
+    rows = {r["osm_key"]: r for r in review_table(out / "run_area_review.csv")}
+    assert height_at(rows["r101"]["top_link"], a=0.5, b=0.1) > height_at(rows["r101"]["bottom_link"], a=0.5, b=0.1) + 100
+    assert rows["r102"]["map_link"] and rows["r102"]["top_link"] == rows["r102"]["bottom_link"] == rows["r102"]["path_length_m"] == ""
+
+
+def test_main_names_the_areas_whose_path_leads_uphill(tmp_path, monkeypatch, caplog):
+    right = el.area_path
+    monkeypatch.setattr(el, "area_path", lambda *args: (right(*args)[0].reverse(), False, None))
+    shapes = {"lines": [line(*RUN)], "run_areas": [area(100, 100, 400, 190)]}
+    out = run_main(tmp_path / "data", monkeypatch, "--report", **shapes)
+    assert any(r.levelname == "WARNING" and "r101" in r.message for r in caplog.records)
+    assert [f.name for f in out.iterdir()] == ["ski_nature_merged.gpkg"]                # a report writes nothing
+    with pytest.raises(SystemExit, match="Self-checks failed"):
+        run_main(tmp_path / "data", monkeypatch, **shapes)
+    assert [f.name for f in out.iterdir()] == ["ski_nature_merged.gpkg"]
+
+
+def test_main_builds_again_when_a_review_file_of_the_areas_is_missing(tmp_path, monkeypatch):
+    import json
+    right = el.area_path
+    monkeypatch.setattr(el, "area_path", lambda *args: (*right(*args)[:2], 0.12345))     # as if it had passed a rise
+    # The run is a loop, which may be an area without the tag that says so.
+    loop = line([X0 + 100, X0 + 200, X0 + 200, X0 + 100], [Y0 + 400, Y0 + 400, Y0 + 500, Y0 + 400])
+    out = run_main(tmp_path / "data", monkeypatch, lines=[loop], run_areas=[area(100, 100, 400, 190)])
+    rows = review_table(out / "run_area_review.csv")
+    assert [(r["osm_key"], r["kind"], r["note"][:11]) for r in rows] == [("r101", "run_area", ""), ("w1", "run", "closed line")]
+    assert rows[1]["map_link"] and rows[1]["top_link"] == rows[1]["bottom_link"] == ""
+    assert [r["rise_m"] for r in rows] == ["0.123", ""]
+    summary = json.loads((out / "ski_elevation.json").read_text())["summary"]           # part of the loop runs across the slope
+    assert summary["along_band_mean_pct_runs"]["along_10_20_pct"] < 50 and summary["along_band_mean_pct_areas"]["along_10_20_pct"] == 100
+    before = (out / "ski_elevation.gpkg").stat().st_mtime_ns
+    run_main(tmp_path / "data", monkeypatch, lines=[])
+    assert (out / "ski_elevation.gpkg").stat().st_mtime_ns == before                    # up to date
+    for name in ("run_area_review.csv", "run_area_review.html"):
+        (out / name).unlink()
+        run_main(tmp_path / "data", monkeypatch, lines=[])
+        assert (out / name).exists()

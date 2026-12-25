@@ -7,17 +7,27 @@ changed) and writes, under <data-dir>/out/:
     ski_elevation.gpkg     layer way_elevation: one row per ski way (no geometry), keyed
                            by layer + osm_key ("w123" / "r456", like merged_ids), with
                            start/end/min/max elevation, drop, ascent, descent, 2D and 3D
-                           length, grades, which DEM was used, flags, and for runs, run
-                           routes and lifts a summary of the terrain's slope and aspect,
-                           with the share of their length in each steepness band.
+                           length, grades, which DEM was used, flags, whether it is mapped
+                           as a line or as an area (mapped_as), and for runs, run routes,
+                           lifts and run areas a summary of the terrain's slope and aspect,
+                           with the share of their length or ground in each steepness band.
                            layer way_profiles: every line ski way as a 3D line (EPSG:4326
                            + height in metres), sampled at the DEM's pixel size.
                            layer way_samples: one point per profile sample of every
                            downhill run, run route and lift, with the terrain's slope and
                            aspect there and the way's downhill heading.
+                           layer area_samples: one point per grid cell of every run area,
+                           with the square metres it stands for and the terrain there.
+                           layer area_path_samples: one point per sample of the path down
+                           each run area, with the columns of way_samples.
+                           layer area_paths: that path as a 3D line, or the straight line
+                           from top to bottom of an area whose path gets stuck.
     ski_elevation.json     inputs, rules hash, counts, the OSM ele-tag check
     elevation_review.csv   flagged ways and points, with openstreetmap.org links
     elevation_review.html  the same, filterable, with a small profile for each way
+    run_area_review.csv    every run area with its steepness and links to the ends of its
+                           path, then the run lines that are closed loops (they may be areas)
+    run_area_review.html   the same, filterable
 
 How it measures (details in osm_data/README.md):
     lines     each part is densified in its local UTM zone to the pixel size of the best
@@ -37,11 +47,21 @@ How it measures (details in osm_data/README.md):
               (along_*_pct, where stretches that climb are in no band).
     polygons  min, max and mean height of the area (exactextract, partial pixels
               weighted), each part of the area measured on the best source covering it.
+    run areas slope_* and aspect_* describe the ground: they are measured at the cells of a
+              grid (5 m, finer for small areas) and weighted by the square metres of each
+              cell inside the area. along_*, cross_p90_deg, the grades, the start and end
+              heights, drop, ascent and descent describe one way down: the most downhill
+              path from the highest tenth of the ground to its lowest tenth, measured like a
+              run line (path_length_m is its length). Where that path gets stuck, the ground
+              is measured in the straight direction from top to bottom instead, without
+              heights of ends, ascent and descent. No run line is looked at.
     flags     uphill (a downhill run whose end is 5 m or more above its start; runs are
               drawn in the direction of travel), lift_reversed (a lift whose end is 5 m or
               more below its start; lifts are drawn bottom to top), steep (ground grade
               over 100%; not for lifts, whose profile is the ground under the cable), coarse (some height from 10 m or 30 m data), mixed_sources,
-              mixed_datum, partial_data, no_data.
+              mixed_datum, partial_data, no_data; and for run areas path_straight (the path
+              gets stuck), path_wide (100 m wide or more on average: the path is one way
+              down of many) and few_pixels (under 20 height pixels).
     points    peaks, saddles and lift stations with an OSM ele tag are compared with the
               DEM; differences over 25 m are listed for review.
 Heights are in metres above the source's vertical datum (NAVD88 in the US, CGVD2013 in
@@ -137,16 +157,24 @@ PATH_GAIN_M = 0.05                # a point must lie more than this under anothe
 PATH_RISE_M = 1.0                 # rises along the outline under this height are passed; higher ones stop the path
 PATH_WIDE_M = 100.0               # an area is wide from this average width on (area / longer side): its path is one way down of many
 FEW_PIXELS = 20                   # with fewer height pixels than this in an area its shares rest on almost nothing
+AREA_SAMPLE_KINDS = {"run_area"}  # kinds of polygon that get slope figures and area_samples rows
+PATH_RISING_MAX_PCT = 1.0         # self-check: at most this share of the areas may have a way down that does not lead down
+PATH_STRAIGHT_MAX_PCT = 35.0      # self-check: at most this share of the areas may be measured in the straight direction
 SINK_CELLS = 200_000              # cells of areas collected before they are written; changes no figure, so not in rules()
 PATH_COLUMNS = [                  # way_elevation columns that an area takes from its path, or from its straight direction
     "ele_start", "ele_end", "drop_m", "ascent_m", "descent_m", "avg_grade_pct", "max_grade_pct", "p90_grade_pct",
     "cross_p90_deg", *ALONG_BAND_COLUMNS]
-# Columns of way_elevation after layer, osm_key, kind, name and resort, in output order.
+MAPPED_AS = {"lines": "line", "multilinestrings": "line", "multipolygons": "area"}   # GeoPackage layer -> mapped_as
+AREA_REVIEW_COLUMNS = [            # of run_area_review.csv, in output order
+    "flags", "osm_key", "kind", "osm_link", "map_link", "top_link", "bottom_link", "name", "resort", "area_m2",
+    "dem_res_m", "n_samples", "slope_mean_deg", "slope_p90_deg", "avg_grade_pct", "aspect_main", "slope_over_20_pct",
+    "slope_over_30_pct", "along_over_20_pct", "along_over_30_pct", "path_length_m", "drop_m", "ascent_m", "rise_m", "note"]
+# Columns of way_elevation after layer, osm_key, kind, mapped_as, name and resort, in output order.
 ELEVATION_TABLE_COLUMNS = [
     "ele_start", "ele_end", "ele_min", "ele_max", "ele_mean", "drop_m", "ascent_m", "descent_m",
     "length_2d_m", "length_3d_m", "area_m2", "avg_grade_pct", "max_grade_pct", "p90_grade_pct",
     "covered_share", "dem_source", "dem_sources", "dem_res_m", "share_1m", "vertical_datum",
-    "spacing_m", "n_samples", "nodata_samples", "flags",
+    "spacing_m", "path_length_m", "n_samples", "nodata_samples", "flags",
     "slope_max_deg", "slope_p90_deg", "slope_mean_deg", "cross_p90_deg", "aspect_main_deg",
     "aspect_main", "aspect_spread", "heading_reversed", *BAND_COLUMNS]
 
@@ -160,6 +188,8 @@ def rules() -> dict:
         "path_end_share": PATH_END_SHARE, "path_min_drop_m": PATH_MIN_DROP_M,
         "path_step_range_m": list(PATH_STEP_RANGE_M), "path_patience_m": PATH_PATIENCE_M,
         "path_gain_m": PATH_GAIN_M, "path_rise_m": PATH_RISE_M, "path_wide_m": PATH_WIDE_M, "few_pixels": FEW_PIXELS,
+        "area_sample_kinds": sorted(AREA_SAMPLE_KINDS), "path_rising_max_pct": PATH_RISING_MAX_PCT,
+        "path_straight_max_pct": PATH_STRAIGHT_MAX_PCT,
         "uphill_m": UPHILL_M, "lift_reversed_m": LIFT_REVERSED_M, "steep_pct": STEEP_PCT,
         "grade_window_m": GRADE_WINDOW_M, "hysteresis_m": HYSTERESIS_M, "ascent_step_m": ASCENT_STEP_M,
         "coarse_res_m": COARSE_RES_M, "fine_res_m": FINE_RES_M, "spacing_m": [MIN_SPACING_M, MAX_SPACING_M],
@@ -1332,6 +1362,22 @@ def measure_run_area(geom: shapely.Geometry, dem: Dem) -> tuple[dict, shapely.Ge
                        "along_deg": along, "cross_deg": cross, "dem_source": dem.source[cell]}
 
 
+def is_rising(row: dict) -> bool:
+    """Whether the way down that was found for a run area does not lead down.
+
+    Args:
+        row: The area's entry in the first list of measure_run_areas.
+
+    Returns:
+        True if its path ends no lower than it starts, or if the ground on average does not
+        drop in its straight direction. False for an area that has neither.
+    """
+    if row.get("path_length_m") is None:
+        return False
+    drop = row["avg_grade_pct"] if "path_straight" in row["extra_flags"] else row["drop_m"]
+    return (drop or 0) <= 0
+
+
 def measure_run_areas(ways: gpd.GeoDataFrame, dem: Dem, sink=None, path_sink=None) -> tuple[list[dict], list, dict]:
     """Steepness figures of every run area: of its ground, and of one way down it.
 
@@ -1366,7 +1412,8 @@ def measure_run_areas(ways: gpd.GeoDataFrame, dem: Dem, sink=None, path_sink=Non
         paths: one 3D MultiLineString in lon/lat per area: its path, or the straight line of
             two points. None for an area with neither.
         check: n, median_gap_deg and p90_gap_deg of the paths (see measure_lines);
-            rising_pct, the share of the areas whose path or direction does not lead down;
+            rising_pct, the share of the areas whose path or direction does not lead down
+            (is_rising);
             straight_pct, the share measured in the straight direction (both in percent of
             the areas with a path or a direction); and passed, the number of areas whose
             path passed a rise along the outline. None where there is nothing to measure.
@@ -1416,8 +1463,7 @@ def measure_run_areas(ways: gpd.GeoDataFrame, dem: Dem, sink=None, path_sink=Non
         if (rows[w]["max_grade_pct"] or 0) > STEEP_PCT:
             rows[w]["extra_flags"].insert(0, "steep")
     if found:
-        drops = [rows[w]["drop_m"] for w in traced] + [rows[w]["avg_grade_pct"] for w in straight]
-        check |= {"rising_pct": 100 * sum((drop or 0) <= 0 for drop in drops) / len(found),
+        check |= {"rising_pct": 100 * sum(is_rising(rows[w]) for w in found) / len(found),
                   "straight_pct": 100 * len(straight) / len(found),
                   "passed": sum(rows[w]["rise_m"] is not None for w in traced)}
     return rows, paths, check
@@ -1530,6 +1576,11 @@ def review_rows(table: pd.DataFrame, profiles: dict) -> list[dict]:
                 "mixed_datum": f"vertical datums {r.vertical_datum}",
                 "partial_data": "no DEM data for part of the way",
                 "no_data": "no DEM data at all",
+                "path_wide": "wide area: along_* figures say little about the whole face; use slope_*",
+                "path_straight": "the most downhill path gets stuck: whole area measured in the straight direction from top "
+                                 "to bottom; on a wide face this can run across the slope, and along_* then reads far too "
+                                 "gentle (near 0 at worst): use slope_*",
+                "few_pixels": f"only {r.area_m2 / r.dem_res_m ** 2:.0f} height pixels in the area",
             }.get(flag, "")
             rows.append({"flag": flag, "layer": r.layer, "osm_key": r.osm_key,
                          "osm_link": osm_link(kind, int(r.osm_key[1:])), "map_link": r.map_link, "kind": r.kind,
@@ -1537,6 +1588,43 @@ def review_rows(table: pd.DataFrame, profiles: dict) -> list[dict]:
                          "ele_end": num(r.ele_end), "drop_m": num(r.drop_m), "max_grade_pct": num(r.max_grade_pct),
                          "dem_source": text(r.dem_source) or "", "dem_res_m": num(r.dem_res_m, 2), "detail": detail,
                          "profile": prof})
+    return rows
+
+
+def closed_run_lines(ways: gpd.GeoDataFrame) -> np.ndarray:
+    """Which ways are run lines of one part that end where they start.
+
+    OSM counts a closed way as an area only with area=yes or a land-cover tag, so some of
+    these loops may be areas that lack the tag. They are only listed for review.
+
+    Args:
+        ways: Line ski ways (columns kind and geometry).
+
+    Returns:
+        One boolean per way.
+    """
+    lines = ways.geometry.to_numpy()
+    return (ways["kind"] == "run").to_numpy() & (shapely.get_num_geometries(lines) == 1) & shapely.is_closed(lines)
+
+
+def area_review_rows(table: pd.DataFrame, closed_lines: pd.DataFrame) -> list[dict]:
+    """One review row per run area, then one per run line that is a closed loop.
+
+    Args:
+        table: The way_elevation rows of the run areas, with four more columns: map_link,
+            top_link and bottom_link (map links to the two ends of the area's path or
+            straight line, "" without either) and rise_m (measure_run_areas).
+        closed_lines: The rows of the run lines that are closed loops, with the same columns.
+
+    Returns:
+        The rows for run_area_review.csv. All have the same keys (AREA_REVIEW_COLUMNS);
+        missing values are "".
+    """
+    rows = []
+    for part, note in ((table, ""), (closed_lines, "closed line; may be an area without area=yes")):
+        links = [osm_link("relation" if key[0] == "r" else "way", int(key[1:])) for key in part["osm_key"]]
+        part = part.assign(osm_link=links, note=note)[AREA_REVIEW_COLUMNS].astype(object)
+        rows += part.where(part.notna(), "").to_dict("records")
     return rows
 
 
@@ -1592,19 +1680,57 @@ for(const id of ['flag','kind','q'])$(id).oninput=render;render();
 """
 
 
-def write_review(out: Path, rows: list[dict], meta: str) -> None:
-    """Write elevation_review.csv and elevation_review.html.
+# Template for run_area_review.html: the head of the page above, and a table with one row per run area.
+AREA_REVIEW_HTML = REVIEW_HTML.split("<body>")[0].replace("Elevation review", "Run area review") + """<body>
+<header><h1>Run area review</h1><div class="meta" id="meta"></div>
+<div class="controls"><select id="flag"><option value="">All rows</option><option value="*">Any flag</option></select>
+<select id="kind"><option value="">All kinds</option></select>
+<input id="q" type="search" placeholder="Filter by name, resort, OSM id, note..."></div>
+<div class="meta" id="count"></div></header>
+<main><table><thead><tr><th>Flags</th><th>Kind</th><th>Name</th><th>Resort</th><th>OSM</th><th>Map</th>
+<th>Area m²</th><th>DEM m</th><th>Cells</th><th>Mean slope °</th><th>p90 slope °</th><th>Faces</th>
+<th>Ground over 20° %</th><th>Ground over 30° %</th><th>Path over 20° %</th><th>Path over 30° %</th>
+<th>Path</th><th>Path m</th><th>Avg grade %</th><th>Drop m</th><th>Ascent m</th><th>Rise m</th><th>Note</th></tr></thead>
+<tbody id="body"></tbody></table></main>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const D=JSON.parse(document.getElementById('data').textContent);const LIMIT=400;const $=id=>document.getElementById(id);
+$('meta').textContent=D.meta;
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const link=(u,t)=>u?`<a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a>`:'';
+const num=(v,d=1)=>`<td class="n">${v===''?'':v.toLocaleString(undefined,{minimumFractionDigits:d,maximumFractionDigits:d})}</td>`;
+const flags=r=>r.flags?r.flags.split(';'):[];
+[...new Set(D.rows.flatMap(flags))].sort().forEach(v=>$('flag').insertAdjacentHTML('beforeend',`<option>${esc(v)}</option>`));
+[...new Set(D.rows.map(r=>r.kind))].sort().forEach(v=>$('kind').insertAdjacentHTML('beforeend',`<option>${esc(v)}</option>`));
+function render(){const f=$('flag').value,k=$('kind').value,q=$('q').value.toLowerCase();
+ const rows=D.rows.filter(r=>(!f||(f==='*'?r.flags:flags(r).includes(f)))&&(!k||r.kind===k)&&(!q||JSON.stringify(r).toLowerCase().includes(q)));
+ $('body').innerHTML=rows.slice(0,LIMIT).map(r=>`<tr><td>${flags(r).map(x=>`<span class="chip">${esc(x)}</span>`).join(' ')}</td>
+ <td>${esc(r.kind)}</td><td>${esc(r.name)}</td><td>${esc(r.resort)}</td><td>${link(r.osm_link,r.osm_key)}</td><td>${link(r.map_link,'map')}</td>
+ ${num(r.area_m2,0)}${num(r.dem_res_m)}${num(r.n_samples,0)}${num(r.slope_mean_deg)}${num(r.slope_p90_deg)}<td>${esc(r.aspect_main)}</td>
+ ${num(r.slope_over_20_pct)}${num(r.slope_over_30_pct)}${num(r.along_over_20_pct)}${num(r.along_over_30_pct)}
+ <td>${link(r.top_link,'top')} ${link(r.bottom_link,'bottom')}</td>${num(r.path_length_m,0)}${num(r.avg_grade_pct)}${num(r.drop_m)}
+ ${num(r.ascent_m)}${num(r.rise_m,2)}<td>${esc(r.note)}</td></tr>`).join('');
+ $('count').textContent=`${rows.length.toLocaleString()} rows`+(rows.length>LIMIT?` (showing the first ${LIMIT}; filter to narrow down)`:'');}
+for(const id of ['flag','kind','q'])$(id).oninput=render;render();
+</script></body></html>
+"""
+
+
+def write_review(csv_path: Path, rows: list[dict], meta: str, template: str) -> None:
+    """Write a review file as CSV, and as a page of the same name beside it.
 
     Args:
-        out: The out/ folder.
-        rows: Review rows (review_rows plus check_ele_tags).
+        csv_path: Where the CSV goes, such as out/elevation_review.csv.
+        rows: The review rows. Their "profile", if they have one, is only on the page.
         meta: Summary line for the top of the page.
+        template: The page, with __DATA__ where the rows go.
     """
-    write_csv(out / "elevation_review.csv", [{k: v for k, v in r.items() if k != "profile"} for r in rows])
-    tmp = tmp_path(out / "elevation_review.html")
+    write_csv(csv_path, [{k: v for k, v in r.items() if k != "profile"} for r in rows])
+    page = csv_path.with_suffix(".html")
+    tmp = tmp_path(page)
     data = json.dumps({"meta": meta, "rows": rows}, ensure_ascii=False).replace("</", "<\\/")
-    tmp.write_text(REVIEW_HTML.replace("__DATA__", data), encoding="utf-8")
-    finish(tmp, out / "elevation_review.html")
+    tmp.write_text(template.replace("__DATA__", data), encoding="utf-8")
+    finish(tmp, page)
 
 
 # ---------------------------------------------------------------- checks and output
@@ -1613,12 +1739,15 @@ def band_checks(table: pd.DataFrame) -> list[str]:
     """Check the steepness-band shares of the table (part of self_checks).
 
     Args:
-        table: The way_elevation table, with slope_max_deg and all BAND_COLUMNS.
+        table: The way_elevation table, with mapped_as, flags, path_length_m, slope_max_deg
+            and all BAND_COLUMNS.
 
     Returns:
         Failure messages: shares outside 0..100, "over" shares that are not the sum of their
-        bands, bands missing where there is a slope (or present where there is none), and
-        more steep ground along the run than the ground itself has.
+        bands, bands missing where they should be (or present where they should not), and
+        more steep ground along the run than the ground itself has. The slope_* bands belong
+        to every way with a slope; the along_* bands to every line with a slope and every
+        area with a path or a straight direction.
     """
     fails = []
 
@@ -1628,28 +1757,40 @@ def band_checks(table: pd.DataFrame) -> list[str]:
 
     bands = table[BAND_COLUMNS].astype(float).round(3)      # as stored
     fail(((bands < 0) | (bands > 100)).any(axis=1), "band shares outside 0..100")
-    fail(bands.isna().ne(table["slope_max_deg"].isna(), axis=0).any(axis=1),
-         "band shares missing where slope_max_deg is not, or the reverse")
+    area = table["mapped_as"] == "area"
+    straight = table["flags"].fillna("").str.split(";").map(lambda flags: "path_straight" in flags)
+    no_slope, no_path = table["slope_max_deg"].isna(), table["path_length_m"].isna()
+    fail(bands[SLOPE_BAND_COLUMNS].isna().ne(no_slope, axis=0).any(axis=1),
+         "slope_* band shares missing where slope_max_deg is not, or the reverse")
+    fail(bands[ALONG_BAND_COLUMNS].isna().ne(no_slope.where(~area, no_path), axis=0).any(axis=1),
+         "along_* band shares missing where slope_max_deg (of an area: path_length_m) is not, or the reverse")
     for deg in SLOPE_OVER_DEG:
         slope_over, along_over = f"slope_over_{deg:.0f}_pct", f"along_over_{deg:.0f}_pct"
         for over, columns in ((slope_over, SLOPE_BAND_COLUMNS), (along_over, ALONG_BAND_COLUMNS)):
             parts = [c for lo, c in zip(SLOPE_BAND_EDGES[:-1], columns) if lo >= deg]
             fail((bands[over] - bands[parts].sum(axis=1)).abs() > BAND_TOLERANCE_PCT,
                  f"{over} different from the sum of its bands")
-        fail(bands[along_over] - bands[slope_over] > BAND_TOLERANCE_PCT, f"{along_over} above {slope_over}")
+        # Both are shares of the same points, except for an area with a path: that can lie in its steepest part.
+        fail((~area | straight) & (bands[along_over] - bands[slope_over] > BAND_TOLERANCE_PCT),
+             f"{along_over} above {slope_over}")
     return fails
 
 
-def self_checks(table: pd.DataFrame, n_ways: int, along: dict | None = None) -> list[str]:
+def self_checks(table: pd.DataFrame, n_ways: int, along: dict | None = None, area_check: dict | None = None) -> list[str]:
     """Check the table before anything is written.
 
     Args:
-        table: The way_elevation table. Its steepness bands are checked (band_checks) only
-            when it has them.
+        table: The way_elevation table. Its steepness bands (band_checks), mapped_as and the
+            slope of its run areas are checked only when it has the bands.
         n_ways: Number of ski ways read.
         along: The along-slope check from measure_lines (None skips it). The along-way
             slope from the terrain gradient must agree with the profile's own grade, or
             the gradient's axes, signs or headings are wrong.
+        area_check: The check from measure_run_areas (None skips it): the same comparison
+            for the paths of the run areas, and the shares of the areas whose way down does
+            not lead down or that are measured in the straight direction. These two have a
+            limit above 0, because a single odd area is no failure; a mistake in the search
+            for the way down moves many.
 
     Returns:
         Failure messages (empty if all is well).
@@ -1658,6 +1799,13 @@ def self_checks(table: pd.DataFrame, n_ways: int, along: dict | None = None) -> 
     if along and along["n"] and along["median_gap_deg"] > ALONG_CHECK_DEG:
         fails.append(f"along-way slope from the gradient differs from the profile by a median "
                      f"{along['median_gap_deg']:.2f} deg (limit {ALONG_CHECK_DEG:g})")
+    for name, limit, what in (
+            ("median_gap_deg", ALONG_CHECK_DEG, "median gap in degrees between the slope along their paths and the profile"),
+            ("rising_pct", PATH_RISING_MAX_PCT, "percent whose way down does not lead down"),
+            ("straight_pct", PATH_STRAIGHT_MAX_PCT, "percent whose path gets stuck")):
+        value = (area_check or {}).get(name)
+        if value is not None and value > limit:
+            fails.append(f"run areas: {what}: {value:.2f} (limit {limit:g})")
     if len(table) != n_ways:
         fails.append(f"{len(table):,} rows for {n_ways:,} ski ways")
     dup = table.duplicated(["layer", "osm_key"])
@@ -1672,6 +1820,14 @@ def self_checks(table: pd.DataFrame, n_ways: int, along: dict | None = None) -> 
         fails.append(f"{bad.sum():,} ways with heights outside {lo:g}..{hi:g} m, e.g. {table[bad].iloc[0]['osm_key']}")
     if set(BAND_COLUMNS) <= set(table.columns):
         fails += band_checks(table)
+        wrong = table["mapped_as"] != table["layer"].map(MAPPED_AS)
+        if wrong.any():
+            fails.append(f"{wrong.sum():,} ways whose mapped_as does not fit their layer, "
+                         f"e.g. {table[wrong].iloc[0]['osm_key']}")
+        no_slope = table["kind"].isin(AREA_SAMPLE_KINDS) & table["ele_min"].notna() & table["slope_max_deg"].isna()
+        if no_slope.any():
+            fails.append(f"{no_slope.sum():,} run areas with heights but without a slope in any cell, "
+                         f"e.g. {table[no_slope].iloc[0]['osm_key']}")
     return fails
 
 
@@ -1682,15 +1838,17 @@ def file_signature(path: Path) -> dict:
 
 
 class SampleWriter:
-    """Appends way_samples batches to the temporary output GeoPackage as they come.
+    """Appends batches of samples to a layer of the temporary output GeoPackage as they come.
 
     Args:
         path: The temporary GeoPackage (tmp_ski_elevation.gpkg).
-        ways: The line ways measure_lines is given (for layer, osm_key and kind).
+        ways: The ways that measure_lines or measure_run_areas is given (for layer, osm_key
+            and kind).
+        name: The layer to write: way_samples, area_samples or area_path_samples.
     """
 
-    def __init__(self, path: Path, ways: gpd.GeoDataFrame):
-        self.path = path
+    def __init__(self, path: Path, ways: gpd.GeoDataFrame, name: str = "way_samples"):
+        self.path, self.name = path, name
         self.layer, self.key, self.kind = (ways[c].to_numpy() for c in ("layer", "osm_key", "kind"))
         self.rows = 0
 
@@ -1699,24 +1857,43 @@ class SampleWriter:
         lon, lat = cols.pop("lon"), cols.pop("lat")
         frame = pd.DataFrame({"layer": self.layer[w], "osm_key": self.key[w], "kind": self.kind[w]})
         for c, v in cols.items():
-            frame[c] = v if c in ("part", "seq", "dem_source") else np.round(v.astype(float), 2)
+            # Not weight_m2 either: the weights of an area must add up to its size.
+            frame[c] = v if c in ("part", "seq", "dem_source", "weight_m2") else np.round(v.astype(float), 2)
         gdf = gpd.GeoDataFrame(frame, geometry=shapely.points(lon, lat), crs=4326)
-        pyogrio.write_dataframe(gdf, self.path, layer="way_samples", geometry_type="Point",
+        pyogrio.write_dataframe(gdf, self.path, layer=self.name, geometry_type="Point",
                                 append=self.rows > 0)
         self.rows += len(gdf)
 
 
-def write_output(tmp: Path, dst: Path, table: pd.DataFrame, profiles: gpd.GeoDataFrame) -> None:
-    """Add way_elevation and way_profiles to the temporary GeoPackage, then move it into place.
+def profile_layer(ways: gpd.GeoDataFrame, lines: list) -> gpd.GeoDataFrame:
+    """A layer of 3D lines, one per way that has one.
 
     Args:
-        tmp: The temporary GeoPackage (already holding way_samples, if any).
+        ways: The ways (columns layer, osm_key and kind).
+        lines: For each way its MultiLineString with heights, or None.
+
+    Returns:
+        layer, osm_key, kind and the line. Ways without a line are left out, because the
+        export to PostGIS fails on an empty geometry.
+    """
+    frame = gpd.GeoDataFrame({c: ways[c] for c in ("layer", "osm_key", "kind")}, geometry=lines, crs=4326)
+    return frame[frame.geometry.notna()].reset_index(drop=True)
+
+
+def write_output(tmp: Path, dst: Path, table: pd.DataFrame, profiles: gpd.GeoDataFrame,
+                 area_paths: gpd.GeoDataFrame) -> None:
+    """Add the layers without samples to the temporary GeoPackage, then move it into place.
+
+    Args:
+        tmp: The temporary GeoPackage (already holding the samples, if any).
         dst: ski_elevation.gpkg.
         table: The way_elevation table.
         profiles: The way_profiles layer.
+        area_paths: The area_paths layer.
     """
     pyogrio.write_dataframe(table, tmp, layer="way_elevation")
     pyogrio.write_dataframe(profiles, tmp, layer="way_profiles", geometry_type="MultiLineString Z")
+    pyogrio.write_dataframe(area_paths, tmp, layer="area_paths", geometry_type="MultiLineString Z")
     finish(tmp, dst)
 
 
@@ -1735,7 +1912,7 @@ def main() -> None:
     out = data / "out"
     src, index_path = out / "ski_nature_merged.gpkg", data / "dem" / "dem_index.gpkg"
     dst, manifest_path = out / "ski_elevation.gpkg", out / "ski_elevation.json"
-    review = [out / "elevation_review.csv", out / "elevation_review.html"]
+    review = [out / f"{name}.{ending}" for name in ("elevation_review", "run_area_review") for ending in ("csv", "html")]
     for f, step in ((src, "merge_features.py"), (index_path, "download_dem.py")):
         if not f.exists():
             sys.exit(f"Missing {f}. Run osm_data/{step} first.")
@@ -1750,6 +1927,7 @@ def main() -> None:
     started = now_iso()
     ways = read_ski_ways(src)
     resort_idx, resorts = resort_of(ways)
+    ways["mapped_as"] = ways["layer"].map(MAPPED_AS)
     ways["resort"] = [text(resorts.at[r, "name"]) if r >= 0 else None for r in resort_idx]
     dem = Dem(data / "dem", pyogrio.read_dataframe(index_path, layer="tiles"))
     log.info("DEM: %d cells from %s", len(dem.index), ", ".join(sorted(set(dem.source))))
@@ -1763,10 +1941,19 @@ def main() -> None:
     line_rows, line_profiles, along = measure_lines(line_ways, dem, sink=writer)
     log.info("== measuring %d areas", len(area_ways))
     area_rows = measure_areas(area_ways, dem)
+    is_run_area = area_ways["kind"].isin(AREA_SAMPLE_KINDS).to_numpy()
+    run_areas = area_ways[is_run_area].reset_index(drop=True)
+    log.info("== measuring the steepness of %d run areas", len(run_areas))
+    cell_writer = None if args.report else SampleWriter(tmp, run_areas, "area_samples")
+    path_writer = None if args.report else SampleWriter(tmp, run_areas, "area_path_samples")
+    steepness, area_paths, area_check = measure_run_areas(run_areas, dem, sink=cell_writer, path_sink=path_writer)
+    for i, found in zip(np.flatnonzero(is_run_area), steepness):
+        flags = [area_rows[i]["flags"], *found["extra_flags"]]
+        area_rows[i] |= found | {"flags": ";".join(flag for flag in flags if flag) or None}
     log.info("== checking OSM ele tags")
     ele_rows, ele_stats = check_ele_tags(src, dem)
 
-    head = ["layer", "osm_key", "kind", "name", "resort"]
+    head = ["layer", "osm_key", "kind", "mapped_as", "name", "resort"]
     table = pd.concat([pd.concat([line_ways[head], pd.DataFrame(line_rows)], axis=1),
                        pd.concat([area_ways[head], pd.DataFrame(area_rows)], axis=1)], ignore_index=True)
     columns = head + ELEVATION_TABLE_COLUMNS
@@ -1775,16 +1962,19 @@ def main() -> None:
             table[c] = None
     table = table[columns]
     for c in table.columns:
-        if c not in ("layer", "osm_key", "kind", "name", "resort", "dem_source", "dem_sources", "vertical_datum",
-                     "flags", "n_samples", "nodata_samples", "aspect_main", "heading_reversed"):
+        if c not in (*head, "dem_source", "dem_sources", "vertical_datum", "flags", "n_samples", "nodata_samples",
+                     "aspect_main", "heading_reversed"):
             table[c] = pd.to_numeric(table[c], errors="coerce").round(3)
     for c in ("n_samples", "nodata_samples", "heading_reversed"):
         table[c] = pd.to_numeric(table[c], errors="coerce").astype("Int64")
 
-    failures = self_checks(table, len(ways), along)
+    uphill = [key for key, found in zip(run_areas["osm_key"], steepness) if is_rising(found)]
+    if uphill:
+        log.warning("the way down of %d run areas does not lead down: %s", len(uphill), ", ".join(uphill))
+    failures = self_checks(table, len(ways), along, area_check)
     flag_counts = Counter(f for v in table["flags"].dropna() for f in v.split(";"))
     flag_counts["ele_tag_mismatch"] = len(ele_rows)
-    runs = table[table["kind"] == "run"]
+    runs, areas = table[table["kind"] == "run"], table[table["kind"].isin(AREA_SAMPLE_KINDS)]
     summary = {"ways": len(table), "by_kind": table["kind"].value_counts().to_dict(),
                "with_heights": int(table["ele_min"].notna().sum()),
                "line_km_by_source": (table.groupby("dem_source")["length_2d_m"].sum() / 1000).round(1).to_dict(),
@@ -1792,7 +1982,11 @@ def main() -> None:
                "terrain_samples": writer.rows if writer else None, "along_slope_check": along,
                "aspect_main_runs": runs["aspect_main"].value_counts().to_dict(),
                "slope_band_mean_pct_runs": runs[SLOPE_BAND_COLUMNS].mean().round(2).to_dict(),
-               "along_band_mean_pct_runs": runs[ALONG_BAND_COLUMNS].mean().round(2).to_dict()}
+               "along_band_mean_pct_runs": runs[ALONG_BAND_COLUMNS].mean().round(2).to_dict(),
+               "area_samples": cell_writer.rows if cell_writer else None,
+               "area_path_samples": path_writer.rows if path_writer else None, "area_check": area_check,
+               "slope_band_mean_pct_areas": areas[SLOPE_BAND_COLUMNS].mean().round(2).to_dict(),
+               "along_band_mean_pct_areas": areas[ALONG_BAND_COLUMNS].mean().round(2).to_dict()}
     print(json.dumps(summary, indent=2))
     for f in failures:
         print("SELF-CHECK FAILED:", f)
@@ -1803,10 +1997,7 @@ def main() -> None:
         sys.exit("Self-checks failed; nothing written.")
 
     prof_keys = [(r.layer, r.osm_key) for r in line_ways[["layer", "osm_key"]].itertuples()]
-    profiles = gpd.GeoDataFrame({"layer": line_ways["layer"], "osm_key": line_ways["osm_key"],
-                                 "kind": line_ways["kind"]}, geometry=line_profiles, crs=4326)
-    profiles = profiles[profiles.geometry.notna()].reset_index(drop=True)
-    write_output(tmp, dst, table, profiles)
+    write_output(tmp, dst, table, profile_layer(line_ways, line_profiles), profile_layer(run_areas, area_paths))
 
     geoms = dict(zip(zip(ways["layer"], ways["osm_key"]), ways.geometry))
     table["map_link"] = [map_link(geoms[(a, b)]) for a, b in zip(table["layer"], table["osm_key"])]
@@ -1815,7 +2006,19 @@ def main() -> None:
     dem_manifest = read_json(data / "dem" / "manifest.json") or {}
     meta = (f"OSM snapshot {snapshot or 'unknown'}. {len(table):,} ski ways, {summary['with_heights']:,} with heights. "
             f"{len(rows):,} review rows. OSM ele tags: {ele_stats}. Links open the objects on openstreetmap.org.")
-    write_review(out, rows, meta)
+    write_review(out / "elevation_review.csv", rows, meta, REVIEW_HTML)
+
+    # The table begins with the line ways, and both parts keep their order.
+    ends = [["", ""] if path is None else [map_link(shapely.Point(c)) for c in shapely.get_coordinates(path)[[0, -1]]]
+            for path in area_paths]
+    area_table = table[table["kind"].isin(AREA_SAMPLE_KINDS)].assign(
+        top_link=[top for top, _ in ends], bottom_link=[bottom for _, bottom in ends],
+        rise_m=pd.Series([found["rise_m"] for found in steepness], dtype=float).round(3).to_numpy())
+    closed = table.iloc[np.flatnonzero(closed_run_lines(line_ways))].assign(top_link="", bottom_link="", rise_m=None)
+    meta = (f"OSM snapshot {snapshot or 'unknown'}. {len(area_table):,} run areas, and {len(closed):,} run lines that are closed loops. "
+            "Ground: shares of the area. Path: shares of the most downhill path from its highest to its lowest tenth; with the "
+            "flag path_straight, shares of the area in the straight direction from top to bottom. Links open openstreetmap.org.")
+    write_review(out / "run_area_review.csv", area_review_rows(area_table, closed), meta, AREA_REVIEW_HTML)
 
     write_json(manifest_path, {
         "input": file_signature(src), "dem_index": file_signature(index_path), "input_snapshot": snapshot,
