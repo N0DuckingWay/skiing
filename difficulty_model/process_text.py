@@ -375,7 +375,7 @@ STEPS: tuple[Step, ...] = (
                ("Lines in the review files of the flagged ways", "review_rows")),
         checks=("There must be one line of figures for every ski way.",
                 "All heights must lie in the range of `ELE_RANGE_M`, and a way without heights must carry the flag `no_data`, or "
-                "`partial_data` if it is an area of which only the grid found heights. A run area with heights must have a slope.",
+                "`partial_data` if it is a run area of which only the grid found heights. A run area with heights must have a slope.",
                 "The slope along a run is measured in two ways that share no formula: from the profile, and from the slope of "
                 "the ground and the direction of the run. On fine data their middle difference must be under "
                 "{elevation.ALONG_CHECK_DEG} degrees. A mistake in a direction or a sign would show here.",
@@ -432,7 +432,8 @@ STEPS: tuple[Step, ...] = (
              "highest and lowest parts have their middles in the same place. Their `path_length_m` is empty, and so are the "
              "figures along the run."),
             ("Wide run areas", "On a wide area the path is one way down of many, and the ground includes parts that a skier may "
-             "never touch. So neither is a good measure of how hard such a run is. The flag `path_wide` marks these areas."),
+             "never touch. So neither is a good measure of how hard such a run is. The flag `path_wide` marks the wide areas "
+             "that have a way down."),
             ("Lifts", "The profile of a lift is that of the ground under its cable. Only the heights of its ends say something "
              "about the lift."),
             ("How to run it for real", "The conversion between map projections needs correction grids from the internet. Without "
@@ -2114,7 +2115,8 @@ WORDS: dict[str, str] = {
     "flag:no_data": "The way has no heights at all.",
     "flag:path_straight": "A run area whose path down gets stuck. Its ground was measured in the straight direction from top to "
                           "bottom instead.",
-    "flag:path_wide": "A run area that is {elevation.PATH_WIDE_M} m wide or more on average, so its path is one way down of many.",
+    "flag:path_wide": "A run area that has a way down and is {elevation.PATH_WIDE_M} m wide or more on average, so its path is one "
+                      "way down of many.",
     "flag:few_pixels": "A run area that covers fewer than {elevation.FEW_PIXELS} pixels of its coarsest elevation model, so its "
                        "figures rest on almost nothing.",
     "flag:ele_tag_mismatch": "A peak or lift station whose height in OSM is more than {elevation.ELE_TAG_TOLERANCE_M} m from the "
@@ -2160,7 +2162,7 @@ CHECKED: dict[str, str] = {
     "clean_features.py": "2e53fe9820b1d12c17b257a16c4293aa",
     "merge_features.py": "0fbcd772b346aefdccf2c36bc1f89be0",
     "download_dem.py": "9d2fbe105c32883a143cbaacc5bf39d6",
-    "elevation.py": "601bbc2ce33eb69f7962b601e653a7d2",
+    "elevation.py": "4fa1a3e90fa952c5a23eea7d6c07ff48",
     "run_features.py": "f4734f6f96b9d6b78884834e40dcbb2f",
     "load_database.py": "e4370981bb755c02a2d0fe489511b070",
     "feature_ids.py": "ff537a0fd852e303eff7c19d1bdbd0cf",

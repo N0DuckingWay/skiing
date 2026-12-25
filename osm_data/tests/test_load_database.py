@@ -1,11 +1,15 @@
-"""Tests for load_database.py: the elevation columns of the ski views and the check for old files.
+"""Tests for load_database.py: the elevation columns of the ski views, the check for old files and
+the tables of the elevation layers.
 
-Nothing here needs PostgreSQL: the views are checked as SQL text.
+Nothing here needs PostgreSQL: the views are checked as SQL text, and a stand-in for psql writes
+down what ogr2ogr sends it.
 
 Run with:  python -m pytest osm_data/tests
 """
 
 import json
+import re
+import shutil
 import sqlite3
 import sys
 from pathlib import Path
@@ -13,8 +17,10 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import load_database as ld  # noqa: E402
+import test_elevation as te  # noqa: E402
 from elevation import BAND_COLUMNS, file_signature  # noqa: E402
 
 
@@ -105,27 +111,95 @@ def test_terrain_inputs_checks_the_elevation_columns(tmp_path):
         ld.terrain_inputs(tmp_path, merged)
 
 
-def test_measured_points_of_areas_are_loaded_and_indexed(tmp_path, monkeypatch):
+def load_terrain_layers(folder, monkeypatch, run_areas, tile) -> tuple[dict, dict, str]:
+    """Build a made-up elevation file and load it, with a stand-in for psql.
+
+    Args:
+        folder: Folder for the made-up data and the stand-in; does not exist yet.
+        monkeypatch: pytest's fixture.
+        run_areas: The run areas of the map (see run_main of test_elevation). It has one run line too.
+        tile: What write_plane gets for the ground.
+
+    Returns:
+        (tables, rows, indexes):
+        tables: per table of the terrain schema the statements that create it and its columns.
+        rows: per table the number of rows sent to psql.
+        indexes: the script that load_terrain ends with, which creates the indexes.
+    """
+    out = te.run_main(folder / "data", monkeypatch, lines=[te.line(*te.RUN)], run_areas=run_areas, tiles=[tile])
+    psql = folder / "psql"
+    psql.write_text('#!/bin/sh\nexec cat > "$0.dump"\n')
+    psql.chmod(0o755)
+    load_layer, tables, rows, scripts = ld.load_layer, {}, {}, []
+
+    def load(*args, table, **options) -> None:
+        """Load a layer and keep what psql got for it."""
+        load_layer(*args, table=table, **options)
+        dump = (folder / "psql.dump").read_text()
+        copied = re.findall(r"^COPY [^\n]* FROM STDIN;\n(.*?)^\\\.$", dump, flags=re.DOTALL | re.MULTILINE)
+        rows[table] = sum(block.count("\n") for block in copied)
+        tables[table] = re.findall(r"^(?:CREATE TABLE|ALTER TABLE|SELECT AddGeometryColumn).*;$", dump, flags=re.MULTILINE)
+
+    def sql(psql, dbname, script) -> str:
+        """Answer the question for a table's number of rows, and write down any other script."""
+        count = re.fullmatch(r"SELECT count\(\*\) FROM terrain_new\.(\w+);", script)
+        scripts.append(script)
+        return str(rows[count[1]]) if count else ""
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ld, "load_layer", load)
+        patch.setattr(ld, "sql", sql)
+        counts = ld.load_terrain(str(psql), "nowhere", {"elevation": out / "ski_elevation.gpkg",
+                                                        "dem_index": folder / "data" / "dem" / "dem_index.gpkg"})
+    assert counts == rows
+    return tables, rows, scripts[-1]
+
+
+def columns_of(statements: list[str]) -> set[str]:
+    """The columns of a table.
+
+    Args:
+        statements: What creates the table (see load_terrain_layers).
+
+    Returns:
+        Their names, the geometry included.
+    """
+    text = "\n".join(statements)
+    return set(re.findall(r'ADD COLUMN "(\w+)"', text)) | set(re.findall(r"AddGeometryColumn\('\w+','\w+','(\w+)'", text))
+
+
+needs_ogr2ogr = pytest.mark.skipif(shutil.which("ogr2ogr") is None, reason="needs ogr2ogr")
+
+
+@needs_ogr2ogr
+def test_layers_of_run_areas_are_loaded_also_when_a_map_has_none(tmp_path, monkeypatch):
+    filled, rows, _ = load_terrain_layers(tmp_path / "some", monkeypatch, [te.area(100, 100, 400, 190)], {})
+    of_areas = ["area_samples", "area_path_samples", "area_paths"]
+    assert set(rows) == set(ld.TERRAIN_TABLES) - {"run_features", "run_feature_links"} and all(rows.values())
+    level = {"a": 0.0, "b": 0.0}            # without a slope an area has no path
+    for name, areas, tile, empty in (("none", [], {}, of_areas), ("level", [te.area(100, 100, 400, 190)], level, of_areas[1:])):
+        tables, rows, _ = load_terrain_layers(tmp_path / name, monkeypatch, areas, tile)
+        assert [table for table, n in rows.items() if not n] == empty
+        assert tables == filled             # the same columns with the same types as with rows
+
+
+@needs_ogr2ogr
+def test_measured_points_of_areas_are_indexed(tmp_path, monkeypatch):
     assert {name: ld.TERRAIN_TABLES[name] for name in ld.TERRAIN_TABLES if name.startswith("area_")} == {
         "area_samples": ("elevation", "area_samples", "POINT"),
         "area_path_samples": ("elevation", "area_path_samples", "POINT"),
         "area_paths": ("elevation", "area_paths", "MULTILINESTRINGZ")}
-    files = {"elevation": tmp_path / "e.gpkg", "dem_index": tmp_path / "d.gpkg"}
-    for key, layer, _ in ld.TERRAIN_TABLES.values():
-        if key in files:
-            with sqlite3.connect(files[key]) as con:
-                con.execute(f"CREATE TABLE {layer} (layer, osm_key)")
-    loaded, scripts = [], []
-    monkeypatch.setattr(ld, "load_layer", lambda *args, table, **options: loaded.append(table))
-    monkeypatch.setattr(ld, "sql", lambda psql, dbname, script: scripts.append(script) or "0")
-    counts = ld.load_terrain("psql", "nowhere", files)
-    assert set(loaded) == set(counts) == set(ld.TERRAIN_TABLES) - {"run_features", "run_feature_links"}
-    indexes = [line for line in scripts[-1].splitlines() if line.startswith("CREATE INDEX area_")]
-    # The cells of an area have no part; the index of way_samples would stop the load.
-    assert indexes == [
-        "CREATE INDEX area_samples_key ON terrain_new.area_samples (layer, osm_key, seq);",
-        "CREATE INDEX area_samples_geom ON terrain_new.area_samples USING gist (geom);",
-        "CREATE INDEX area_path_samples_key ON terrain_new.area_path_samples (layer, osm_key, part, seq);",
-        "CREATE INDEX area_path_samples_geom ON terrain_new.area_path_samples USING gist (geom);",
-        "CREATE INDEX area_paths_key ON terrain_new.area_paths (layer, osm_key);",
-        "CREATE INDEX area_paths_geom ON terrain_new.area_paths USING gist (geom);"]
+    tables, _, script = load_terrain_layers(tmp_path / "some", monkeypatch, [te.area(100, 100, 400, 190)], {})
+    indexes = re.findall(r"CREATE (?:UNIQUE )?INDEX (\w+) ON terrain_new\.(\w+) (USING gist )?\((.+)\);", script)
+    assert len(indexes) == script.count("INDEX")
+    for name, table, _, columns in indexes:
+        # PostgreSQL refuses an index on a column that is not there: the cells of an area have no part.
+        indexed = {column.strip(" ()").removesuffix("::geography") for column in columns.split(",")}
+        assert indexed <= columns_of(tables[table]), name
+    assert [index for index in indexes if index[1].startswith("area_")] == [
+        ("area_samples_key", "area_samples", "", "layer, osm_key, seq"),
+        ("area_samples_geom", "area_samples", "USING gist ", "geom"),
+        ("area_path_samples_key", "area_path_samples", "", "layer, osm_key, part, seq"),
+        ("area_path_samples_geom", "area_path_samples", "USING gist ", "geom"),
+        ("area_paths_key", "area_paths", "", "layer, osm_key"),
+        ("area_paths_geom", "area_paths", "USING gist ", "geom")]

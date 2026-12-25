@@ -164,6 +164,11 @@ SINK_CELLS = 200_000              # cells of areas collected before they are wri
 PATH_COLUMNS = [                  # way_elevation columns that an area takes from its path, or from its straight direction
     "ele_start", "ele_end", "drop_m", "ascent_m", "descent_m", "avg_grade_pct", "max_grade_pct", "p90_grade_pct",
     "cross_p90_deg", *ALONG_BAND_COLUMNS]
+AREA_LAYER_COLUMNS = {             # per layer of samples of run areas its columns after layer, osm_key and kind, and their types
+    "area_samples": {"seq": int} | dict.fromkeys(
+        ["weight_m2", "z", "slope_deg", "aspect_deg", "along_deg", "cross_deg"], float) | {"dem_source": object},
+    "area_path_samples": {"part": int, "seq": int} | dict.fromkeys(
+        ["dist_m", "z", "slope_deg", "aspect_deg", "heading_deg", "along_deg", "cross_deg"], float) | {"dem_source": object}}
 MAPPED_AS = {"lines": "line", "multilinestrings": "line", "multipolygons": "area"}   # GeoPackage layer -> mapped_as
 AREA_REVIEW_COLUMNS = [            # of run_area_review.csv, in output order
     "flags", "osm_key", "kind", "osm_link", "map_link", "top_link", "bottom_link", "name", "resort", "area_m2",
@@ -1830,8 +1835,9 @@ def self_checks(table: pd.DataFrame, n_ways: int, along: dict | None = None, are
     if dup.any():
         fails.append(f"{dup.sum():,} repeated layer + osm_key, e.g. {table[dup].iloc[0]['osm_key']}")
     flags = table["flags"].fillna("")
-    # An area is flagged partial_data instead when only the grid laid over it found heights (see main).
-    partial = (table["layer"] == "multipolygons") & flags.str.contains("partial_data")
+    # A run area is flagged partial_data instead when only the grid laid over it found heights (see main).
+    partial = (table["kind"].isin(AREA_SAMPLE_KINDS) & flags.str.contains("partial_data")
+               & (table["n_samples"] > table["nodata_samples"]))
     empty = table["ele_min"].isna() & ~flags.str.contains("no_data") & ~partial
     if empty.any():
         fails.append(f"{empty.sum():,} ways without heights are not flagged no_data")
@@ -1884,6 +1890,15 @@ class SampleWriter:
         pyogrio.write_dataframe(gdf, self.path, layer=self.name, geometry_type="Point",
                                 append=self.rows > 0)
         self.rows += len(gdf)
+
+    def write_empty(self) -> None:
+        """Write the layer without rows if it has none, because load_database.py needs every layer.
+
+        Only for the layers in AREA_LAYER_COLUMNS: a map can have no run area, or none with a path.
+        """
+        if not self.rows:
+            columns = {"way": int, "lon": float, "lat": float} | AREA_LAYER_COLUMNS[self.name]
+            self({c: np.empty(0, dtype=kind) for c, kind in columns.items()})
 
 
 def profile_layer(ways: gpd.GeoDataFrame, lines: list) -> gpd.GeoDataFrame:
@@ -1968,6 +1983,9 @@ def main() -> None:
     cell_writer = None if args.report else SampleWriter(tmp, run_areas, "area_samples")
     path_writer = None if args.report else SampleWriter(tmp, run_areas, "area_path_samples")
     steepness, area_paths, area_check = measure_run_areas(run_areas, dem, sink=cell_writer, path_sink=path_writer)
+    if not args.report:
+        cell_writer.write_empty()
+        path_writer.write_empty()
     for i, found in zip(np.flatnonzero(is_run_area), steepness):
         flags = area_rows[i]["flags"]
         if flags == "no_data" and found["n_samples"] > found["nodata_samples"]:

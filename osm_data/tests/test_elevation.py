@@ -428,8 +428,8 @@ def test_measure_areas_mean_is_the_plane_at_the_centroid(tmp_path):
 
 def test_self_checks():
     import pandas as pd
-    t = pd.DataFrame({"layer": ["lines", "lines"], "osm_key": ["w1", "w1"], "ele_min": [None, 7000.0],
-                      "ele_max": [None, 7000.0], "flags": [None, None]})
+    t = pd.DataFrame({"layer": ["lines", "lines"], "osm_key": ["w1", "w1"], "kind": ["run", "run"], "ele_min": [None, 7000.0],
+                      "ele_max": [None, 7000.0], "n_samples": [9, 9], "nodata_samples": [9, 0], "flags": [None, None]})
     fails = el.self_checks(t, 3)
     assert len(fails) == 4
 
@@ -438,7 +438,8 @@ def band_table(**changes):
     """A one-run way_elevation table that passes self_checks, with some columns changed."""
     import pandas as pd
     row = {"layer": "lines", "osm_key": "w1", "kind": "run", "mapped_as": "line", "ele_min": 2000.0, "ele_max": 2100.0,
-           "flags": None, "path_length_m": None, "slope_max_deg": 38.0} | dict.fromkeys(el.BAND_COLUMNS, 0.0)
+           "n_samples": 100, "nodata_samples": 0, "flags": None, "path_length_m": None,
+           "slope_max_deg": 38.0} | dict.fromkeys(el.BAND_COLUMNS, 0.0)
     row |= {"slope_10_20_pct": 45.0, "slope_20_30_pct": 30.0, "slope_30_40_pct": 25.0,
             "slope_over_20_pct": 55.0, "slope_over_30_pct": 25.0,
             "along_10_20_pct": 40.0, "along_20_30_pct": 30.0, "along_over_20_pct": 30.0}
@@ -1235,10 +1236,13 @@ def test_ground_bands_and_areas_without_heights():
 
 
 def test_area_whose_heights_only_its_grid_finds_is_partial_not_empty():
-    none = {"ele_min": None, "ele_max": None}           # but a slope: measure_areas counted no height, the grid found some
-    assert el.self_checks(band_table(**AREA_ROW | none | {"flags": "partial_data;path_wide"}), 1) == []
-    for row in (AREA_ROW | {"flags": "path_wide"}, {"flags": "partial_data"}):          # a line has both heights and slope, or neither
-        assert any("without heights" in f for f in el.self_checks(band_table(**row | none), 1))
+    # No height, but a slope: measure_areas counted no height, the grid found some.
+    row = AREA_ROW | {"ele_min": None, "ele_max": None, "flags": "partial_data;path_wide", "n_samples": 50, "nodata_samples": 20}
+    assert el.self_checks(band_table(**row), 1) == []
+    # Not flagged, a line (which has both heights and slope, or neither), another kind of area, and a grid that found none.
+    a_line = {"layer": "lines", "kind": "run", "mapped_as": "line", "path_length_m": None}
+    for change in ({"flags": "path_wide"}, a_line, {"kind": "resort"}, {"nodata_samples": 50}):
+        assert any("without heights" in f for f in el.self_checks(band_table(**row | change), 1)), change
 
 
 def test_closed_run_lines():

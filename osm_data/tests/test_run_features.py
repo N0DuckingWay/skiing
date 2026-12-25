@@ -203,14 +203,30 @@ def test_tree_points_count_for_forest_near_only():
 
 
 def run_row(geom, **changes) -> gpd.GeoDataFrame:
-    """One run line without any elevation figure, as read_runs gives it, with some columns changed."""
+    """One run line without any elevation figure, as read_runs gives it.
+
+    Args:
+        geom: Its line (EPSG:4326).
+        **changes: Columns with another value than here.
+
+    Returns:
+        The table of runs, with one row.
+    """
     row = {"layer": "lines", "osm_key": "w1", "kind": "run", "measure": "length", "name": "A", "resort": None, "gladed": None,
            "length_2d_m": 800.0, "area_m2": np.nan} | dict.fromkeys(rf.ELEVATION_COLUMNS) | changes
     return gpd.GeoDataFrame([row], geometry=[geom], crs=4326)
 
 
 def amounts_of(res) -> pd.DataFrame:
-    """The amounts of one batch, as measure_all gives them."""
+    """The amounts of one batch, as measure_all gives them.
+
+    Args:
+        res: What measure_batch returned.
+
+    Returns:
+        One row per run: total and covered (metres or square metres), n_samples, and per type of
+        feature the amounts inside and near it.
+    """
     return pd.DataFrame({"total": res.total, "n_samples": res.n_samples, "covered": res.covered}
                         | {f"{t.name}_inside": res.inside[t.name] for t in rf.TYPES}
                         | {f"{t.name}_near": res.near[t.name] for t in rf.TYPES})
