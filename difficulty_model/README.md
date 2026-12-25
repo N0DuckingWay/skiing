@@ -65,6 +65,8 @@ Reads three files of `<data-dir>/out/`: `ski_nature_merged.gpkg` (tags and lines
 | `difficulty_dataset.json` | Input files, settings hash, runs per rating, groups |
 | `run_sample_features.csv/.json` | Steepness figures from the slope samples, kept so that they are measured only once |
 
+The dataset has every column of `run_features.gpkg`. Two of them say nothing here, because only run lines are in it: `mapped_as` is `line` in every row, and `path_length_m`, which only runs mapped as an area have, is empty. Neither is in a block of `model_config.BLOCKS`, so no model uses them.
+
 Runs within 2 km of each other, or within 25 km when they belong to the same resort, form a **group** (`group_id`): a resort with its neighbours.
 
 ## Step 2: cleaning and test runs (`clean_dataset.py`)

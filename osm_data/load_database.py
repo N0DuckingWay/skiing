@@ -14,14 +14,18 @@ default one named "skiing":
     terrain schema  way_elevation (one row per ski way, keyed by layer + osm_key),
                     way_profiles (3D lines), way_samples (one point per profile sample
                     of runs, run routes and lifts, with slope, aspect and downhill
-                    heading) and dem_tiles (the DEM cells used). With run_features.gpkg
-                    also run_features (per run, the share inside and near each feature
-                    type, plus its elevation figures) and run_feature_links (which OSM
-                    features a run is inside of or near).
+                    heading), area_samples (one point per grid cell of every run area),
+                    area_path_samples (points of the paths down the run areas),
+                    area_paths (those paths, and the straight lines of areas without
+                    one, in 3D) and dem_tiles (the DEM cells used). With
+                    run_features.gpkg also run_features (per run, the share inside and
+                    near each feature type, plus its elevation figures) and
+                    run_feature_links (which OSM features a run is inside of or near).
     ski schema      views over those tables: runs, run_areas, run_routes, lifts, resorts,
                     with elevation columns joined from terrain.way_elevation (NULL when
                     there is no elevation data), and run_features (terrain.run_features
-                    with feature_id; only when run features were loaded).
+                    with feature_id; only when run features were loaded). The views of
+                    runs say in mapped_as whether a run is mapped as a line or an area.
                     runs, lifts and run_features carry feature_id, the permanent id from
                     the registry (NULL for run areas and run routes, which have none).
     registry        permanent ids for runs and lifts (see feature_ids.py). Created once
@@ -83,6 +87,9 @@ TERRAIN_TABLES = {
     "way_elevation": ("elevation", "way_elevation", None),
     "way_profiles": ("elevation", "way_profiles", "MULTILINESTRINGZ"),
     "way_samples": ("elevation", "way_samples", "POINT"),
+    "area_samples": ("elevation", "area_samples", "POINT"),
+    "area_path_samples": ("elevation", "area_path_samples", "POINT"),
+    "area_paths": ("elevation", "area_paths", "MULTILINESTRINGZ"),
     "dem_tiles": ("dem_index", "tiles", "MULTIPOLYGON"),
     "run_features": ("run_features", "run_features", None),
     "run_feature_links": ("run_features", "run_feature_links", None),
@@ -122,10 +129,14 @@ OSM_KEY = {
 # Elevation columns each view gets from terrain.way_elevation, and their SQL types.
 LINE_ELEVATION = {"ele_start": "float8", "ele_end": "float8", "ele_min": "float8", "ele_max": "float8",
                   "drop_m": "float8", "ascent_m": "float8", "descent_m": "float8", "avg_grade_pct": "float8",
-                  "max_grade_pct": "float8", "dem_res_m": "float8", "flags": "text",
+                  "max_grade_pct": "float8", "p90_grade_pct": "float8", "dem_res_m": "float8", "flags": "text",
                   "slope_max_deg": "float8", "slope_p90_deg": "float8", "slope_mean_deg": "float8",
                   "cross_p90_deg": "float8", "aspect_main_deg": "float8", "aspect_main": "text",
                   "aspect_spread": "float8", "heading_reversed": "int4", **dict.fromkeys(BAND_COLUMNS, "float8")}
+# Run areas have the figures of lines, made from their ground and the path down it (elevation.py). A path has no drawn
+# direction that heading_reversed could be about.
+RUN_AREA_ELEVATION = ({c: typ for c, typ in LINE_ELEVATION.items() if c != "heading_reversed"}
+                      | {"ele_mean": "float8", "path_length_m": "float8"})
 AREA_ELEVATION = {"ele_min": "float8", "ele_max": "float8", "ele_mean": "float8", "dem_res_m": "float8",
                   "flags": "text"}
 
@@ -136,21 +147,21 @@ FEATURE_ID_VIEWS = ("runs", "lifts")
 # Lengths and areas are measured on the WGS84 ellipsoid.
 VIEW_PARTS = {
     # Run centerlines.
-    "runs": ("lines", LINE_ELEVATION, """ids.feature_id, t.fid, t.osm_id,
+    "runs": ("lines", LINE_ELEVATION, """ids.feature_id, t.fid, t.osm_id, 'line' AS mapped_as,
                coalesce(t.name, t.piste_name) AS name,
                t.piste_difficulty AS difficulty, t.piste_grooming AS grooming,
                t.piste_oneway AS oneway, t.gladed,
                ST_Length(t.geom::geography) AS length_m,
                t.merged_ids, t.other_tags AS tags""", IS_DOWNHILL),
     # Runs mapped as areas. Kept apart from the centerlines, not linked to them.
-    "run_areas": ("multipolygons", AREA_ELEVATION, """t.fid, t.osm_id, t.osm_way_id,
+    "run_areas": ("multipolygons", RUN_AREA_ELEVATION, """t.fid, t.osm_id, t.osm_way_id, 'area' AS mapped_as,
                coalesce(t.name, t.piste_name) AS name,
                t.piste_difficulty AS difficulty, t.piste_grooming AS grooming, t.gladed,
                ST_Area(t.geom::geography) AS area_m2,
                t.merged_ids, t.other_tags AS tags""", IS_DOWNHILL),
     # Downhill route relations that weren't merged into their ways. They can overlap
     # rows in ski.runs, so they are not part of that view.
-    "run_routes": ("multilinestrings", LINE_ELEVATION, """t.fid, t.osm_id,
+    "run_routes": ("multilinestrings", LINE_ELEVATION, """t.fid, t.osm_id, 'line' AS mapped_as,
                coalesce(t.name, t.piste_name) AS name, t.piste_difficulty AS difficulty,
                t.merged_ids, t.other_tags AS tags""", IS_DOWNHILL),
     "lifts": ("lines", LINE_ELEVATION, """ids.feature_id, t.fid, t.osm_id, t.name,
@@ -331,11 +342,12 @@ def check_elevation_columns(gpkg: Path) -> None:
         gpkg: ski_elevation.gpkg.
 
     Raises:
-        SystemExit: If way_elevation lacks any of LINE_ELEVATION, naming the missing ones.
+        SystemExit: If way_elevation lacks any of LINE_ELEVATION or RUN_AREA_ELEVATION,
+            naming the missing ones.
     """
     with connect_ro(gpkg) as con:
         columns = {row[1] for row in con.execute("PRAGMA table_info(way_elevation)")}
-    missing = [c for c in LINE_ELEVATION if c not in columns]
+    missing = [c for c in LINE_ELEVATION | RUN_AREA_ELEVATION if c not in columns]
     if missing:
         sys.exit(f"{gpkg.name} has no {', '.join(missing)}. Run osm_data/elevation.py first.")
 
@@ -563,6 +575,12 @@ def load_terrain(psql: str, dbname: str, terrain: dict[str, Path]) -> dict[str, 
         f"CREATE INDEX way_samples_key ON {t}.way_samples (layer, osm_key, part, seq);",
         f"CREATE INDEX way_samples_geom ON {t}.way_samples USING gist (geom);",
         f"CREATE INDEX way_samples_geog ON {t}.way_samples USING gist ((geom::geography));",
+        f"CREATE INDEX area_samples_key ON {t}.area_samples (layer, osm_key, seq);",
+        f"CREATE INDEX area_samples_geom ON {t}.area_samples USING gist (geom);",
+        f"CREATE INDEX area_path_samples_key ON {t}.area_path_samples (layer, osm_key, part, seq);",
+        f"CREATE INDEX area_path_samples_geom ON {t}.area_path_samples USING gist (geom);",
+        f"CREATE INDEX area_paths_key ON {t}.area_paths (layer, osm_key);",
+        f"CREATE INDEX area_paths_geom ON {t}.area_paths USING gist (geom);",
         f"CREATE INDEX dem_tiles_geom ON {t}.dem_tiles USING gist (geom);",
         *([f"CREATE UNIQUE INDEX run_features_key ON {t}.run_features (layer, osm_key);",
            f"CREATE INDEX run_feature_links_run ON {t}.run_feature_links (run_layer, run_osm_key);",

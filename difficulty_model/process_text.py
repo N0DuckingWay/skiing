@@ -326,15 +326,20 @@ STEPS: tuple[Step, ...] = (
     Step(
         key="elevation", title="Measure heights and slopes", scripts=("elevation.py",),
         what="Lays every ski way on the elevation models and measures it: heights, drop, ascent and descent, grades, and, for "
-             "runs and lifts, the slope of the ground and the direction it faces at every point.",
+             "runs and lifts, the slope of the ground and the direction it faces at every point. A run that is mapped as an "
+             "area gets the same figures, from its ground and from one way down it.",
         why="The difficulty model learns from these figures. They describe a run as a skier meets it: how steep it is, for how "
             "long, and whether the hill falls away to the side.",
         reads=(("out/ski_nature_merged.gpkg", "the ski ways"),
                ("dem/dem_index.gpkg", "the pieces of the elevation models")),
-        writes=(("out/ski_elevation.gpkg", "a line of figures per ski way, their profiles, and every measured point"),
+        writes=(("out/ski_elevation.gpkg", "a line of figures per ski way, their profiles, the ways down the run areas, and every "
+                 "measured point"),
                 ("out/ski_elevation.json", "the record: rules and counts"),
                 ("out/elevation_review.html", "every flagged way with its profile and its link to OSM"),
-                ("out/elevation_review.csv", "the same as a table")),
+                ("out/elevation_review.csv", "the same as a table"),
+                ("out/run_area_review.html", "every run area with its steepness and links to the top and bottom of its way down, "
+                 "then the run lines that are closed loops, because they may be areas"),
+                ("out/run_area_review.csv", "the same as a table")),
         manifest="out/ski_elevation.json",
         settings=(Setting("SAMPLE_KINDS", "elevation"), Setting("MIN_SPACING_M", "elevation", "rules.spacing_m.0"),
                   Setting("MAX_SPACING_M", "elevation", "rules.spacing_m.1"), Setting("SLOPE_HALF_M", "elevation"),
@@ -343,28 +348,47 @@ STEPS: tuple[Step, ...] = (
                   Setting("ASCENT_STEP_M", "elevation"), Setting("HYSTERESIS_M", "elevation"), Setting("UPHILL_M", "elevation"),
                   Setting("LIFT_REVERSED_M", "elevation"), Setting("STEEP_PCT", "elevation"),
                   Setting("COARSE_RES_M", "elevation"), Setting("FINE_RES_M", "elevation"),
-                  Setting("ELE_TAG_TOLERANCE_M", "elevation"), Setting("ELE_RANGE_M", "elevation")),
+                  Setting("ELE_TAG_TOLERANCE_M", "elevation"), Setting("ELE_RANGE_M", "elevation"),
+                  Setting("AREA_SAMPLE_KINDS", "elevation"), Setting("AREA_STEP_RANGE_M", "elevation"),
+                  Setting("AREA_MIN_CELLS", "elevation"), Setting("PATH_END_SHARE", "elevation"),
+                  Setting("PATH_MIN_DROP_M", "elevation"), Setting("PATH_STEP_RANGE_M", "elevation"),
+                  Setting("PATH_PATIENCE_M", "elevation"), Setting("PATH_GAIN_M", "elevation"),
+                  Setting("PATH_RISE_M", "elevation"), Setting("PATH_WIDE_M", "elevation"), Setting("FEW_PIXELS", "elevation"),
+                  Setting("PATH_RISING_MAX_PCT", "elevation"), Setting("PATH_STRAIGHT_MAX_PCT", "elevation")),
         facts=(("The map as it was at", "input_snapshot"), ("Ski ways measured", "summary.ways"),
                ("Those with heights", "summary.with_heights"),
                ("Run lines", "summary.by_kind.run"),
                ("Lifts", "summary.by_kind.lift"),
-               ("Points with a slope", "summary.terrain_samples"),
+               ("Run areas", "summary.by_kind.run_area"),
+               ("Points measured on run lines, run routes and lifts", "summary.terrain_samples"),
                ("Points at which the slope was measured in two ways", "summary.along_slope_check.n"),
                ("Middle difference between the two, in degrees", "summary.along_slope_check.median_gap_deg"),
                ("Difference at the `90th percentile`, in degrees", "summary.along_slope_check.p90_gap_deg"),
+               ("Cells measured on the ground of run areas", "summary.area_samples"),
+               ("Middle difference between the two slopes along the paths of the run areas, in degrees",
+                "summary.area_check.median_gap_deg"),
+               ("Run areas measured in the straight direction, in percent of those with a way down",
+                "summary.area_check.straight_pct"),
                ("Peaks and lift stations whose height is also in OSM", "summary.ele_tags.points_compared"),
                ("Middle difference from OSM, in metres", "summary.ele_tags.median_abs_diff_m"),
                ("Difference from OSM at the `90th percentile`, in metres", "summary.ele_tags.p90_abs_diff_m"),
-               ("Lines in the review files", "review_rows")),
+               ("Lines in the review files of the flagged ways", "review_rows")),
         checks=("There must be one line of figures for every ski way.",
-                "All heights must lie in the range of `ELE_RANGE_M`, and a way without heights must carry the flag `no_data`.",
+                "All heights must lie in the range of `ELE_RANGE_M`, and a way without heights must carry the flag `no_data`, or "
+                "`partial_data` if it is an area of which only the grid found heights. A run area with heights must have a slope.",
                 "The slope along a run is measured in two ways that share no formula: from the profile, and from the slope of "
                 "the ground and the direction of the run. On fine data their middle difference must be under "
                 "{elevation.ALONG_CHECK_DEG} degrees. A mistake in a direction or a sign would show here.",
-                "The shares of the steepness bands must lie between none and all of the run, add up, and be there for exactly "
-                "the ways that have a slope. A run can never be steeper along its line than the ground is.",
+                "The shares of the steepness bands must lie between none and all of the run, and add up. Those of the ground must "
+                "be there for exactly the ways that have a slope. Those along the run must be there for exactly the lines that "
+                "have a slope and the areas that have a way down.",
+                "A run line can never be steeper along its course than the ground is, and neither can an area that is measured "
+                "in the straight direction. This does not hold for an area with a path, which may lie in its steepest part.",
+                "The slope along the paths of the run areas is measured in the same two ways, with the same limit. At most "
+                "{elevation.PATH_RISING_MAX_PCT}% of the run areas may have a way down that does not lead down, and at most "
+                "{elevation.PATH_STRAIGHT_MAX_PCT}% may be measured in the straight direction.",
                 "If any of this fails, nothing is written."),
-        review=("out/elevation_review.html", "out/elevation_review.csv"),
+        review=("out/elevation_review.html", "out/elevation_review.csv", "out/run_area_review.html", "out/run_area_review.csv"),
         more=(
             ("From a line to a profile", "Points are set along the line as close together as the pixels of the elevation model, "
              "but never closer than {elevation.MIN_SPACING_M} m. The height of each comes from the best model that has data "
@@ -379,11 +403,36 @@ STEPS: tuple[Step, ...] = (
             ("The ground and the run", "A path that crosses a steep face is flat to ski, although the ground is steep. So two "
              "angles are kept. One is the slope of the ground (columns `slope_...`), the other the slope along the run (columns "
              "`along_...`). A further figure, `cross_...`, says how much the ground falls away to the side."),
-            ("Steepness bands", "The bands say how much of a run is how steep, as a share of its length: once for the ground and "
-             "once along the run, {len(elevation.BAND_COLUMNS)} columns in all. Stretches below the lowest band, and those along "
-             "the run that climb, are in no band, so the shares need not add up to the whole run."),
-            ("Which way is down", "OSM does not always draw a run from top to bottom. So every part of a run is taken to lead "
-             "downhill, whichever way it was drawn."),
+            ("Steepness bands", "The bands say how much of a run is how steep: once for the ground and once along the run, "
+             "{len(elevation.BAND_COLUMNS)} columns in all. For a run line both are shares of its length. For a run area those of "
+             "the ground are shares of its ground, and those along the run are shares of the length of its path. Stretches below "
+             "the lowest band, and those along the run that climb, are in no band, so the shares need not add up to the whole "
+             "run."),
+            ("Which way is down", "OSM does not always draw a run from top to bottom. So every part of a run line is taken to "
+             "lead downhill, whichever way it was drawn."),
+            ("The ground of a run area", "Some runs are mapped as an area and not as a line; the column `mapped_as` tells the two "
+             "apart. A grid is laid over such an area, and the slope is measured in every cell. A cell counts for as much ground "
+             "as it has inside the area. The cells of a small area are narrower, so that it gets about "
+             "{elevation.AREA_MIN_CELLS} of them too, as far as `AREA_STEP_RANGE_M` allows."),
+            ("The way down a run area", "An area does not say how it is skied. So its figures along the run describe one way "
+             "down, the most downhill one. The path starts in the highest part of the ground and ends as soon as it is as "
+             "low as the lowest; each of these parts is a share of {elevation.PATH_END_SHARE} of the ground. At every step it "
+             "goes where the ground falls steepest, and where that leads out of the area, along the outline to the lower side. "
+             "It is then measured like a run line. Lines that are drawn through the area are not looked at."),
+            ("What stops the path", "The path does not climb out of a hollow. Along the outline it passes rises of less than "
+             "{elevation.PATH_RISE_M} m. Humps and ditches that are narrower than about two of its steps it crosses without "
+             "noticing them. If it gets no lower for {elevation.PATH_PATIENCE_M} m and finds no way on along the outline, it is "
+             "stuck."),
+            ("When the path gets stuck", "Then the whole ground is measured in the straight direction from the middle of the "
+             "highest part to the middle of the lowest (flag `path_straight`). The bands along the run are shares of the ground "
+             "too, and there are no heights of ends, no ascent and no descent. On a wide face this direction can run across the "
+             "slope. The figures along the run are then far too gentle, near zero at worst, and those of the ground are the ones "
+             "to use."),
+            ("Areas without a way down", "Level ground has no way down. Neither has an area whose path gets stuck and whose "
+             "highest and lowest parts have their middles in the same place. Their `path_length_m` is empty, and so are the "
+             "figures along the run."),
+            ("Wide run areas", "On a wide area the path is one way down of many, and the ground includes parts that a skier may "
+             "never touch. So neither is a good measure of how hard such a run is. The flag `path_wide` marks these areas."),
             ("Lifts", "The profile of a lift is that of the ground under its cable. Only the heights of its ends say something "
              "about the lift."),
             ("How to run it for real", "The conversion between map projections needs correction grids from the internet. Without "
@@ -430,6 +479,8 @@ STEPS: tuple[Step, ...] = (
              "{summary.calibration.run_area_width_m.p50} m, so the trees beside a run are usually within half that distance of "
              "its middle line, and somewhat more where the map is inexact. The last table shows that most points outside a "
              "forest that have one in reach are that close to it."),
+            ("Lines and areas", "The column `mapped_as` says whether a run is mapped as a line or as an area. The two are measured "
+             "each on its own and never linked, also where a line runs through an area."),
             ("How it is measured", "A run line gets a point every {run_features.STEP_M} m, and every point counts for its own "
              "stretch of the run. A run area is laid over the areas of each type exactly. Neighbouring areas of a type are first "
              "made one, so that the border between two forests does not count as an edge."),
@@ -515,7 +566,8 @@ STEPS: tuple[Step, ...] = (
                 "If any of this fails, nothing is written."),
         more=(
             ("What a row is", "A row is a run line after joining, so a run that was in pieces in OSM is one row. The areas of "
-             "runs and the run routes are not in the table."),
+             "runs and the run routes are not in the table. So `mapped_as` is `line` in every row, and `path_length_m`, which "
+             "only areas have, is empty."),
             ("How groups are made", "Runs of one resort share the mountain and the habits of the people who rated them, so later "
              "steps must know which runs belong together. Two runs are in one group when a start, middle or end point of one "
              "lies within {model_config.GROUP_LINK_M} m of such a point of the other. If both carry the same resort name, "
@@ -2052,13 +2104,19 @@ WORDS: dict[str, str] = {
     # the flags of elevation.py
     "flag:uphill": "A run that ends at least {elevation.UPHILL_M} m above its start.",
     "flag:lift_reversed": "A lift that ends at least {elevation.LIFT_REVERSED_M} m below its start.",
-    "flag:steep": "A run or other ski way with a grade over {elevation.STEEP_PCT}%. Not used for lifts.",
+    "flag:steep": "A run or other ski way with a grade over {elevation.STEEP_PCT}%, for a run area on its way down. Not used for "
+                  "lifts.",
     "flag:coarse": "Some heights come from a model with pixels of more than {elevation.COARSE_RES_M} m, which smooths short "
                    "steep pitches away.",
     "flag:mixed_sources": "The heights come from more than one model.",
     "flag:mixed_datum": "The heights are counted from two different zero levels.",
     "flag:partial_data": "A part of the way has no heights.",
     "flag:no_data": "The way has no heights at all.",
+    "flag:path_straight": "A run area whose path down gets stuck. Its ground was measured in the straight direction from top to "
+                          "bottom instead.",
+    "flag:path_wide": "A run area that is {elevation.PATH_WIDE_M} m wide or more on average, so its path is one way down of many.",
+    "flag:few_pixels": "A run area that covers fewer than {elevation.FEW_PIXELS} pixels of its coarsest elevation model, so its "
+                       "figures rest on almost nothing.",
     "flag:ele_tag_mismatch": "A peak or lift station whose height in OSM is more than {elevation.ELE_TAG_TOLERANCE_M} m from the "
                              "measured one.",
     # the types of run_features.py
@@ -2079,10 +2137,10 @@ WORDS: dict[str, str] = {
                 "covers it.",
     # the database
     "schema:osm": "The map after joining, a table per layer, and a line on what was loaded.",
-    "schema:terrain": "The heights, profiles and slopes of the ski ways, the pieces of the elevation models, and the "
-                      "surroundings of the runs.",
-    "schema:ski": "Views that are ready to use: runs, run areas, run routes, lifts and resorts with their heights, and the "
-                  "surroundings of the runs.",
+    "schema:terrain": "The heights, profiles and slopes of the ski ways, the measured ground of the run areas and the ways down "
+                      "them, the pieces of the elevation models, and the surroundings of the runs.",
+    "schema:ski": "Views that are ready to use: runs, run areas, run routes and lifts with their heights and steepness, resorts "
+                  "with their heights, and the surroundings of the runs.",
     "schema:registry": "The permanent ids and their history. A load adds to it and never replaces it.",
     "match:exact": "It is made of exactly the same OSM objects as before.",
     "match:overlap": "It shares a part of at least {feature_ids.MIN_OVERLAP} of its OSM objects with those of an id, counted on "
@@ -2102,9 +2160,9 @@ CHECKED: dict[str, str] = {
     "clean_features.py": "2e53fe9820b1d12c17b257a16c4293aa",
     "merge_features.py": "0fbcd772b346aefdccf2c36bc1f89be0",
     "download_dem.py": "9d2fbe105c32883a143cbaacc5bf39d6",
-    "elevation.py": "b07e2098ecbc897445f6edc8d41f2991",
-    "run_features.py": "1a6dbf1ca62173224634ada63b5412c8",
-    "load_database.py": "61d1a269373ff6307dff4d75c90304c0",
+    "elevation.py": "601bbc2ce33eb69f7962b601e653a7d2",
+    "run_features.py": "f4734f6f96b9d6b78884834e40dcbb2f",
+    "load_database.py": "e4370981bb755c02a2d0fe489511b070",
     "feature_ids.py": "ff537a0fd852e303eff7c19d1bdbd0cf",
     "build_dataset.py": "64adecb0090efea5b99e232df54ab006",
     "sample_features.py": "4e7af66ca2d5ae955227541a051a2394",

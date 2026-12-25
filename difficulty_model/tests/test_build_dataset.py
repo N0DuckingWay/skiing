@@ -335,7 +335,8 @@ def write_run_features(out, runs, samples):
         weight = np.concatenate([sample_weights(p["dist_m"].to_numpy()) for _, p in own.groupby("part")])
         bands = slope_bands(own["slope_deg"].to_numpy(), weight) | slope_bands(own["along_deg"].to_numpy(), weight, "along")
         figures = dict.fromkeys(rf.ELEVATION_COLUMNS, 1.0) | {
-            "ascent_m": 80.0, "descent_m": 2.0, "ele_min": 2000.0, "ele_max": 2090.0, "aspect_main": "N", "dem_source": "s"}
+            "ascent_m": 80.0, "descent_m": 2.0, "ele_min": 2000.0, "ele_max": 2090.0, "aspect_main": "N", "dem_source": "s",
+            "mapped_as": "line", "path_length_m": np.nan}
         rows.append(figures | bands | {"layer": "lines", "kind": "run", "measure": "length", "gladed": None, "flags": None,
                                        "length_2d_m": GEOD.geometry_length(run["geometry"]), "area_m2": np.nan} | run)
     runs = pd.DataFrame(rows)
@@ -406,6 +407,13 @@ def test_build_writes_one_row_per_run_line(data_dir):
     # The stored average grade is kept; for the run of two parts the predictor comes from its descent and climb.
     assert df["avg_grade_drawn_pct"].tolist() == [1] * 3 and df["avg_grade_pct"].tolist()[::2] == [1, 1]
     assert df.loc["w2", "avg_grade_pct"] == pytest.approx(100 * (80 - 2) / df.loc["w2", "length_m"])
+
+
+def test_dataset_says_line_or_area_but_no_model_reads_it(data_dir):
+    df = mc.read_table(build(data_dir))
+    assert df["mapped_as"].tolist() == ["line"] * 3
+    assert df["path_length_m"].isna().all()             # only a run area has a path
+    assert not {"mapped_as", "path_length_m"} & {c for block in mc.BLOCKS.values() for c in block}
 
 
 def test_build_has_every_candidate_predictor_and_no_check_columns(data_dir):

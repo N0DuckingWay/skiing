@@ -796,6 +796,7 @@ def test_every_keep_rule_and_type_and_flag_has_its_words():
     assert list(pp.words_for("type")) == [kind.name for kind in run_features.TYPES]
     source = Path(elevation.__file__).read_text(encoding="utf-8")
     assert all(f'"{flag}"' in source for flag in pp.words_for("flag"))
+    assert {"path_straight", "path_wide", "few_pixels"} <= set(pp.words_for("flag"))        # those of run areas only
 
 
 def test_merge_page_shows_before_and_after_and_near_misses():
