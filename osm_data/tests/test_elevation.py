@@ -799,3 +799,24 @@ def test_path_does_not_start_at_a_cell_whose_centre_is_outside():
     fork = shapely.box(0, 0, 400, 100).difference(shapely.box(300, 42, 400, 58))
     start = el.area_path(*surface_of(fork, lambda x, y: 0.3 * x))[0].coords[0]
     assert shapely.contains_xy(fork, *start) and start[0] > 355
+
+
+def test_path_does_not_cross_a_gap_in_the_heights():
+    # The gradient is known everywhere, so only the missing heights can stop the path.
+    poly = shapely.box(0, 0, 400, 100)
+    surface = surface_of(poly, lambda x, y: 0.3 * x)[0]
+    x = surface.x0 + surface.step * np.arange(surface.z.shape[1])
+    surface = surface._replace(z=np.where((x > 200) & (x < 215), np.nan, surface.z))
+    assert not el.downhill_path(surface, poly, (377.5, 52.5), 12.0)[1]
+
+
+@pytest.mark.parametrize("known, first", [(lambda x: x < 205, 195), (lambda x: x > 195, 205)])
+def test_path_follows_the_outline_to_the_side_with_a_height(known, first):
+    # A track across a steep slope: the first step leads out of it, and beside the start one side has no height.
+    track = shapely.box(0, 0, 400, 12)
+    surface = surface_of(track, lambda x, y: 0.7 * y)[0]
+    x = surface.x0 + surface.step * np.arange(surface.z.shape[1])
+    surface = surface._replace(z=np.where(known(x), surface.z, np.nan))
+    points, _, _ = el.downhill_path(surface, track, (200.0, 0.0), -10.0)
+    assert tuple(points[1]) == pytest.approx((first, 0))
+    assert all(np.isfinite(surface.at(*p)[0]) for p in points)

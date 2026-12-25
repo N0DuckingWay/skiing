@@ -909,7 +909,16 @@ class Surface(NamedTuple):
         return map_coordinates(grid, [row, col], order=1, mode="nearest", prefilter=False)
 
     def at(self, x: float, y: float) -> tuple[float, float, float]:
-        """Height and gradient (z, gx, gy) at one point, NaN where a height beside it is missing."""
+        """Height and gradient at one point, bilinear between the four cells around it.
+
+        Args:
+            x, y: Coordinates of the point.
+
+        Returns:
+            (z, gx, gy): the height in metres and the gradient as in the grids of this
+            surface, uphill to the east and to the north. Each is NaN where one of the
+            cells around the point has no value for it.
+        """
         return tuple(float(self.read(grid, [x], [y])[0]) for grid in (self.z, self.gx, self.gy))
 
 
@@ -930,6 +939,24 @@ def nearest_ring(poly: shapely.Geometry, x: float, y: float) -> tuple[shapely.Li
     distances = shapely.distance(rings, point)
     ring = rings[distances.argmin()]
     return ring, ring.project(point), float(distances.min())
+
+
+def lowest_point(surface: Surface, points) -> tuple[int, float] | None:
+    """The lowest of the points a path has reached.
+
+    Args:
+        surface: The ground.
+        points: The points of the path, one (x, y) each.
+
+    Returns:
+        (k, z): the number of the lowest point, the first one if several are equally low,
+        and its height in metres. None when no point has a height.
+    """
+    z = surface.read(surface.z, *np.transpose(points))
+    if not np.isfinite(z).any():
+        return None
+    k = int(np.nanargmin(z))
+    return k, float(z[k])
 
 
 def outline_exit(surface: Surface, poly: shapely.Geometry, points: np.ndarray,
@@ -955,11 +982,11 @@ def outline_exit(surface: Surface, poly: shapely.Geometry, points: np.ndarray,
         one step from the outline (caught inside the area), or when neither direction leads
         to a lower point without crossing a gap in the heights.
     """
-    reached = surface.read(surface.z, *points.T)
-    if not np.isfinite(reached).any():
+    lowest = lowest_point(surface, points)
+    if lowest is None:
         return None, None
-    lowest = np.nanargmin(reached)
-    ring, foot, distance = nearest_ring(poly, *points[lowest])
+    k, lowest_z = lowest
+    ring, foot, distance = nearest_ring(poly, *points[k])
     if distance > surface.path_step:
         return None, None
     # Positions all round the ring, about every metre, counted from the foot and not from the ring's first vertex:
@@ -978,7 +1005,7 @@ def outline_exit(surface: Surface, poly: shapely.Geometry, points: np.ndarray,
         return 0.0, spots[[bottom]]
     # The path can have been lower inside than the outline is beside it. A way out that ends above the path's own
     # lowest point would lead it back into the same dip for ever.
-    bottom_z = min(z[bottom], reached[lowest])
+    bottom_z = min(z[bottom], lowest_z)
     ways = []
     for direction in (1, -1):
         order = (bottom + direction * np.arange(n)) % n
@@ -1029,8 +1056,8 @@ def downhill_path(surface: Surface, poly: shapely.Geometry, start: tuple[float, 
                 return np.array(points), False, rise
             passed.append(rise)
             # The steps to and fro in the dip are left out.
-            lowest = np.nanargmin(surface.read(surface.z, *np.transpose(points)))
-            points = points[:lowest + 1] + [tuple(p) for p in way]
+            k, _ = lowest_point(surface, points)
+            points = points[:k + 1] + [tuple(p) for p in way]
             z, gx, gy = surface.at(*points[-1])
             reference, since, ring = z, 0.0, None
             continue
@@ -1050,6 +1077,8 @@ def downhill_path(surface: Surface, poly: shapely.Geometry, start: tuple[float, 
             along, (x, y) = sides[side], spots[side]
             z, gx, gy = surface.at(x, y)
         points.append((x, y))
+        # A whole step, also where the point lies nearer: on a ring about as long as a step the path comes back to the
+        # same place, and metres really walked might never add up to PATH_PATIENCE_M.
         since += step
         if z < reference - PATH_GAIN_M:
             reference, since = z, 0.0
