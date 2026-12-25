@@ -262,7 +262,7 @@ All are free, bare-earth terrain models (DTMs, not tree-top surface models), and
   - **The straight direction** (flag `path_straight`): when the path gets stuck, all cells of the area are measured in the straight direction from the middle of the highest tenth to the middle of the lowest one. `along_*`, `cross_p90_deg` and the grades are then weighted by area (the bands are shares of the ground), `avg_grade_pct` is the mean grade of the ground in that direction, `path_length_m` is the distance between the two middles, and `ele_start`, `ele_end`, `drop_m`, `ascent_m` and `descent_m` are empty. **On a wide face the straight direction can run across the slope, and `along_*` then reads far too gentle (near 0 at worst). Use `slope_*` there.**
   - **No path at all:** an empty `path_length_m` on an area with heights means level ground (under 0.1 m between the two tenths), or a stuck area whose top and bottom have the same middle (less than one cell apart). All figures of the path are then empty, and those of the ground are there.
   - **How to read them:** `slope_*` is about all of the ground and `along_*` about one way down, so `along_over_20_pct` can be larger than `slope_over_20_pct` when the path lies in the steepest part. On a wide area (flag `path_wide`) the path is one way of many, and the ground includes parts a skier may never touch, so neither is a good measure of how hard the run is.
-  - In a trial on the real data 1,886 of the 2,133 run areas had a path (219 of them passed a rise along the outline), and 247 were measured in the straight direction.
+  - On the real data 1,886 of the 2,133 run areas have a path (219 of them pass a rise along the outline), and 247 are measured in the straight direction.
 - **Outputs** (under `out/`):
 
 | File | Contents |
@@ -348,7 +348,7 @@ brew install postgresql@18 postgis
 brew services start postgresql@18
 ```
 
-**Load or reload** after the pipeline has produced new data (about 10 minutes, 9.4 GB; both from before run areas were measured):
+**Load or reload** after the pipeline has produced new data (about 13 minutes, 11 GB):
 
 ```bash
 python osm_data/load_database.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
@@ -518,9 +518,9 @@ python osm_data/feature_ids.py --data-dir "/Users/zdhoffman/Coding Projects/Skii
 7. **Trim:** converts to GeoPackage with GDAL and keeps only features that intersect the exact 10-mile zone.
 
 ## Cost (full US + Canada)
-**Run features** (2026-12-23): `run_features.py` takes 4 min 8 s and 0.9 GB of memory for 32,909 runs in 1,113 batches, and writes `run_features.gpkg` (31 MB, 340,000 links) and review files of about 40 MB.
+**Run features** (2026-12-25): `run_features.py` takes 4 min 4 s and 0.9 GB of memory for 32,909 runs in 1,113 batches, and writes `run_features.gpkg` (31 MB, 340,000 links) and review files of about 40 MB.
 
-**Elevation and database** (2026-12-23, before run areas were measured): `elevation.py` takes 14 min 17 s and 2.3 GB of memory, and writes `ski_elevation.gpkg` (4.4 GB, most of it `way_samples`). `load_database.py` takes 9 min 52 s; the database then holds 9.4 GB.
+**Elevation and database** (2026-12-25): `elevation.py` takes 16 min 49 s and 2.6 GB of memory, and writes `ski_elevation.gpkg` (5.5 GB, most of it `way_samples`; the 5.2 million grid cells of the run areas and their paths add about 1.1 GB). `load_database.py` takes 13 min 15 s; the database then holds 11 GB.
 
 **Elevation models** (first run, 2026-11-29): `download_dem.py` took about 2 h 15 min: half an hour of catalog queries (the USGS API often answers with 504 timeouts; requests retry) and 1 h 45 min of downloads. Adding LidarBC and DOGAMI took another 23 minutes (LidarBC: 844 cells, 390 MB; DOGAMI: 371 cells, 230 MB, about 2–3 s per exportImage). It keeps 10.4 GB in 23,114 cells under `dem/`. A rerun that only re-reads the cells takes about 30 minutes.
 
