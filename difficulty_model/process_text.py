@@ -1155,12 +1155,12 @@ STEPS: tuple[Step, ...] = (
     Step(
         key="viewer", title="The 3D map of the resorts", scripts=("resort_viewer.py", "resort_shapes.py", "resort_page.py"),
         what="Draws every resort in 3D with its ground, runs, run areas and lifts, and sets the official rating of each run "
-             "that is mapped as a line beside what the candidates predict.",
+             "beside what the candidates predict.",
         why="A table cannot show why a run is as hard as it is. On its own ground and among its neighbours one sees at a "
             "glance whether a prediction makes sense, and whether a rating does.",
         reads=(("model/difficulty_model_data.csv", "the runs with their figures and ratings"),
                ("model/difficulty_dataset.json", "the record of the dataset: from which map and heights it was made, and "
-                "how many run lines it has"),
+                "how many run lines and run areas it has"),
                ("model/difficulty_cleaning.json", "the record of the cleaning: from which dataset the runs were made"),
                ("model/difficulty_dataset.csv", "that dataset; only its size and time are looked at"),
                ("model/candidates.json", "the frozen candidates, and how far their test is"),
@@ -1170,8 +1170,8 @@ STEPS: tuple[Step, ...] = (
                ("model/predictions_all_runs.csv", "the predictions for all other runs"),
                ("model/test_predictions.csv", "the predictions of the test, to check the shares of agreement"),
                ("model/metrics.json", "the record of the test: whether it was a test of these candidates"),
-               ("out/ski_nature_merged.gpkg", "the run areas, the lifts, and names of ski areas and peaks"),
-               ("out/ski_elevation.gpkg", "the lines of the runs and lifts with their heights"),
+               ("out/ski_nature_merged.gpkg", "the outlines of the run areas, the lifts, and names of ski areas and peaks"),
+               ("out/ski_elevation.gpkg", "the lines of the runs and lifts and the ways down the run areas, with their heights"),
                ("out/features_near_runs.gpkg", "the outlines of the states and provinces"),
                ("dem/dem_index.gpkg", "the elevation models, for the ground")),
         writes=(("model/difficulty_model_resorts.html", "the page"),
@@ -1188,7 +1188,7 @@ STEPS: tuple[Step, ...] = (
                   Setting("RANGE_QUANTILES", "resort_viewer"), Setting("TRUST_EDGES", "resort_viewer")),
         facts=(("Resorts", "entries"), ("Run lines shown", "runs"),
                ("Runs without a resort name, shown at the nearest resort", "runs_nearby"),
-               ("Runs that are mapped only as an area, shown without a prediction", "areas_shown"),
+               ("Runs that are mapped only as an area, shown as outlines", "areas_shown"),
                ("Runs that are mapped only as an area and too far from any resort to be shown", "areas_far"),
                ("Lines of runs and lifts that were left out because they have no heights", "lines_without_heights"),
                ("Size of the data files", "bytes")),
@@ -1200,11 +1200,11 @@ STEPS: tuple[Step, ...] = (
                 "anything else that gives them away. A run that was left out may not show its rating either when its group "
                 "holds test runs, also when these are all run areas, and whatever rule left it out: it may be a test run mapped "
                 "a second time.",
-                "Of a run area a file may hold only its id, its name, its place and its outline, also after the test.",
-                "As many run lines must be read as the record of the dataset counts, so that none gets lost.",
-                "Every run line that has heights must be in exactly one file, with a line that can be drawn.",
-                "The shares of agreement counted from the files must be those of the run lines in the results of the training "
-                "and of the test.",
+                "As many run lines and run areas must be read as the record of the dataset counts, so that none gets lost.",
+                "Every run line that has heights and every run area that is to be shown must be in exactly one file, with a line "
+                "that can be drawn.",
+                "The shares of agreement counted from the files must be those of the same runs in the results of the training "
+                "and of the test, for the lines and for the areas.",
                 "In every resort at least a share of {resort_viewer.MIN_GROUND} of the points of its runs must have known "
                 "ground below them. Otherwise the elevation models could not be read properly.",
                 "No two resorts may have the same name on the page, and no file may have more than {resort_viewer.MAX_FILE_MB} "
@@ -1222,12 +1222,15 @@ STEPS: tuple[Step, ...] = (
              "{resort_shapes.PEAK_REACH_M} m, or else after its position."),
             ("Runs that are only areas", "Some runs are mapped as an area without a line. An area counts as such when it has "
              "less than {resort_shapes.AREA_LINE_M} m of run line inside. It is drawn at the resort of the nearest run within "
-             "{resort_shapes.JOIN_REACH_M} m, as an outline with a name. The models rate run areas too, but this page shows "
-             "ratings and predictions of lines only."),
-            ("What is counted", "Only runs mapped as lines count for the shares of agreement, for the usual range of each figure "
-             "and for how often predictions as sure as the one shown were right. The dashboard counts run areas too, so its "
-             "shares differ. The rank of a run in its group and the size of that group come from the dataset, and they count "
-             "lines and areas."),
+             "{resort_shapes.JOIN_REACH_M} m, as an outline, with its rating and the predictions like a line. Its height profile "
+             "is that of one way down it. An area on which no way down was found has none. An area with more run line "
+             "inside is not drawn, because that line stands for it, and neither is one that is farther from every run."),
+            ("What is counted", "Lines and areas are never counted together. That holds for the shares of agreement, for the "
+             "usual range of each figure and for how often predictions as sure as the one shown were right. For the areas the "
+             "last two come from the development areas that share no ground with a run line, because nearly all areas shown are "
+             "of that kind and the models do worse on them. The dashboard counts all lines and areas together, so its "
+             "shares differ. The rank of a run in its group and the size of that group come from the dataset, and they count lines and "
+             "areas."),
             ("What is simplified", "The lines have far more points than a picture needs. Each is thinned out twice: as seen "
              "from above, where it may move by {resort_shapes.OUTLINE_M} m, and as a height profile, where it may move by "
              "{resort_shapes.PROFILE_M} m. A point stays if one of the two needs it. Between the points that are left the "
@@ -1286,8 +1289,8 @@ STEPS: tuple[Step, ...] = (
             ("Development runs and test runs", "The dashboard shows these shares for development runs too, from predictions by "
              "models that did not see them. They are slightly too good, and they are never added to those of the test."),
             ("Lines and areas", "The models learn from runs mapped as lines and from runs mapped as areas, and the shares here "
-             "and on the dashboard count both. The 3D map counts the runs mapped as lines only, so its shares differ from "
-             "these."),
+             "and on the dashboard count both. The 3D map counts lines and areas apart and leaves out the areas that a line "
+             "stands for, so its shares differ from these."),
             ("One place for every measure", "All measures are worked out in `model_metrics.py`, from the training to the "
              "pages, so that a name means the same everywhere. The dashboard reads saved files only. It fits and scores "
              "nothing."),
@@ -1308,7 +1311,7 @@ STEPS: tuple[Step, ...] = (
             ("Run areas", "Run areas are rated too, by the same models as run lines. Their figures describe their ground and one "
              "way down, which need not be the way they are skied, and where no way down was found the figures about it are "
              "missing. A run that is mapped and rated both ways counts twice, in the training and in the results. The 3D page "
-             "shows ratings and predictions of lines only."),
+             "shows such a run once, as its line."),
             ("Runs that get no prediction", "Those that the cleaning dropped: runs without heights for all or part of their "
              "length or with too few measured points, out of use, with heights from different zero levels, too steep to be "
              "true, drawn twice as a line, or with a rating that nobody knows, and run areas on level ground, which have no way "
@@ -1729,6 +1732,8 @@ WORDS: dict[str, str] = {
     "col_along": "Along the run",
     "col_direction": "Direction",
     "col_runs": "Runs",
+    "col_run_lines": "Run lines",
+    "col_run_areas": "Run areas shown",
     "col_share": "Share",
     "col_km": "Length, in km",
     "col_type": "Type",
@@ -1979,7 +1984,7 @@ WORDS: dict[str, str] = {
     "where:within_two": "everywhere but in the corners top right and bottom left",
     "run_kinds_title": "The kinds of run",
     "run_kinds_note": "What the page says about each run, so that a reader knows what a comparison with its rating is worth. The "
-                      "row `area` counts the runs that are mapped only as an area, all other rows count run lines.",
+                      "areas are the runs that are mapped only as an area.",
     "kind_dropped": "Left out of the modeling. The page names the rule of the cleaning that dropped the run.",
     "warnings_title": "What the page warns about",
     "warnings_note": "These notes stand beside a run to which they apply.",
@@ -2275,10 +2280,10 @@ CHECKED: dict[str, str] = {
     "train_models.py": "82d705f3b448680a85fab832b2247ed3",
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
     "evaluate_models.py": "f5a756bc172c676d5620fd89c65b1b93",
-    "model_dashboard.py": "cc0c89fe1261d2c366b4c0915ba87fe7",
-    "resort_viewer.py": "ed1ead88a9c3d5d71101ece7b83179ee",
-    "resort_shapes.py": "5ba335c505cbe9fbc088edc0c5a78f22",
-    "resort_page.py": "03095538c0dffcca54cc8057cb123525",
+    "model_dashboard.py": "e72f440c7372605b870101b1970e429e",
+    "resort_viewer.py": "decb7f182c1d36061bc5c138fbd9bc7c",
+    "resort_shapes.py": "ec69d2646497fb2d8b8ee4dc57cfb563",
+    "resort_page.py": "ad0cd4562c46d52b0107a775a80db316",
     "model_config.py": "9dc7fe20fbe500f26959c2c7deb8cc34",
-    "process_pages.py": "84ff02548c737e5b4a597a0733f54295",
+    "process_pages.py": "0e816dc5863203115a1b13bce3be9de6",
 }
