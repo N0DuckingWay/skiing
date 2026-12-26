@@ -21,7 +21,7 @@ SCENE = {  # colours of the 3D view, the same in the light and the dark theme
     "lit": "#f0eee9",           # ground that faces the light; black runs stay readable on both
     "ink": "#191919",           # text, the scale bar and the dark edge of the chosen run
     "mark": "#ffd400",          # around the chosen run; it needs the dark edge, as it is hardly darker than the ground
-    "lift": "#3d5a73", "area": "#5c5953",       # lifts, and the outlines of runs that are mapped only as areas
+    "lift": "#3d5a73", "area": "#5c5953",       # lifts, and the sign for an outline in the legend
     "faint": "#a39f96"}         # runs that a filter took out
 
 LOGIC_JS = r"""
@@ -43,8 +43,8 @@ const CHOICES = { model: [1, 2, 3], mode: ["diff", "official", "model"], only: [
 const CLASS_GROUPS = ["c0", "c1", "c2", "c3", "none"];
 const GROUPS = { diff: ["easier2", "easier1", "same", "harder1", "harder2", "none"],
   official: CLASS_GROUPS, model: CLASS_GROUPS };          // the colour groups of each mode, in the order of the legend
-const NO_CLASS = { unrated: "no rating", freeride: "freeride", held_back: "rating held back", dropped: "left out",
-  area: "mapped as an area" };                  // kind of run -> what its label says instead of a class
+const NO_CLASS = { unrated: "no rating", freeride: "freeride", held_back: "rating held back",
+  dropped: "left out" };                        // kind of run -> what its label says instead of a class
 const FEW_FOR_SHARE = 8, FEW_FOR_RESORT = 20;   // with fewer runs there is no share in percent, and no judgement of a resort
 const ONE_WAY = 0.3;                            // an average difference beyond this many classes is worth a sentence
 const COARSE_M = 30;                            // spacing of heights that hides most of what makes a run steep
@@ -52,6 +52,9 @@ const EXTRAPOLATED = ["unrated", "freeride"];   // kinds with a prediction but w
 const RANKS = { slope_p90_grp_rank: "Steepest tenth", steepest_100m_grp_rank: "Steepest 100 m" };      // ranks beside other runs
 const MAX_RATIO = 5, LINE_POINTS = 500;         // of the height profile: how much larger heights are at most; points of its line
 const OSM = "https://www.openstreetmap.org";
+const EVIDENCE = { dev: "development", test: "test", dev_area: "development (areas)", test_area: "test (areas)" };
+                                                // what a comparison is worth, lines and areas apart; never added up
+const COUNTED = { ...EVIDENCE, other: "without a comparison", other_area: "without a comparison (areas)" };
 
 // ---------- one resort
 
@@ -60,8 +63,8 @@ function toMetres(file, kinds) {                // x and y from the south-west c
   return { key: file.key, step: file.terrain.step,
     z: file.terrain.z.map(row => row.map(value => value === null ? null : file.base + value / 10)),
     runs: file.runs.map(run => ({ ...run, evidence: kinds[run.kind].evidence, l: run.l.map(metres) })),
-    areas: file.areas.map(area => ({ ...area, kind: "area", evidence: "", y: null, c: null, p: null, f: null,
-      l: area.l.map(metres) })),
+    areas: file.areas.map(run => ({ ...run, area: true, evidence: kinds[run.kind].evidence && `${kinds[run.kind].evidence}_area`,
+      l: run.l.map(metres), path: run.path.map(metres) })),     // l: its outline, path: the way down it, empty without one
     lifts: file.lifts.map(lift => ({ ...lift, l: metres(lift.l) })) };
 }
 
@@ -153,7 +156,7 @@ function difference(run, m) {
 }
 
 function groupOf(run, mode, m) {
-  if (run.kind === "dropped" || run.kind === "area") return "none";
+  if (run.kind === "dropped") return "none";
   if (mode === "diff") {
     const by = difference(run, m);
     return by === null ? "none" : by === 0 ? "same" : (by > 0 ? "harder" : "easier") + Math.min(Math.abs(by), 2);
@@ -168,20 +171,20 @@ function isKept(run, only, cls, m) {
 }
 
 function evidenceCounts(runs) {
-  const counts = { dev: 0, test: 0, other: 0 };
-  for (const run of runs) counts[run.evidence || "other"] += 1;
+  const counts = Object.fromEntries(Object.keys(COUNTED).map(which => [which, 0]));
+  for (const run of runs) counts[run.evidence || (run.area ? "other_area" : "other")] += 1;
   return counts;
 }
 
 const legendCounts = (runs, mode, m) => Object.fromEntries(
   GROUPS[mode].map(group => [group, evidenceCounts(runs.filter(run => groupOf(run, mode, m) === group))]));
 const thousands = number => String(Math.round(number)).replace(/\B(?=(\d{3})+$)/g, ",");
-const howMany = n => n === 1 ? "1 run" : `${thousands(n)} runs`;
-const countWords = counts => [["dev", "development"], ["test", "test"], ["other", "without a comparison"]]
+const howMany = (n, one = "run") => n === 1 ? `1 ${one}` : `${thousands(n)} ${one}s`;
+const countWords = counts => Object.entries(COUNTED)
   .filter(([evidence]) => counts[evidence])
   .map(([evidence, words]) => `${thousands(counts[evidence])} ${words}`).join(", ") || "no runs";
 
-// ---------- how often a model gives the official rating. evidence: "dev" or "test"; the two are never added up
+// ---------- how often a model gives the official rating. evidence: a key of EVIDENCE; two of them are never added up
 
 const compared = (runs, m, evidence) => runs.filter(run => run.evidence === evidence && difference(run, m) !== null);
 
@@ -272,7 +275,7 @@ function kindText(run, kinds, drops) {          // what the prediction for a run
 }
 
 function verdict(run, classes, m) {             // the official rating beside that of the model; "" where neither is shown
-  if (run.kind === "held_back" || run.kind === "area") return "";
+  if (run.kind === "held_back") return "";
   const mapped = run.y !== null && run.raw && run.raw.trim().toLowerCase() !== classes[run.y] ? ` (mapped as ${run.raw})` : "";
   const official = run.y !== null ? capital(classes[run.y]) + mapped : run.raw || (run.kind === "unrated" ? "none"
     : run.twin ? "not shown, because a run or run area in or around this resort is held back for the final test, and "
@@ -294,14 +297,28 @@ function betweenModels(run, classes) {          // whether the three candidates 
     + (times.length === 2 ? `two say ${times[0][1]}, one says ${times[1][1]}.` : "each gives another rating.");
 }
 
+const isStraight = run => run.w.includes("path_straight");      // an area without a way down, measured in one direction
+
+function areaNote(run) {                        // what the figures of a run area are about
+  const along = isStraight(run) ? "The length and what is measured along the run are about the straight direction from its top "
+    + "to its bottom." : "The length, the steepest 100 m and what is measured along the run are about one way down it, which "
+    + "need not be the way it is skied.";
+  return "Mapped only as an area, so it is drawn as an outline. The steepest tenth and the shares of the ground slope, the "
+    + `vertical and the surroundings are about the whole area. ${along}`;
+}
+
+const mappedAs = run => run.area ? "area" : "line";     // the key of what the index says about lines and areas apart
+
 function trustText(trust, m, run) {             // how often development runs as sure as this one got their official rating
   if (!run.p) return "";
   if (EXTRAPOLATED.includes(run.kind)) return "This prediction cannot be checked: the run has no rating on the scale, and such "
     + "runs may differ from the rated ones the models learned from.";
-  const sure = Math.max(...run.p[m]) / 1000, { n, same } = trust[m].filter(band => band.from <= sure).pop() || trust[m][0];
+  const sure = Math.max(...run.p[m]) / 1000, bands = trust[mappedAs(run)][m];
+  const { n, same } = bands.filter(band => band.from <= sure).pop() || bands[0];
   if (!n) return "";
   const share = n < FEW_FOR_SHARE ? `${same}` : `${Math.round(100 * same / n)}%`;
-  return `On development runs mapped as lines, predictions this sure matched the official rating in ${share} of ${howMany(n)}.`;
+  return `On development runs mapped ${run.area ? "only as areas" : "as lines"}, predictions this sure matched the official `
+    + `rating in ${share} of ${howMany(n)}.`;
 }
 
 const warningTexts = (run, warnings) => run.w.map(code => warnings[code]
@@ -317,8 +334,8 @@ function figureText(value, { column, unit, digits }) {
 }
 
 // The figures of a run: {column, label, value, strip, usual}. usual: the middle 80% of the development runs of each class that
-// are mapped as lines, as text. strip: the same as {from, to} in percent of the width, and `at`, the place of this run. Both are
-// null if there are none.
+// are mapped like this one, as text. strip: the same as {from, to} in percent of the width, and `at`, the place of this run.
+// Both are null if there are none. ranges: the part of INDEX.ranges for lines or for areas.
 function figureRows(run, figures, ranges) {
   const around = figureOf(run, "grp_n_runs", figures);
   return figures.filter(({ column }) => column !== "grp_n_runs").map(figure => {        // that number is in the ranks
@@ -327,6 +344,7 @@ function figureRows(run, figures, ranges) {
     const value = isRank ? Math.max(0, own - 1 / around) : own;
     const row = { column, value: figureText(value, figure), strip: null, usual: null };
     row.label = figure.label.replace(" (1 = yes)", "");
+    if (run.area && column === "length_m") row.label = `Length of the ${isStraight(run) ? "straight line" : "way"} down`;
     if (isRank) {
       row.value = `${Math.round(100 * value)}%`;
       row.label = `${RANKS[column]}: steeper than ${row.value} of the ${howMany(around)} and run areas in and around `
@@ -346,40 +364,48 @@ function figureRows(run, figures, ranges) {
 
 // ---------- what to know about a resort before judging the model by it: a list of {text, banner}
 
-function notesOf(entry, runs, areas, figures) {
-  const number = (...kinds) => runs.filter(run => kinds.includes(run.kind)).length, notes = [];
+function notesOf(entry, ways, figures) {         // ways: lines and areas, which are counted apart
+  const runs = ways.filter(way => !way.area), areas = ways.filter(way => way.area), notes = [];
   const add = (text, banner = false) => notes.push({ text, banner });
-  const count = (n, one, many) => { if (n) add(`${howMany(n)} ${n === 1 ? one : many}`); };
-  const held = number("held_back"), tested = number("test_out", "test_in")      // or held back at a resort that no model saw
-    + runs.filter(run => run.kind === "held_back" && !run.seen).length;
-  if (tested) add(`${howMany(tested)} here ${tested === 1 ? "belongs" : "belong"} to the final test. `
+  const count = (which, one, many) => { for (const [own, name] of [[runs, "run"], [areas, "run area"]]) {
+    const n = own.filter(which).length;
+    if (n) add(`${howMany(n, name)} ${n === 1 ? one : many}`); } };
+  const isKind = kind => way => way.kind === kind;
+  const isTested = way => ["test_out", "test_in"].includes(way.kind) || way.kind === "held_back" && !way.seen;
+  const tested = [howMany(runs.filter(isTested).length), howMany(areas.filter(isTested).length, "run area")]
+    .filter(words => !words.startsWith("0 "));  // or held back at a resort that no model saw
+  const isOne = tested.length === 1 && tested[0].startsWith("1 ");
+  if (tested.length) add(`${tested.join(" and ")} here ${isOne ? "belongs" : "belong"} to the final test. `
     + "Look, but do not tune the model from what you see here.", true);
   if (2 * runs.filter(run => figureOf(run, "dem_res_m", figures) >= COARSE_M).length > runs.length)
     add(`Most runs here rest at least partly on heights that are ${COARSE_M} m apart: short steep pitches are missing.`, true);
   add("Where the ground is cut away, no heights were fetched; it is not flat.");
-  count(held, "is kept for the final test: its rating and predictions are held back.",
+  count(isKind("held_back"), "is kept for the final test: its rating and predictions are held back.",
     "are kept for the final test: their ratings and predictions are held back.");
   if (entry.others.length) add("The model compares a run with all runs and run areas of these resorts together: "
     + `${["this resort", ...entry.others].join("; ")}.`);
   if (!entry.named) add("No resort name in OpenStreetMap; called after "
     + `${entry.label.startsWith("Runs near") ? "its position" : "a mapped place nearby"}.`);
-  count(number("unrated"), "has no official rating.", "have no official rating.");
-  count(number("freeride"), "is mapped as freeride, which is not a step on the scale.",
+  count(isKind("unrated"), "has no official rating.", "have no official rating.");
+  count(isKind("freeride"), "is mapped as freeride, which is not a step on the scale.",
     "are mapped as freeride, which is not a step on the scale.");
-  count(number("dropped"), "is left out of the modeling; choose it to see why.",
+  count(isKind("dropped"), "is left out of the modeling; choose it to see why.",
     "are left out of the modeling; choose one to see why.");
-  const only = "The models rate run areas too, but this page shows ratings and predictions of lines only.";
-  count(areas.length, `is mapped only as an area. ${only}`, `are mapped only as areas. ${only}`);
-  count(entry.nearby, "has no resort name in OpenStreetMap and is shown here because this is the nearest resort.",
+  if (areas.length) add(`${howMany(areas.length)} ${areas.length === 1
+    ? "is mapped only as an area. It is drawn as an outline and counted apart from the lines."
+    : "are mapped only as areas. They are drawn as outlines and counted apart from the lines."}`);
+  count(way => way.w.includes("nearby"),
+    "has no resort name in OpenStreetMap and is shown here because this is the nearest resort.",
     "have no resort name in OpenStreetMap and are shown here because this is the nearest resort.");
   return notes;
 }
 
-// ---------- the height profile: per part of the run its stretches {from, to, z0, z1, degrees}. The parts follow each other.
+// ---------- the height profile: per part of the run, or of the way down an area, its stretches {from, to, z0, z1, degrees}. The
+// parts follow each other.
 
 function profileOf(run) {                       // from, to: metres along the run; degrees: how steep it goes down (below 0: up)
   let along = 0;
-  return run.l.map(part => {
+  return (run.area ? run.path : run.l).map(part => {
     const stretches = [];
     for (let i = 3; i < part.length; i += 3) {
       const far = Math.hypot(part[i] - part[i - 3], part[i + 1] - part[i - 2]), z0 = part[i - 1], z1 = part[i + 2];
@@ -592,6 +618,7 @@ function runLabels(runs, figures, classes) {     // a run is found by its name a
       if (length !== null) parts.push(`${thousands(length)} m`);
       if (top !== null) parts.push(`top ${thousands(top)} m`);
     }
+    if (run.area) parts.push("area");
     return { key: run.k, words: `${parts[0]} ${run.k}`,
       label: `${[...parts, NO_CLASS[run.kind] || classes[run.y]].join(", ")} [${run.k}]` };
   });
@@ -611,9 +638,8 @@ function openingResort(entries) {               // the named one with the most d
 }
 
 function aboutRun(run, classes, m, model) {     // the lines beside the pointer; model: the name of the candidate
-  const lines = [run.n || "Unnamed"];
+  const lines = [run.n || "Unnamed", ...(run.area ? ["Mapped as an area"] : [])];
   if (run.kind === "dropped") return [...lines, "Left out of the modeling"];
-  if (run.kind === "area") return [...lines, "Mapped as an area: rating and prediction are not shown"];
   const official = { held_back: "held back", unrated: "none", freeride: "freeride" }[run.kind] || classes[run.y];
   return [...lines, `Official rating: ${official}`, ...(run.c ? [`${model}: ${classes[run.c[m]]}`] : [])];
 }
@@ -661,7 +687,7 @@ let wanted = null;                              // what was asked for last; diff
 let ticket = 0;                                 // number of the last request; an answer to an earlier one is dropped
 let moves = 0;                                  // how often the page itself moved the camera
 let handled = null;                             // the address that was dealt with last
-let evidence = "dev";                           // the runs that the tiles, the table and the list are about: "dev" or "test"
+let evidence = "dev";                           // the runs that the tiles, the table and the list are about: a key of EVIDENCE
 let sorting = null;                             // how the list is sorted, for sorted()
 let listed = { what: "", keys: [], tags: new Map() };   // the list on the page: what it is of, and its rows by key
 
@@ -712,21 +738,21 @@ function loadFile(key) {                        // the raw file of a resort; a p
 function prepare(entry, file) {                 // everything about a resort that no choice changes
   const resort = toMetres(file, INDEX.kinds), ways = [...resort.runs, ...resort.areas];
   const nodes = count => Array.from({ length: count }, (_, i) => i * resort.step), ranges = axisRanges(resort);
-  return { ...resort, entry, ranges, ways: new Map(ways.map(way => [way.k, way])),
+  return { ...resort, entry, ranges, all: ways, ways: new Map(ways.map(way => [way.k, way])),
     lines: new Map(ways.map(way => [way.k, drape(resort, way.l)])),
+    paths: new Map(resort.areas.map(way => [way.k, drape(resort, way.path)])),
     items: inOrder(runLabels(ways, INDEX.figures, INDEX.classes)),
     fixed: {                                    // traces that are always the same
       ground: { type: "surface", name: "Ground", x: nodes(resort.z[0].length), y: nodes(resort.z.length), z: resort.z,
         surfacecolor: shade(resort.z, resort.step), cmin: DARKEST, cmax: 1, colorscale: [[0, SCENE.shade], [1, SCENE.lit]],
         showscale: false, hoverinfo: "skip", lighting: { ambient: 1, diffuse: 0, specular: 0, fresnel: 0 },
         contours: everyAxis(() => ({ highlight: false })) },
-      areas: lineTrace("Runs mapped as areas", joined(resort.areas.map(area => drape(resort, area.l))), AREA_LINE),
       lifts: lineTrace("Lifts", joined(resort.lifts.map(lift => drape(resort, [lift.l]))), LIFT_LINE) } };
 }
 
 // ---------- the drawing
 
-const AREA_LINE = { color: SCENE.area, width: 1.5, dash: "solid" }, LIFT_LINE = { color: SCENE.lift, width: 3, dash: "dash" };
+const AREA_LINE = { color: SCENE.area, width: 3.5, dash: "solid" }, LIFT_LINE = { color: SCENE.lift, width: 3, dash: "dash" };
 const FAINT_LINE = { color: SCENE.faint, width: 1, dash: "solid" }, BAR_LINE = { color: SCENE.ink, width: 6, dash: "solid" };
 
 function lineOf(group) {                        // colour, width and dash of the runs of one group
@@ -743,12 +769,21 @@ function lineTrace(name, line, style) {
 const candidate = () => state.model - 1;
 const groupName = group => group === "none" ? NO_GROUP[state.mode]
   : NAMES[group] || INDEX.classes[CLASS_GROUPS.indexOf(group)];
-const keptRuns = keep => view.runs.filter(run => isKept(run, state.only, state.cls, candidate()) === keep);
+const kept = (ways, keep) => ways.filter(way => isKept(way, state.only, state.cls, candidate()) === keep);
+const colorOf = way => lineOf(groupOf(way, state.mode, candidate())).color;
+
+function areaTrace(ways) {                      // outlines in the colours of the lines, but all of one width: one trace for all
+  const lines = ways.map(way => view.lines.get(way.k));
+  return lineTrace("Runs mapped as areas", joined(lines),
+    { ...AREA_LINE, color: ways.flatMap((way, i) => lines[i].x.map(() => colorOf(way))) });      // a colour per vertex
+}
 
 function chosenTraces() {                       // the chosen run in its own colour, on yellow, with a dark edge
   if (state.run === null) return [];
-  const way = view.ways.get(state.run), line = view.lines.get(state.run);
-  const own = way.kind === "area" ? AREA_LINE : lineOf(groupOf(way, state.mode, candidate())), width = Math.max(4, own.width);
+  const way = view.ways.get(state.run), outline = view.lines.get(state.run);
+  const line = way.area ? joined([outline, view.paths.get(way.k)]) : outline;   // of an area also the way down it
+  const own = way.area ? { ...AREA_LINE, color: colorOf(way) } : lineOf(groupOf(way, state.mode, candidate()));
+  const width = Math.max(4, own.width);
   const styles = { "Chosen run: edge": { color: SCENE.ink, width: width + 10 },
     "Chosen run: mark": { color: SCENE.mark, width: width + 6 }, "Chosen run": { ...own, width } };
   return Object.entries(styles).map(([name, style], i) => lineTrace(name, raised(line, i + 1), style));
@@ -763,12 +798,13 @@ function scaleBar() {                           // on the south edge of the grou
 }
 
 function draw(camera) {                         // a promise that fails when plotly does
-  const { fixed, ranges, lines } = view, runs = keptRuns(true), hidden = keptRuns(false), bar = scaleBar();
+  const { fixed, ranges, lines } = view, runs = kept(view.runs, true), areas = kept(view.areas, true);
+  const hidden = kept(view.all, false), bar = scaleBar();
   const own = way => [way.k, lines.get(way.k)], line = way => lines.get(way.k);
-  view.sets = [runs.map(own), [...hidden, ...view.areas].map(own)];             // what can be picked: a kept run comes first
+  view.sets = [runs, areas, hidden].map(ways => ways.map(own));         // what can be picked: a line comes before an outline
   const groups = GROUPS[state.mode].map(group => [group, runs.filter(run => groupOf(run, state.mode, candidate()) === group)])
     .filter(([, members]) => members.length);
-  const traces = [fixed.ground, ...(view.areas.length ? [fixed.areas] : []), ...(view.lifts.length ? [fixed.lifts] : []),
+  const traces = [fixed.ground, ...(areas.length ? [areaTrace(areas)] : []), ...(view.lifts.length ? [fixed.lifts] : []),
     ...(hidden.length ? [lineTrace("Filtered out", joined(hidden.map(line)), FAINT_LINE)] : []),
     ...groups.map(([group, members]) => lineTrace(groupName(group), joined(members.map(line)), lineOf(group))),
     ...chosenTraces(), bar.trace];              // never more than 14
@@ -788,7 +824,8 @@ function draw(camera) {                         // a promise that fails when plo
 }
 
 function fillLegend() {                         // under the view, on the colour of the ground
-  const items = [], counts = legendCounts(keptRuns(true), state.mode, candidate()), hidden = keptRuns(false);
+  const shown = kept(view.all, true), hidden = kept(view.all, false), outlines = kept(view.areas, true);
+  const items = [], counts = legendCounts(shown, state.mode, candidate());
   const add = (style, sign, name, count) => {
     const item = make("span", "", "item"), swatch = make("span", "", "swatch");
     const dash = { dash: "dashed", dot: "dotted" }[style.dash] || "solid";
@@ -800,7 +837,8 @@ function fillLegend() {                         // under the view, on the colour
     add(lineOf(group), sign, groupName(group), countWords(counts[group])); }
   if (hidden.length) add(FAINT_LINE, "", "Filtered out", countWords(evidenceCounts(hidden)));
   if (view.lifts.length) add(LIFT_LINE, "", "Lifts", thousands(view.lifts.length));
-  if (view.areas.length) add(AREA_LINE, "", "Runs mapped as areas", thousands(view.areas.length));
+  if (outlines.length)
+    add(AREA_LINE, "", "Outlines: runs mapped only as areas, in the colours above", thousands(outlines.length));
   const title = INDEX.models[candidate()].title;
   const heading = { diff: `${title} beside the official rating`, official: "Official rating", model: `Rating by ${title}` };
   byId("legend").replaceChildren(make("strong", heading[state.mode]), ...items);
@@ -821,11 +859,12 @@ function fill() {                               // sets every control to what is
 // ---------- the panel of the chosen run
 
 function fillPanel() {
-  const run = state.run === null ? null : view.ways.get(state.run), rated = run && run.kind !== "area";
+  const run = state.run === null ? null : view.ways.get(state.run);
   const parts = !run ? [make("h2", "No run is chosen"), make("p", `${HINT} ${KEYS}`, "small")]
-    : [make("h2", run.n || "Unnamed run"), linkLine(run), kindLine(run), ...(rated ? [...ratings(run), ...looks(run)] : [])];
+    : [make("h2", run.n || "Unnamed run"), linkLine(run), kindLine(run),
+      ...(run.area ? [make("p", areaNote(run), "small")] : []), ...ratings(run), ...looks(run)];
   byId("panel-run").replaceChildren(...parts);
-  byId("panel-warnings").replaceChildren(...(rated ? warningTexts(run, INDEX.warnings) : [])
+  byId("panel-warnings").replaceChildren(...(run ? warningTexts(run, INDEX.warnings) : [])
     .map(text => make("p", `\u26A0 ${text}`, "warn")));
   fillProfile();
 }
@@ -864,11 +903,12 @@ function ratings(run) {                         // the verdict, and what each ca
 }
 
 function looks(run) {                           // the figures, each beside what is usual for the runs of every class
-  const table = make("table", "", "figures"), rows = figureRows(run, INDEX.figures, INDEX.ranges);
+  const table = make("table", "", "figures"), rows = figureRows(run, INDEX.figures, INDEX.ranges[mappedAs(run)]);
   table.append(tableRow(["Figure", "This run", "Usual"], "th"), ...rows.map(({ label, value, strip, usual }) =>
     tableRow([label, value, strip ? stripOf(strip, usual) : ""])));
   return [make("h3", "What this run looks like"), table, make("p", "Usual: the middle 80% of the development runs of each class "
-    + `that are mapped as lines, from top to bottom ${INDEX.classes.join(", ")}. The upright line is this run.`, "small")];
+    + `that are mapped ${run.area ? "only as areas" : "as lines"}, from top to bottom ${INDEX.classes.join(", ")}. The upright `
+    + "line is this run.", "small")];
 }
 
 function stripOf({ at, bars }, usual) {
@@ -889,7 +929,7 @@ function stripOf({ at, bars }, usual) {
 // Drawn again when the theme changes, as its colours are those of the theme, and when the window has a new size. Plotly gets
 // both sides of the picture from here: when it fits a picture into its place by itself, it forgets the height.
 async function fillProfile() {
-  const run = state.run === null ? null : view.ways.get(state.run), profile = run && run.kind !== "area" ? profileOf(run) : [];
+  const run = state.run === null ? null : view.ways.get(state.run), profile = run ? profileOf(run) : [];
   const size = profileSize(profile), box = byId("profile"), { height, margin } = PROFILE;
   byId("profile-part").hidden = !size.length;
   if (!size.length) return;
@@ -898,7 +938,8 @@ async function fillProfile() {
   const { areas, line, end, ticks } = profileShapes(profile, gap, floor), high = size.high + room;
   const across = box.clientWidth || PROFILE.width, width = across - margin.l - margin.r, plot = height - margin.t - margin.b;
   const ratio = profileRatio({ length: end, low: floor, high }, width, plot);
-  byId("profile-note").textContent = `Downhill to the right. ${scaleText(ratio)} `
+  byId("profile-note").textContent = (run.area ? "Of one way down the area, from its highest to its lowest part. " : "")
+    + `Downhill to the right. ${scaleText(ratio)} `
     + "The 3D view smooths short steep pitches; the profile shows where the run is steep. The table below is measured on the "
     + "simplified line of this picture. The shares in the table above are measured on every height sample and are what the "
     + "models use; the two can differ by several points.";
@@ -932,7 +973,7 @@ async function fillProfile() {
 // ---------- the resort: what to know about it, how often the model gives the official rating, and where it does not
 
 function fillNotes() {
-  const notes = notesOf(view.entry, view.runs, view.areas, INDEX.figures), list = make("ul", "", "small");
+  const notes = notesOf(view.entry, view.all, INDEX.figures), list = make("ul", "", "small");
   list.append(...notes.filter(note => !note.banner).map(note => make("li", note.text)));
   byId("note").replaceChildren(...notes.filter(note => note.banner).map(note => {
     const banner = make("div", "", "banner");
@@ -941,13 +982,16 @@ function fillNotes() {
 }
 
 function fillTiles() {                          // of the chosen model and one kind of evidence
-  const m = candidate(), own = counts(view.runs, m, evidence), average = averageDifference(view.runs, m, evidence);
-  const names = { dev: "Development runs", test: INDEX.quick ? "Test runs (pretend)" : "Test runs" };
+  const m = candidate(), own = counts(view.all, m, evidence), average = averageDifference(view.all, m, evidence);
+  const tests = INDEX.quick ? "Test runs (pretend)" : "Test runs";
+  const names = { dev: "Development runs mapped as lines", test: `${tests} mapped as lines`,
+    dev_area: "Development runs mapped only as areas", test_area: `${tests} mapped only as areas` };
   byId("evidence").replaceChildren(...Object.entries(names).map(([which, name]) => {
-    const { n } = counts(view.runs, m, which);
+    const { n } = counts(view.all, m, which);
     return option(which, `${name}: ${thousands(n)}`, !n); }));
   byId("evidence").value = evidence;
-  byId("tiles-title").textContent = `${INDEX.models[m].title} at ${view.entry.label}: ${names[evidence].toLowerCase()} only.`;
+  byId("tiles-title").textContent = `${INDEX.models[m].title} at ${view.entry.label}, counted here: `
+    + `${names[evidence].toLowerCase()}.`;
   const tiles = Object.entries(TILES).map(([part, name]) => [name, shareText(own[part], own.n)]);
   byId("tiles").replaceChildren(...(own.n ? [...tiles, ["Average difference", `${signed(average)} classes`]] : [])
     .map(([name, text]) => {
@@ -956,13 +1000,13 @@ function fillTiles() {                          // of the chosen model and one k
       return tile; }));
   byId("judgement").textContent = judgement(own.n, average);
   byId("cross").replaceChildren(tableRow(["Official rating", ...INDEX.classes.map(name => `Model: ${name}`)], "th"),
-    ...crossTable(view.runs, m, evidence).map((row, level) => tableRow([INDEX.classes[level], ...row.map(thousands)])));
+    ...crossTable(view.all, m, evidence).map((row, level) => tableRow([INDEX.classes[level], ...row.map(thousands)])));
 }
 
 function fillList() {                           // its rows stay when only the choice changes, so that the focus stays as well
   const m = candidate(), what = [view.key, m, evidence, sorting].join(" ");
   if (listed.what !== what) {
-    const rows = sorted(listRows(view.runs, m, evidence, INDEX.figures), sorting);
+    const rows = sorted(listRows(view.all, m, evidence, INDEX.figures), sorting);
     const steepest = INDEX.figures.find(figure => figure.column === "p90_grade_pct");
     listed = { what, keys: rows.map(row => row.key), tags: new Map(rows.map(row => {
       const tag = tableRow([row.name || "Unnamed", INDEX.classes[row.official], INDEX.classes[row.model], byWords(row.by),
@@ -1057,7 +1101,7 @@ async function show(asked, aim = "", sameStep = false) {
   const now = cameraNow(), camera = cameraFor(now, next, asked, aim);
   if (camera !== now) moves += 1;
   const another = !state || state.resort !== asked.resort || state.run !== asked.run;
-  if (next !== view) evidence = next.runs.some(run => run.evidence === "dev") ? "dev" : "test";
+  if (next !== view) evidence = Object.keys(EVIDENCE).find(which => next.all.some(run => run.evidence === which)) || "test";
   view = next; state = asked;
   saveAddress(another && !sameStep);
   fill();
@@ -1374,8 +1418,9 @@ footer { margin-top: 28px; padding-top: 12px; border-top: 1px solid var(--grid);
 <div class="scroll"><table id="cross"></table></div></details>
 <p class="small">Harder (higher) = the most probable class of the model is above the official rating; easier (lower) = below it.
  Within 1 and within 2 include the runs rated the same.</p>
-<p class="small">These shares, the table and the list below are about runs mapped as lines. The dashboard counts run areas too,
- so its shares differ from these.</p>
+<p class="small">Runs mapped as lines and runs mapped only as areas are counted apart: choose above which of them the shares, the
+ table and the list below are about. An area with a run line inside is not on this page, nor is one far from every run line. The
+ dashboard counts all lines and areas together, so its shares differ from these.</p>
 </div>
 <div class="box">
 <h2>Runs that the model rates differently</h2>

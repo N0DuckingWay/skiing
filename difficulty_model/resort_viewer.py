@@ -6,10 +6,12 @@ lies on. A browser may not read other files from a page opened from disk, but it
 file is a script of three lines that stores one JSON object (read_js reads it back). resort_shapes.py says
 what a resort is and which shape everything has; resort_page.py holds the text of the page.
 
-The page rates runs mapped as lines only. The models rate run areas too, but here a run that is mapped only
-as an area is an outline with a name. So every count, share, range and band of the page is about lines.
-Only two figures of a line come from all runs, areas included: its rank in its group and the size of the
-group (clean_dataset.py).
+A run that is mapped only as an area is shown as an outline, with its rating and the predictions like a
+line. An area with a run line inside is not shown: the line stands for it. Lines and areas are never counted
+together: every share, usual range and band is about one of the two, because the models are less often right
+about areas and the figures of an area are measured another way. For areas the ranges and bands come from
+those that share no ground with a run line (area_on_line = 0), like nearly all that are shown. Only two figures
+come from all runs, lines and areas: the rank of a run in its group and the size of the group (clean_dataset.py).
 
 This script only reads predictions that train_models.py and evaluate_models.py stored. It never fits a
 model and never predicts.
@@ -99,6 +101,7 @@ ALL_RUNS_NAME = "predictions_all_runs.csv"      # the predictions evaluate_model
 STATES_NAME = "features_near_runs.gpkg"         # the only file with the outlines of the states and provinces
 OSM_CREDIT = "Map data: OpenStreetMap contributors (ODbL)"      # first line of the credits
 RATING_COLUMNS = ("y", "y6", "difficulty_raw", "label_conflict_values", "label_conflict")   # all that tells the rating of a run
+MAPPED_AS = ("line", "area")                    # runs are counted apart by how they are mapped; the value of is_area is the place
 SECRET_FIELDS = ("y", "raw", "also", "c", "p")  # fields of a run in a file that must be empty when it is held back
 FINAL_KINDS = ("test_out", "test_in", "pretend_test", "unrated", "freeride")    # kinds of run predicted by the final models
 TEXT_FIGURES = tuple(column for column, (_, _, digits) in rs.FIGURES.items() if digits is None)     # figures that are words
@@ -326,10 +329,10 @@ def hide_ratings(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def read_runs(data_path: Path, quick: bool, opened: bool) -> pd.DataFrame:
-    """Read the runs mapped as lines, without the ratings that nobody may see yet.
+    """Read the runs, without the ratings that nobody may see yet.
 
-    Everything that depends on the other runs of a group is worked out before the run areas are left out: the test runs
-    of a group can all be areas, and so can the runs that the models learned from there.
+    Everything that depends on the other runs of a group is worked out on lines and areas together: the test runs of a
+    group can all be areas, and so can the runs that the models learned from there.
 
     Args:
         data_path: difficulty_model_data.csv.
@@ -337,19 +340,22 @@ def read_runs(data_path: Path, quick: bool, opened: bool) -> pd.DataFrame:
         opened: Whether the final test is finished (tests_open).
 
     Returns:
-        Every run line, dropped ones too, numbered from 0, with four more columns:
+        Every run line and then every run area, dropped ones too, numbered from 0, with more columns:
           kind: a key of resort_shapes.KINDS.
           twin: whether its rating is taken out because the run may repeat a held-back one (drawn_twice).
           seen: whether its group has development runs, on which the models were trained.
           near_tests: whether its group has runs of the test sets by their split. self_checks finds out with it, and without
             kind and twin, which ratings must not be in a file.
+          path_straight, path_wide: whether a run area has that flag of elevation.py (resort_shapes.AREA_FLAGS).
     """
     df = mc.read_table(data_path).copy()        # copy: a table from a wide CSV lies in pieces, and pandas warns when it grows
     df["kind"] = rs.run_kinds(df, ev.test_set_labels(df, quick), quick, opened)
     df["twin"] = drawn_twice(df, df["kind"] == "held_back")
     for column, own in (("seen", df["kind"] == "dev_unseen"), ("near_tests", df["split"].isin(list(mc.TEST_SETS)))):
         df[column] = df["group_id"].isin(df.loc[own, "group_id"])
-    return hide_ratings(df)[df["is_area"] == 0].reset_index(drop=True)
+    flags = [set((text(own) or "").split(";")) for own in df["elevation_flags"]]
+    df = hide_ratings(df).assign(**{name: [name in own for own in flags] for name in rs.AREA_FLAGS})
+    return df.sort_values("is_area", kind="stable", ignore_index=True)
 
 
 # ---------------------------------------------------------------- predictions
@@ -403,7 +409,7 @@ def usual_ranges(df: pd.DataFrame) -> dict[str, list[list[float | None]]]:
     """Say which figures are usual for each class.
 
     Args:
-        df: Development runs mapped as lines, with y and RANGE_FIGURES.
+        df: Development runs that are all mapped the same way, with y and RANGE_FIGURES.
 
     Returns:
         For each figure one pair per class: the 10th and the 90th percentile over its runs, None without runs.
@@ -418,7 +424,7 @@ def trust_bands(y: np.ndarray, proba: np.ndarray) -> list[dict]:
     """Count how often a model is right when it is about this sure.
 
     Args:
-        y: The rating of each development run that is mapped as a line.
+        y: The rating of each of the development runs, which are all mapped the same way.
         proba: The probabilities a candidate gives them.
 
     Returns:
@@ -493,15 +499,16 @@ def read_areas(merged: Path, heights: Path) -> gpd.GeoDataFrame:
         heights: ski_elevation.gpkg, which says which areas are runs.
 
     Returns:
-        osm_key, name (None for some) and the outline of each.
+        osm_key, the outline of each, and path: the way down it as a line with heights, None if there is none.
     """
+    paths = pyogrio.read_dataframe(heights, layer="area_paths", columns=["osm_key"])
     keys = pyogrio.read_dataframe(heights, layer="way_elevation", where="kind = 'run_area'", columns=["osm_key"])["osm_key"]
     areas = pyogrio.read_dataframe(merged, layer="multipolygons", where="piste_type IS NOT NULL",
-                                   columns=["osm_id", "osm_way_id", "name", "piste_name"])
-    areas = areas.assign(
-        osm_key=[osm_key("multipolygons", *ids) for ids in zip(areas["osm_id"], areas["osm_way_id"])],
-        name=[text(name) or text(piste_name) for name, piste_name in zip(areas["name"], areas["piste_name"])])
-    return areas.loc[areas["osm_key"].isin(keys), ["osm_key", "name", "geometry"]].reset_index(drop=True)
+                                   columns=["osm_id", "osm_way_id"])
+    areas = areas.assign(osm_key=[osm_key("multipolygons", *ids) for ids in zip(areas["osm_id"], areas["osm_way_id"])])
+    areas = areas.loc[areas["osm_key"].isin(keys), ["osm_key", "geometry"]].reset_index(drop=True)
+    known = {key: path for key, path in zip(paths["osm_key"], paths.geometry) if path is not None and not path.is_empty}
+    return areas.assign(path=pd.Series([known.get(key) for key in areas["osm_key"]], dtype=object))
 
 
 def read_places(merged: Path) -> pd.DataFrame:
@@ -742,7 +749,7 @@ def lay_out(runs: Iterable[shapely.Geometry], lifts: Iterable[shapely.Geometry],
 
 
 def resort_file(key: str, layout: dict, runs: list[dict], lifts: pd.DataFrame, areas: gpd.GeoDataFrame,
-                heights: Callable) -> dict:
+                about_areas: list[dict], heights: Callable) -> dict:
     """Put together the file of one resort.
 
     Args:
@@ -750,7 +757,8 @@ def resort_file(key: str, layout: dict, runs: list[dict], lifts: pd.DataFrame, a
         layout: What lay_out returned.
         runs: What run_facts says about each of its runs, in the order of layout["runs"].
         lifts: name and aerialway of its lifts by osm_key, in the order of layout["lifts"].
-        areas: Its run areas that no run line stands for.
+        areas: Its run areas that no run line stands for (read_areas).
+        about_areas: What run_facts says about each of them, in the same order.
         heights: Ground.heights.
 
     Returns:
@@ -762,7 +770,11 @@ def resort_file(key: str, layout: dict, runs: list[dict], lifts: pd.DataFrame, a
     lines = [rs.downhill_parts([rs.simplify(part, facts["k"]) for part in run])
              for facts, run in zip(runs, layout["runs"], strict=True)]
     rings = [area_rings(geom, epsg, functools.partial(heights, epsg), known) for geom in areas.geometry]
-    drawn = [*(part for run in lines for part in run), *layout["lifts"], *(ring for area in rings for ring in area)]
+    # A straight line across an area is no way down, so it gives no height profile.
+    ways = [[] if path is None or "path_straight" in facts["w"] else
+            rs.downhill_parts([rs.simplify(part, facts["k"]) for part in to_metres(path, epsg)])
+            for facts, path in zip(about_areas, areas["path"], strict=True)]
+    drawn = [*(part for way in (*lines, *rings, *ways) for part in way), *layout["lifts"]]
     base = math.floor(np.nanmin(np.concatenate([grid["z"].ravel(), *(part[:, 2] for part in drawn)])))
     corner = np.array([grid["x0"], grid["y0"], base])
 
@@ -770,14 +782,12 @@ def resort_file(key: str, layout: dict, runs: list[dict], lifts: pd.DataFrame, a
         """A line as x, y, z, x, y, z, ... from the corner."""
         return decimetres((part - corner).ravel())
 
-    middle = areas.geometry.representative_point()
     return {
         "key": key, "epsg": epsg, "x0": grid["x0"], "y0": grid["y0"], "base": base,
         "terrain": {"step": grid["step"], "z": decimetres(grid["z"] - base)},
         "runs": [facts | {"l": [flat(part) for part in run]} for facts, run in zip(runs, lines, strict=True)],
-        "areas": [{"k": area, "n": name, "at": [round(point.y, PLACE_DIGITS), round(point.x, PLACE_DIGITS)],
-                   "l": [flat(ring) for ring in own]}
-                  for area, name, point, own in zip(areas["osm_key"], areas["name"], middle, rings)],
+        "areas": [facts | {"l": [flat(ring) for ring in own], "path": [flat(part) for part in way]}
+                  for facts, own, way in zip(about_areas, rings, ways)],
         "lifts": [{"k": lift, "n": text(name), "t": kind, "l": flat(line)} for lift, name, kind, line
                   in zip(lifts.index, lifts["name"], lifts["aerialway"], layout["lifts"], strict=True)]}
 
@@ -805,10 +815,10 @@ def run_facts(df: pd.DataFrame, proba: np.ndarray, nearby: pd.Series) -> dict[st
     Args:
         df: The runs (read_runs).
         proba: Their probabilities (run_predictions).
-        nearby: Whether a run is in its resort only because that is the nearest (resort_shapes.assign_entries).
+        nearby: Whether a run is in its resort only because that is the nearest (read_scenes).
 
     Returns:
-        osm_key -> the fields of the run in its file, all but l. c and p are None for a run that some candidate has
+        osm_key -> the fields of the run in its file, all but l and path. c and p are None for a run that some candidate has
         no prediction for. seen and twin are the columns of read_runs.
     """
     predicted = np.isfinite(proba).all(axis=(0, 2))
@@ -852,7 +862,7 @@ def index_entry(row: dict, content: dict, others: list[str]) -> dict:
         others: The labels of the other resorts of its group.
 
     Returns:
-        Its entry in the list "resorts" of index.js.
+        Its entry in the list "resorts" of index.js. n, nearby, dev, test and same are about its run lines only.
     """
     runs, areas = content["runs"], content["areas"]
     own = {evidence: compared(runs, evidence) for evidence in ("dev", "test")}
@@ -872,14 +882,18 @@ def shared_facts(frozen: dict, df: pd.DataFrame, proba: np.ndarray) -> dict:
 
     Args:
         frozen: The content of candidates.json.
-        df: All run lines (read_runs), also those of resorts that are not built.
+        df: All runs (read_runs), also those of resorts that are not built.
         proba: Their probabilities (run_predictions).
 
     Returns:
         A part of index.js: candidates_md5, frozen_at, classes, models, kinds, warnings, drops, figures, ranges and
-        trust. The last two are worked out from the development runs mapped as lines only.
+        trust. The last two have an entry per way of mapping (MAPPED_AS), worked out from the development runs that are
+        mapped in this way; for areas from those that share no ground with a run line, because nearly all areas
+        shown are of that kind and the models do worse on them.
     """
-    rated = (df["kind"] == "dev_unseen").to_numpy() & np.isfinite(proba).all(axis=(0, 2))
+    dev, rated = (df["kind"] == "dev_unseen").to_numpy(), np.isfinite(proba).all(axis=(0, 2))
+    groups = {"line": dev & (df["is_area"] == 0).to_numpy(),
+              "area": dev & (df["is_area"] == 1).to_numpy() & (df["area_on_line"] == 0).to_numpy()}
     return {
         "candidates_md5": frozen["candidates_md5"], "frozen_at": frozen["frozen_at"], "classes": list(mc.CLASS_NAMES),
         "models": [{"name": f"candidate_{own['slot']}", "title": f"Candidate {own['slot']} ({own['family']})",
@@ -890,8 +904,9 @@ def shared_facts(frozen: dict, df: pd.DataFrame, proba: np.ndarray) -> dict:
         "drops": {rule: words for rule, (action, words) in clean_dataset.RULES.items() if action == "drop"},
         "figures": [{"column": column, "label": label, "unit": unit, "digits": digits}
                     for column, (label, unit, digits) in rs.FIGURES.items()],
-        "ranges": usual_ranges(df[df["kind"] == "dev_unseen"]),
-        "trust": [trust_bands(df.loc[rated, "y"].to_numpy(), own[rated]) for own in proba]}
+        "ranges": {mapped: usual_ranges(df[own]) for mapped, own in groups.items()},
+        "trust": {mapped: [trust_bands(df.loc[own & rated, "y"].to_numpy(), one[own & rated]) for one in proba]
+                  for mapped, own in groups.items()}}
 
 
 # ---------------------------------------------------------------- checks of the finished files
@@ -921,8 +936,8 @@ def file_shapes(folder: Path) -> list[dict]:
 
     Returns:
         One dict per run, run area and lift: file, what ("runs", "areas" or "lifts"), its fields as they are in the
-        file, without l, and drawn: whether it has a line without a missing coordinate. A run also has vertices and
-        on_ground (over_ground).
+        file, without l and path, and drawn: whether it has a line without a missing coordinate, for a run area with that
+        of its path if it has one. A run line also has vertices and on_ground (over_ground).
     """
     rows = []
     for path in resort_files(folder):
@@ -930,8 +945,9 @@ def file_shapes(folder: Path) -> list[dict]:
         for what in ("runs", "areas", "lifts"):
             for shape in content[what]:
                 parts = [shape.pop("l")] if what == "lifts" else shape.pop("l")
+                every = [*parts, *shape.pop("path", [])]
                 rows.append({"file": path.name, "what": what, **shape,
-                             "drawn": bool(parts) and all(part and None not in part for part in parts)})
+                             "drawn": bool(parts) and all(part and None not in part for part in every)})
                 if what == "runs":
                     rows[-1] |= over_ground(parts, content["terrain"])
     return rows
@@ -955,16 +971,16 @@ def share_counts(runs: list[dict]) -> dict[str, dict[str, np.ndarray]]:
     return counts
 
 
-def stored_counts(oof: pd.DataFrame, tested: pd.DataFrame | None, lines: set[str],
+def stored_counts(oof: pd.DataFrame, tested: pd.DataFrame | None, keys: set[str],
                   stand_ins: set[str]) -> dict[str, dict[str, np.ndarray]]:
     """Take the counts that the files must agree with from the results of the training and of the final test.
 
-    They are counted here from the stored predictions, because the counts in metrics.json include the run areas.
+    They are counted here from the stored predictions, because the counts in metrics.json are about lines and areas together.
 
     Args:
         oof: The table of oof_predictions.csv.
         tested: The table of test_predictions.csv, or None if no test runs are shown.
-        lines: osm_key of all run lines.
+        keys: osm_key of the runs to count.
         stand_ins: osm_key of the development runs that a quick run tests on.
 
     Returns:
@@ -972,18 +988,19 @@ def stored_counts(oof: pd.DataFrame, tested: pd.DataFrame | None, lines: set[str
     """
     sources, counts = {"dev": oof[~oof["osm_key"].isin(stand_ins)]} | ({} if tested is None else {"test": tested}), {}
     for name in ev.CANDIDATES:
-        own = {evidence: table[(table["model"] == name) & table["osm_key"].isin(lines)] for evidence, table in sources.items()}
+        own = {evidence: table[(table["model"] == name) & table["osm_key"].isin(keys)] for evidence, table in sources.items()}
         counts[name] = {evidence: mm.confusion(rows["y"].to_numpy(int), rows[ev.PROBA].to_numpy())
                         for evidence, rows in own.items()}
     return counts
 
 
-def share_problems(counts: dict, stored: dict) -> list[str]:
+def share_problems(counts: dict, stored: dict, mapped: str) -> list[str]:
     """Compare how often the models match the official rating in the files with what is stored elsewhere.
 
     Args:
         counts: What the files hold: candidate -> "dev" / "test" -> 4 by 4 counts, official class by predicted class.
         stored: The same from the stored results. Only what is in here is compared.
+        mapped: How the runs are mapped ("line" or "area"), for the messages.
 
     Returns:
         One message for each candidate and kind of evidence whose shares (model_metrics.match_shares) differ.
@@ -993,12 +1010,13 @@ def share_problems(counts: dict, stored: dict) -> list[str]:
         for evidence, right in by_evidence.items():
             ours, theirs = (list(mm.match_shares(np.asarray(table)).values()) for table in (counts[name][evidence], right))
             if not np.allclose(ours, theirs, equal_nan=True):
-                problems.append(f"the {evidence} shares of {name} are not those of {sources[evidence]}")
+                problems.append(f"the {evidence} shares of {name} for runs mapped as {mapped}s are not those of "
+                                f"{sources[evidence]}")
     return problems
 
 
-def lost_lines(data: Path, df: pd.DataFrame) -> list[str]:
-    """Compare the number of run lines that were read with the number that build_dataset.py wrote.
+def lost_runs(data: Path, df: pd.DataFrame) -> list[str]:
+    """Compare the numbers of run lines and run areas that were read with those that build_dataset.py wrote.
 
     All other checks compare the files with the runs that were read, so none of them notices a run that got lost before.
 
@@ -1007,25 +1025,28 @@ def lost_lines(data: Path, df: pd.DataFrame) -> list[str]:
         df: The runs (read_runs).
 
     Returns:
-        A failure message if the numbers differ or the record of the dataset has none, else an empty list.
+        A failure message for each number that differs or that the record of the dataset does not have.
     """
-    record = read_json(mc.model_dir(data) / DATASET_RECORD) or {}
-    counted = record.get("rows_by_mapped_as", {}).get("line")
-    if counted == len(df):
-        return []
-    says = "does not say how many there are" if counted is None else f"counts {counted:,}"
-    return [f"{len(df):,} run lines were read from {tm.DATA_NAME}, but {DATASET_RECORD} {says}"]
+    counted, fails = (read_json(mc.model_dir(data) / DATASET_RECORD) or {}).get("rows_by_mapped_as", {}), []
+    for is_area, mapped in enumerate(MAPPED_AS):
+        n, right = int((df["is_area"] == is_area).sum()), counted.get(mapped)
+        if n != right:
+            says = "does not say how many there are" if right is None else f"counts {right:,}"
+            fails.append(f"{n:,} run {mapped}{' was' if n == 1 else 's were'} read from {tm.DATA_NAME}, "
+                         f"but {DATASET_RECORD} {says}")
+    return fails
 
 
-def self_checks(shapes: list[dict], entries: list[dict], df: pd.DataFrame, opened: bool, full: bool,
+def self_checks(shapes: list[dict], entries: list[dict], df: pd.DataFrame, flat: Iterable[str], opened: bool, full: bool,
                 sizes: dict[str, int]) -> list[str]:
     """Check the finished files before they replace the old ones.
 
     Args:
         shapes: What file_shapes read back.
         entries: The resorts of the index.
-        df: All run lines that have heights (read_runs). Which ratings must not be in a file is worked out again from split,
-            status and near_tests, not from kind and twin.
+        df: All runs (read_runs) but the lines without heights. Which ratings must not be in a file is worked out again
+            from split, status and near_tests, not from kind and twin.
+        flat: osm_key of the run areas that the resorts of the index show (shown_areas).
         opened: Whether the final test is finished.
         full: Whether the files are those of all resorts.
         sizes: The size of each file in bytes.
@@ -1034,7 +1055,7 @@ def self_checks(shapes: list[dict], entries: list[dict], df: pd.DataFrame, opene
         Failure messages (empty if all is well).
     """
     table, fails = pd.DataFrame(shapes), []
-    runs, areas = (table[table["what"] == what] for what in ("runs", "areas"))
+    runs, ways, lines = table[table["what"] == "runs"], table[table["what"] != "lifts"], df[df["is_area"] == 0]
 
     def expect(wrong: pd.Series, keys: pd.Series, words: str) -> None:
         """Note a failure if wrong is true for one of the keys."""
@@ -1042,18 +1063,21 @@ def self_checks(shapes: list[dict], entries: list[dict], df: pd.DataFrame, opene
             fails.append(f"{words}: {example(keys[wrong])}")
 
     closed = (df["split"].isin(list(mc.TEST_SETS)) | (df["status"] == "dropped") & df["near_tests"]) & (not opened)
-    secret = runs["k"].isin(df.loc[closed, "osm_key"]) | (runs["kind"] == "held_back")
-    tells = runs[list(SECRET_FIELDS)].notna().any(axis=1) | runs["w"].map(lambda codes: "mixed_rating" in codes).astype(bool)
-    expect(secret & tells, runs["k"], "a run held back for the final test shows a rating or a prediction")
-    expect(runs["kind"].isin(["test_out", "test_in"]) & (not opened), runs["k"],
+    secret = ways["k"].isin(df.loc[closed, "osm_key"]) | (ways["kind"] == "held_back")
+    tells = ways[list(SECRET_FIELDS)].notna().any(axis=1) | ways["w"].map(lambda codes: "mixed_rating" in codes).astype(bool)
+    expect(secret & tells, ways["k"], "a run held back for the final test shows a rating or a prediction")
+    expect(ways["kind"].isin(["test_out", "test_in"]) & (not opened), ways["k"],
            "the final test is not finished, but a test run is shown")
-    more = areas.drop(columns=["file", "what", "k", "n", "at", "drawn"]).notna().any(axis=1)
-    expect(more, areas["k"], "a run area shows more than its name and place")
-    expect(~runs["k"].isin(df["osm_key"]), runs["k"], "a run that is no run line of the dataset")
-    times = df["osm_key"].map(runs["k"].value_counts()).fillna(0)
+    mapped = ways["k"].map(df.set_index("osm_key")["is_area"])
+    expect(mapped.isna(), ways["k"], "a run that is not in the dataset")
+    expect(mapped.notna() & (mapped != (ways["what"] == "areas")), ways["k"],
+           "a line among the run areas, or an area among the lines")
+    times = df["osm_key"].map(ways["k"].value_counts()).fillna(0)
     expect(times > 1, df["osm_key"], "in more than one file")
     if full:
-        expect(times == 0, df["osm_key"], "in no file")
+        expect(times[lines.index] == 0, lines["osm_key"], "in no file")
+    flat = pd.Series(list(flat), dtype=object)  # all other areas are in none: a line stands for them, or no run is near
+    expect(~flat.isin(ways["k"]), flat, "a run area is in no file")
     expect(~table["drawn"], table["k"], "no line, or a coordinate is missing")
     ground = runs.groupby("file")[["vertices", "on_ground"]].sum()
     bare = set(ground.index[ground["on_ground"] < MIN_GROUND * ground["vertices"]])
@@ -1099,12 +1123,14 @@ def read_scenes(out: Path, df: pd.DataFrame, texts: list[str] | None) -> dict:
         A dict: resorts, the rows of resort_table to build; others, the labels of the other resorts of the group, by
         entry; runs and lifts, lists of osm_key by entry; shapes, the line of each run and lift by osm_key; lift_facts
         (read_lifts); areas, the run areas that no run line stands for, with their entry (missing when no run is near);
-        nearby, for each run of df whether it is in its resort only because that is the nearest; unmeasured, the osm_keys
-        of the runs without any height, which are in no resort; left_out, how many lines have none (with_heights).
+        nearby, for each run of df whether it has no resort name and is in its resort only because that is the nearest;
+        unmeasured, the osm_keys of the run lines without any height, which are in no resort; left_out, how many lines
+        have none (with_heights).
 
     Raises:
-        SystemExit: A run has no line, or texts match no resort.
+        SystemExit: A run has no line or no outline, or texts match no resort.
     """
+    every, df, flat = df, df[df["is_area"] == 0], df[df["is_area"] == 1]
     log.info("reading lines, areas, lifts and names")
     lines = pyogrio.read_dataframe(out / ELEVATION_NAME, layer="way_profiles", columns=["osm_key", "kind"],
                                    where="kind IN ('run', 'lift')")
@@ -1116,7 +1142,7 @@ def read_scenes(out: Path, df: pd.DataFrame, texts: list[str] | None) -> dict:
     lines, left_out = with_heights(pd.concat([runs, lifts]))
     runs, lifts = lines[lines["kind"] == "run"], lines[lines["kind"] == "lift"]
     drawn = df["osm_key"].isin(runs["osm_key"])
-    unmeasured, every, df = set(df.loc[~drawn, "osm_key"]), df.index, df[drawn]
+    unmeasured, df = set(df.loc[~drawn, "osm_key"]), df[drawn]
 
     points = points_of(runs, "osm_key")
     joined = rs.assign_entries(df, points)
@@ -1127,16 +1153,22 @@ def read_scenes(out: Path, df: pd.DataFrame, texts: list[str] | None) -> dict:
     if texts:
         resorts = resorts[choose_resorts(resorts["label"], texts)]
     areas = read_areas(out / INPUT_NAME, out / ELEVATION_NAME)
+    lost = flat.loc[~flat["osm_key"].isin(areas["osm_key"]), "osm_key"]
+    stop_on_failures([f"{INPUT_NAME} has no outline for {example(lost)}"] if len(lost) else [])
+    areas = areas[areas["osm_key"].isin(flat["osm_key"])]
     areas = areas[areas["osm_key"].map(rs.areas_without_line(areas, runs)).astype(bool)]
     near = rs.nearest_entries(points_of(areas, "osm_key"), points, entry_of)
+    areas = areas.assign(entry=areas["osm_key"].map(near))
+    named = areas["entry"].str.partition("|")[2].fillna("") != ""       # in a resort with a name an area without one is a guest
+    guests = set(areas.loc[named, "osm_key"]) & set(flat.loc[flat["resort"].isna(), "osm_key"])
+    nearby = joined["nearby"].reindex(every.index, fill_value=False) | every["osm_key"].isin(guests)
     points["entry"] = points["osm_key"].map(entry_of)
     in_order = df.assign(entry=joined["entry"]).sort_values(["name", "osm_key"], key=lambda column: column.str.lower())
     return {
         "resorts": resorts, "others": others, "runs": in_order.groupby("entry")["osm_key"].agg(list).to_dict(),
         "lifts": rs.nearby_lifts(points[points["entry"].isin(resorts.index)], points_of(lifts, "osm_key")),
         "shapes": dict(zip(lines["osm_key"], lines.geometry)), "lift_facts": lift_facts,
-        "areas": areas.assign(entry=areas["osm_key"].map(near)), "nearby": joined["nearby"].reindex(every, fill_value=False),
-        "unmeasured": unmeasured, "left_out": left_out}
+        "areas": areas, "nearby": nearby, "unmeasured": unmeasured, "left_out": left_out}
 
 
 def lay_out_entry(scenes: dict, entry: str, heights: Callable) -> dict:
@@ -1168,13 +1200,21 @@ def write_resorts(folder: Path, scenes: dict, about: dict[str, dict], heights: C
     entries, resorts, areas = [], scenes["resorts"], scenes["areas"]
     log.info("building %d resorts", len(resorts))
     for done, (entry, row) in enumerate(resorts.iterrows(), start=1):
+        own = areas[areas["entry"] == entry]
         content = resort_file(row["key"], lay_out_entry(scenes, entry, heights), [about[key] for key in scenes["runs"][entry]],
-                              scenes["lift_facts"].loc[scenes["lifts"][entry]], areas[areas["entry"] == entry], heights)
+                              scenes["lift_facts"].loc[scenes["lifts"][entry]], own, [about[key] for key in own["osm_key"]],
+                              heights)
         write_js(folder / f"{row['key']}.js", f"(window.RESORTS=window.RESORTS||{{}})[{json.dumps(row['key'])}]=", content)
         entries.append(index_entry(row.to_dict(), content, scenes["others"][entry]))
         if done % LOG_EVERY == 0:
             log.info("%d of %d resorts", done, len(resorts))
     return sorted(entries, key=lambda own: own["label"].lower())
+
+
+def shown_areas(scenes: dict) -> list[str]:
+    """osm_key of the run areas that are at one of the resorts to build. scenes is what read_scenes returned."""
+    areas = scenes["areas"]
+    return list(areas.loc[areas["entry"].isin(scenes["resorts"].index), "osm_key"])
 
 
 def print_report(scenes: dict, kinds: pd.Series, target: Path, part: bool) -> None:
@@ -1186,13 +1226,15 @@ def print_report(scenes: dict, kinds: pd.Series, target: Path, part: bool) -> No
         target: The folder the files would go to.
         part: Whether --resorts chose the resorts. Then each of them is named.
     """
-    resorts, areas = scenes["resorts"], scenes["areas"]
+    resorts = scenes["resorts"]
     runs = [key for entry in resorts.index for key in scenes["runs"][entry]]
-    shown = int(areas["entry"].isin(resorts.index).sum())
-    print(f"{len(resorts):,} resorts, {len(runs):,} run lines, {shown:,} "
-          f"{'run mapped only as an area' if shown == 1 else 'runs mapped only as areas'}")
-    for kind, n in kinds[runs].value_counts().reindex(rs.KINDS).dropna().items():
-        print(f"  {kind:<14}{int(n):>8,}")
+    shown = shown_areas(scenes)
+    print(f"{len(resorts):,} resorts, {len(runs):,} run lines, {len(shown):,} "
+          f"{'run mapped only as an area' if len(shown) == 1 else 'runs mapped only as areas'}")
+    by_kind = pd.DataFrame({"lines": kinds[runs].value_counts(), "areas": kinds[shown].value_counts()}).fillna(0).astype(int)
+    print(f"  {'':<14}{'lines':>8}{'areas':>8}")
+    for kind, own in by_kind.reindex([kind for kind in rs.KINDS if kind in by_kind.index]).iterrows():
+        print(f"  {kind:<14}{own['lines']:>8,}{own['areas']:>8,}")
     steps = {row["label"]: lay_out_entry(scenes, entry, no_heights)["grid"]["step"] for entry, row in resorts.iterrows()}
     coarse = {label: step for label, step in steps.items() if step > rs.FINE_STEP_M}
     print(f"Ground coarser than {rs.FINE_STEP_M} m: {len(coarse):,} resorts")
@@ -1246,7 +1288,7 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     df = read_runs(data_path, quick, opened)
-    stop_on_failures(lost_lines(data, df))
+    stop_on_failures(lost_runs(data, df))
     if metrics is not None and metrics["candidates_md5"] != frozen["candidates_md5"]:
         metrics = None          # the results of earlier candidates, and the predictions beside them are theirs
     oof = mc.read_table(folder / "oof_predictions.csv")
@@ -1270,13 +1312,17 @@ def main(argv: list[str] | None = None) -> None:
             "built": now_iso(), "snapshot": snapshot, "quick": quick, "opened": opened, "part": part,
             "credits": read_credits(dem / MANIFEST_NAME, ground.sources), **shared_facts(frozen, df, proba), "resorts": entries})
         shapes, sizes = file_shapes(tmp), {path.name: path.stat().st_size for path in sorted(tmp.glob("*.js"))}
-        runs = [shape for shape in shapes if shape["what"] == "runs"]
-        counts = share_counts(runs)
-        failures = self_checks(shapes, entries, df[~df["osm_key"].isin(scenes["unmeasured"])], opened, not part, sizes)
+        runs, areas = ([shape for shape in shapes if shape["what"] == what] for what in ("runs", "areas"))
+        counts = {"line": share_counts(runs), "area": share_counts(areas)}
+        measured = df[~df["osm_key"].isin(scenes["unmeasured"])]
+        failures = self_checks(shapes, entries, measured, shown_areas(scenes), opened, not part, sizes)
         if not part:
             stand_ins = set(df.loc[df["kind"] == "pretend_test", "osm_key"])
-            failures += share_problems(counts, stored_counts(oof, tested if opened or quick else None, set(df["osm_key"]),
-                                                             stand_ins))
+            # Not all areas are shown, so those in the files say which to count.
+            keys = {"line": set(df.loc[df["is_area"] == 0, "osm_key"]), "area": {area["k"] for area in areas}}
+            for mapped, own in keys.items():
+                stored = stored_counts(oof, tested if opened or quick else None, own, stand_ins)
+                failures += share_problems(counts[mapped], stored, mapped)
         stop_on_failures(failures)
         shutil.rmtree(target, ignore_errors=True)
         tmp.rename(target)
@@ -1287,14 +1333,16 @@ def main(argv: list[str] | None = None) -> None:
         **facts, "page_rules_hash": page_rules_hash(), "quick": quick, "candidates_md5": frozen["candidates_md5"],
         "frozen_at": frozen["frozen_at"], "openings": len(frozen["openings"]), "entries": len(entries), "runs": len(runs),
         "runs_by_kind": dict(Counter(run["kind"] for run in runs)), "runs_nearby": sum(entry["nearby"] for entry in entries),
-        "areas_shown": sum(entry["areas"] for entry in entries),
+        "areas_shown": len(areas), "areas_by_kind": dict(Counter(area["kind"] for area in areas)),
         "areas_far": None if part else scenes["areas"]["entry"].isna().sum(),       # both are figures of the whole map
         "lines_without_heights": None if part else scenes["left_out"],
         "coarse_ground": {entry["label"]: entry["step"] for entry in entries if entry["step"] > rs.FINE_STEP_M},
-        "match": {name: {evidence: mm.match_shares(own) for evidence, own in by_evidence.items()}
-                  for name, by_evidence in counts.items()},
+        **{name: {candidate: {evidence: mm.match_shares(own) for evidence, own in by_evidence.items()}
+                  for candidate, by_evidence in counts[mapped].items()}
+           for name, mapped in (("match", "line"), ("match_areas", "area"))},
         "bytes": sum(sizes.values()), "started": started, "finished": now_iso()}))
-    log.info("done: %s (%s, %d resorts, %d runs)", target, human_size(sum(sizes.values())), len(entries), len(runs))
+    log.info("done: %s (%s, %d resorts, %d run lines, %d run areas)", target, human_size(sum(sizes.values())), len(entries),
+             len(runs), len(areas))
 
 
 if __name__ == "__main__":

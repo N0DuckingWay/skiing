@@ -544,8 +544,8 @@ def results_problem(frozen: dict | None, metrics: dict | None) -> str:
 
 
 def viewer_link(osm_key: str) -> str:
-    """The address of a run line in the 3D page, from any page beside it. The page finds the resort by itself. It can't open a run
-    area, whose rating and prediction it doesn't show."""
+    """The address of a run in the 3D page, from any page beside it. The page finds the resort by itself. Use it for run lines
+    only: that page leaves out every run area that a run line stands for, and nothing here tells which those are."""
     return f"{PAGES['resorts'][0]}#run={osm_key}"
 
 
@@ -4535,8 +4535,8 @@ def misses_part(art: dict) -> dict:
     return part(
         heading, make_table(
             f"The {len(shown)} largest misses", "Follow a link to see the run on openstreetmap.org; \"3D\" opens it in the 3D "
-            "page, on its ground and among its neighbours. A run area has no such link, because that page shows ratings and "
-            "predictions of run lines only; its length is that of its way down, or of the straight line between its top and its "
+            "page, on its ground and among its neighbours. A run area has no such link, because that page shows only the areas "
+            "without a run line inside; its length is that of its way down, or of the straight line between its top and its "
             "bottom where no way down was found. Rating less score: above 0, the official rating is harder than the model "
             "expects from the terrain.",
             [("Run", "run", "text"), ("On the map", "map", "text"), ("Mapped as", "mapped_as", "text"),
@@ -4883,8 +4883,8 @@ def limits_part(art: dict) -> dict:
         "with many ratings.",
         "The runs are lines and areas on OpenStreetMap, and the models rate both. The figures of run areas describe their ground "
         "and one way down, which need not be the way they are skied; where no way down was found, figures are missing. A run "
-        "that is mapped and rated both ways counts twice in the training and in the results. The 3D page shows ratings and "
-        "predictions of lines only.",
+        "that is mapped and rated both ways counts twice in the training and in the results. The 3D page shows it once, as its "
+        "line.",
         f"Runs dropped in cleaning{dropped} get no prediction. One of these is enough to drop a run: {reasons}. Section 2 counts "
         "them.",
         "Predictions for unrated and freeride runs are extrapolation: there is no rating to check them against, and those runs "

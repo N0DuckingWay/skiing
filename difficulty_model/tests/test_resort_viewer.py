@@ -55,6 +55,7 @@ AREAS = pd.DataFrame([      # the run areas, rows of the dataset like the lines;
     columns=RUNS.columns)
 STAND_INS = {"w2": "out", "w95": "out"}         # the pretend test runs of a quick run
 SECRET = ("y", "raw", "also", "c", "p")
+HELD_BACK = ("w4", "w8", "w9", "w96")           # the runs of the test sets
 
 
 def line(east, *norths):
@@ -74,6 +75,7 @@ def square(west, south, east, north):
 
 
 OUTLINES = {"w95": square(40, 250, 50, 350), "w96": square(5, 250, 15, 350)}        # of the run areas
+PATHS = {"w95": line(45, (260, 340)), "w96": line(10, (260, 340))}                  # and the way down each: the plane falls north
 
 
 def pretend(df, quick):
@@ -99,7 +101,7 @@ def make_dataset(lines, ratings, rows):
     table = some_rows().assign(
         **rated, feature_id=runs["osm_key"].mask(is_area), name=[f"Run {key}" for key in runs["osm_key"]],
         is_area=is_area.astype(int), mapped_as=np.where(is_area, "area", "line"),
-        area_on_line=(runs["osm_key"] == "w95").astype(int),
+        area_on_line=(runs["osm_key"] == "w95").astype(int), elevation_flags=np.where(is_area, "few_pixels;path_wide", None),
         y=label.map(mc.TARGET_MAP), y6=label.map(dict(zip(mc.TARGET6_ORDER, range(6)))), lat=middle[:, 1], lon=middle[:, 0],
         country="US", dem_source="usgs-1m", label_conflict=mixed.astype(int), mixed_sources=is_w2.astype(int),
         label_conflict_values=np.where(mixed, "advanced;expert", None), merged_ids=np.where(is_w2, "w2;w202", None))
@@ -119,13 +121,16 @@ def make_maps(data_dir, lines):
     pyogrio.write_dataframe(ways, out / "ski_elevation.gpkg", layer="way_profiles", geometry_type="MultiLineString Z")
     pyogrio.write_dataframe(pd.DataFrame({"layer": "multipolygons", "osm_key": ["w95", "w96"], "kind": "run_area"}),
                             out / "ski_elevation.gpkg", layer="way_elevation")
+    paths = gpd.GeoDataFrame({"layer": "multipolygons", "osm_key": list(PATHS), "kind": "run_area"},
+                             geometry=list(PATHS.values()), crs=4326)
+    pyogrio.write_dataframe(paths, out / "ski_elevation.gpkg", layer="area_paths", geometry_type="MultiLineString Z")
     layers = {
         "lines": gpd.GeoDataFrame({
             "osm_id": ["1", "90", "91"], "name": ["Run w1", "Big Chair", "Zip"], "piste_type": ["downhill", None, None],
             "aerialway": [None, "chair_lift", "zip_line"]}, geometry=[shapely.force_2d(shapely.get_geometry(shape, 0)) for shape
                                                                     in (lines["w1"], *lifts.values())]),
         "multipolygons": gpd.GeoDataFrame({
-            "osm_id": None, "osm_way_id": ["95", "96"], "name": [None, "The Bowl"], "piste_name": None, "piste_type": "downhill",
+            "osm_id": None, "osm_way_id": ["95", "96"], "name": [None, "The Bowl"], "piste_type": "downhill",
             "landuse": None, "other_tags": None}, geometry=list(OUTLINES.values())),
         "other_relations": gpd.GeoDataFrame({"name": ["A trail"], "type": ["route"], "other_tags": ["{'route': 'hiking'}"]},
                                             geometry=[shapely.GeometryCollection([shapely.Point(fx.to_lonlat(fx.X0, fx.Y0))])]),
@@ -229,6 +234,12 @@ def built(data_dir, *flags):
     return rv.read_js(folder / "index.js"), files, {r["k"]: r for f in files for r in f["runs"]}
 
 
+def area_of(files):
+    """The one run area that is shown."""
+    [area] = [area for file in files for area in file["areas"]]
+    return area
+
+
 # ---------------------------------------------------------------- the test lock
 
 @pytest.mark.parametrize("state", ["closed", "crashed", "refrozen"])     # refrozen: the files of the earlier test are still there
@@ -238,6 +249,8 @@ def test_before_the_opening_no_test_run_shows_a_rating_or_a_prediction(tmp_path,
     for key in ("w4", "w8", "w9"):
         assert runs[key]["kind"] == "held_back" and all(runs[key][f] is None for f in SECRET)
         assert "mixed_rating" not in runs[key]["w"]
+    area = area_of(files)
+    assert (area["k"], area["kind"]) == ("w96", "held_back") and all(area[f] is None for f in SECRET)
     beta = next(p for p in (tmp_path / "model" / "resorts").glob("w*.js") if '"w8"' in p.read_text())
     assert "advanced" not in beta.read_text() and "intermediate" not in beta.read_text()     # w12 is the same run mapped twice
     assert runs["w12"]["drop"] == "R11" and runs["w12"]["y"] is None and "mixed_rating" not in runs["w12"]["w"]
@@ -269,7 +282,7 @@ def test_a_dropped_run_shows_its_rating_when_it_cannot_be_a_held_back_run_mapped
 
 
 def test_ratings_of_held_back_runs_change_nothing_in_the_files(tmp_path):
-    others = {"w4": "easy", "w8": "expert", "w9": "advanced", "w12": "easy", "w7": "expert"}
+    others = {"w4": "easy", "w8": "expert", "w9": "advanced", "w12": "easy", "w7": "expert", "w96": "expert"}
     folders = [make_viewer_dir(tmp_path / name, ratings=ratings) / "model" / "resorts"
                for name, ratings in (("a", {}), ("b", others))]
     (index, _, _), (other, _, _) = [built(folder.parents[1]) for folder in folders]
@@ -283,10 +296,12 @@ def test_ratings_of_held_back_runs_change_nothing_in_the_files(tmp_path):
 
 def test_after_the_opening_test_runs_show_the_stored_prediction(tmp_path):
     data_dir = make_viewer_dir(tmp_path, "open")
-    index, _, runs = built(data_dir)
+    index, files, runs = built(data_dir)
+    runs["w96"] = area_of(files)
     stored = pd.read_csv(data_dir / "model" / "predictions_all_runs.csv").set_index("osm_key")
+    assert (runs["w96"]["kind"], runs["w96"]["y"], runs["w96"]["raw"]) == ("test_in", 0, "easy")
     assert index["opened"] and [runs[k]["kind"] for k in ("w4", "w8", "w5")] == ["test_in", "test_out", "unrated"]
-    for key in ("w8", "w5"):
+    for key in ("w8", "w5", "w96"):
         assert runs[key]["c"] == [stored.loc[key, f"candidate_{i}_class"] for i in (1, 2, 3)]
     assert (runs["w8"]["y"], runs["w5"]["y"], runs["w12"]["raw"]) == (2, None, "advanced") and "mixed_rating" in runs["w4"]["w"]
 
@@ -295,10 +310,11 @@ def test_a_quick_build_never_shows_a_real_test_run(tmp_path, monkeypatch):
     data_dir = make_viewer_dir(tmp_path, "open", quick=True)     # a real quick run records no opening; here only --quick protects
     monkeypatch.setattr(ev, "test_set_labels",
                         lambda df, quick: pretend(df, True) if quick else df["osm_key"].map({"w8": "out"}).fillna(""))
-    index, _, runs = built(data_dir, "--quick")
+    index, files, runs = built(data_dir, "--quick")
     stored = pd.read_csv(data_dir / "model" / "quick" / "predictions_all_runs.csv").set_index("osm_key")
     assert not index["opened"] and index["quick"]
-    assert all(runs[key]["kind"] == "held_back" and runs[key][f] is None for key in ("w4", "w8", "w9") for f in SECRET)
+    assert all(run["kind"] == "held_back" and run[f] is None for f in SECRET
+               for run in (*(runs[key] for key in ("w4", "w8", "w9")), area_of(files)))
     for key in ("w7", "w12"):                                           # may be w4 or w8 mapped twice: no opening ever frees
         assert runs[key]["y"] is runs[key]["raw"] is None               # them in quick mode
     assert runs["w2"]["kind"] == "pretend_test"
@@ -308,7 +324,7 @@ def test_a_quick_build_never_shows_a_real_test_run(tmp_path, monkeypatch):
     assert runs["w2"]["c"] is None and sum(entry["test"] for entry in index["resorts"]) == 0
 
 
-# ---------------------------------------------------------------- run areas: rated by the models, but not shown with a rating
+# ---------------------------------------------------------------- run areas: shown like lines, but never counted with them
 
 DROPPED = {"status": "dropped", "split": None, "drop_rule": "R05"}         # what a dropped run has in the dataset
 MIXED = {"label_conflict": 1, "label_conflict_values": "advanced;expert"}
@@ -316,13 +332,16 @@ MIXED = {"label_conflict": 1, "label_conflict_values": "advanced;expert"}
 
 @pytest.mark.parametrize("state", ["closed", "open"])
 def test_run_areas_in_the_dataset_change_nothing_about_the_lines(tmp_path, state):
-    """Only the lines are read, with the same kinds, marks and hidden ratings as in a dataset without areas."""
+    """The lines come first, with the same kinds, marks and hidden ratings as in a dataset without areas."""
     path, opened = make_viewer_dir(tmp_path, state) / "model" / tm.DATA_NAME, state == "open"
-    own = rv.read_runs(path, quick=False, opened=opened)
-    assert list(own["osm_key"]) == list(RUNS["osm_key"]) and list(own.index) == list(range(len(RUNS)))
+    both = rv.read_runs(path, quick=False, opened=opened)
+    assert list(both["osm_key"]) == [*RUNS["osm_key"], *AREAS["osm_key"]] and list(both.index) == list(range(len(both)))
+    assert both["path_wide"].tolist() == [False] * len(RUNS) + [True] * len(AREAS) and not both["path_straight"].any()
+    own = both[both["is_area"] == 0]
     table = pd.read_csv(path)
     table[table["is_area"] == 0].to_csv(tmp_path / "lines.csv", index=False)
-    pd.testing.assert_frame_equal(own, rv.read_runs(tmp_path / "lines.csv", quick=False, opened=opened))
+    alone = rv.read_runs(tmp_path / "lines.csv", quick=False, opened=opened)
+    pd.testing.assert_frame_equal(own, alone, check_dtype=False)        # whole numbers may have become 1.0 beside a gap
 
 
 @pytest.mark.parametrize("state", ["closed", "crashed", "refrozen", "open"])
@@ -338,16 +357,16 @@ def test_a_held_back_area_keeps_the_ratings_of_the_dropped_runs_around_it_back(t
         assert runs["w10"]["twin"] and "mixed_rating" not in runs["w10"]["w"]
 
 
-def areas_as_known(df, *_):
-    """run_kinds with a mistake: every area passes for a development run."""
-    return real_kinds(df, *_).mask(df["is_area"] == 1, "dev_unseen")
+def areas_as_unrated(df, *_):
+    """run_kinds with a mistake: every area passes for a run without a rating."""
+    return real_kinds(df, *_).mask(df["is_area"] == 1, "unrated")
 
 
 real_kinds = rv.rs.run_kinds
 
 
 @pytest.mark.parametrize("module, name, mistake", [
-    (rv.rs, "run_kinds", areas_as_known), (rv, "drawn_twice", lambda df, held: held & False)])
+    (rv.rs, "run_kinds", areas_as_unrated), (rv, "drawn_twice", lambda df, held: held & False)])
 def test_the_checks_find_a_dropped_run_beside_a_held_back_area(tmp_path, monkeypatch, capsys, module, name, mistake):
     """They look for the test runs of a group in the split of all runs, not in the kinds and not among the lines alone."""
     data_dir = make_viewer_dir(tmp_path, rows={"w96": {"group_id": "g2", "split": "test"}, "w10": DROPPED,
@@ -356,7 +375,7 @@ def test_the_checks_find_a_dropped_run_beside_a_held_back_area(tmp_path, monkeyp
     monkeypatch.setattr(module, name, mistake)
     with pytest.raises(SystemExit, match="Self-checks failed; no files written"):
         rv.main(["--data-dir", str(data_dir)])
-    assert "held back for the final test shows a rating or a prediction: w10\n" in capsys.readouterr().out
+    assert re.search(r"held back for the final test shows a rating or a prediction: w10( and 1 more)?\n", capsys.readouterr().out)
     assert not list((data_dir / "model").glob("*resorts*"))
 
 
@@ -368,31 +387,99 @@ def test_the_models_know_a_resort_when_they_trained_on_a_run_area_there(tmp_path
     assert [built(folder)[2]["w10"]["seen"] for folder in folders] == [True, False]
 
 
-@pytest.mark.parametrize("state", ["closed", "crashed", "refrozen", "open"])
-def test_nothing_about_a_run_area_but_its_name_and_place_is_in_a_file(tmp_path, state):
-    """Neither its rating, nor a prediction for it, nor whether it shares ground with a line."""
-    other = {"y6": 3, "area_on_line": 0, "group_id": "g0"} | MIXED
+def manifest_of(data_dir):
+    return json.loads((data_dir / "model" / "resorts" / "manifest.json").read_text())
+
+
+@pytest.mark.parametrize("state", ["closed", "crashed", "refrozen"])
+def test_nothing_in_the_files_tells_the_rating_of_a_held_back_area(tmp_path, state):
+    """Nor is there anything about an area that a line stands for, of which not even the id is in a file."""
     folders = [make_viewer_dir(tmp_path / "a", state),
                make_viewer_dir(tmp_path / "b", state, ratings={"w95": "easy", "w96": "advanced"},
-                               rows={"w95": other, "w96": other | {"area_on_line": 1}})]
-    if state in ("open", "refrozen"):
+                               rows={"w95": {"y6": 3} | MIXED, "w96": {"y6": 3} | MIXED})]
+    if state == "refrozen":
         for name in ("predictions_all_runs.csv", "test_predictions.csv"):       # other predictions for the areas, too
             table = pd.read_csv(folders[1] / "model" / name)
             table.loc[table["osm_key"].isin(AREAS["osm_key"]), [c for c in table if re.search(r"p[0-3]$", c)]] = 0.25
             table.to_csv(folders[1] / "model" / name, index=False)
-    (index, files, runs), (index_b, _, _) = [built(folder) for folder in folders]
-    (area,) = (area for file in files for area in file["areas"])
-    assert not set(AREAS["osm_key"]) & set(runs) and set(area) == {"k", "n", "at", "l"}
-    assert (area["k"], area["n"]) == ("w96", "The Bowl")
+    (index, _, _), (index_b, _, _) = [built(folder) for folder in folders]
     assert {k for k in index if index[k] != index_b[k]} <= {"built", "frozen_at", "candidates_md5"}
     texts = [{path.name: path.read_text() for path in (folder / "model" / "resorts").glob("w*.js")} for folder in folders]
     assert texts[0] == texts[1] and len(texts[0]) == 4
-    everything = "".join(path.read_text() for path in (folders[0] / "model" / "resorts").glob("*"))
-    assert "w95" not in everything and "area_on_line" not in everything and "is_area" not in everything
-    manifests = [json.loads((folder / "model" / "resorts" / "manifest.json").read_text()) for folder in folders]
+    assert "w95" not in "".join(path.read_text() for path in (folders[0] / "model" / "resorts").glob("*"))
+    manifests = [manifest_of(folder) for folder in folders]
     assert {k for k in manifests[0] if manifests[0][k] != manifests[1][k]} <= {
         "inputs", "candidates_md5", "frozen_at", "started", "finished", "bytes"}
-    assert manifests[0]["runs"] == 12 == sum(manifests[0]["runs_by_kind"].values()) and manifests[0]["areas_shown"] == 1
+    assert manifests[0]["runs"] == 12 == sum(manifests[0]["runs_by_kind"].values())
+    assert manifests[0]["areas_shown"] == 1 and manifests[0]["areas_by_kind"] == {"held_back": 1}
+    assert manifests[0]["match_areas"]["candidate_1"]["test"]["n"] == 0
+
+
+def test_a_run_area_is_shown_like_a_line_and_counted_apart(tmp_path):
+    data_dir = make_viewer_dir(tmp_path, "open", rows={"w96": MIXED})
+    index, files, runs = built(data_dir)
+    area = area_of(files)
+    assert "w96" not in runs and area["n"] == "Run w96" and area["w"] == ["mixed_rating", "path_wide"]
+    assert area["also"] == "advanced;expert" and area["seen"] and not area["twin"]
+    entry = next(e for e in index["resorts"] if e["name"] == "Alpha")
+    lines = [run for file in files if file["key"] == entry["key"] for run in file["runs"]]
+    assert entry["test"] == sum(run["kind"].startswith("test") for run in lines) == 1           # w4, and not w96
+    assert entry["areas"] == 1 and entry["n"] == len(lines) == len(entry["runs"].split()) - 1
+    record = manifest_of(data_dir)
+    tested = pd.read_csv(data_dir / "model" / "test_predictions.csv").set_index(["model", "osm_key"])
+    for name in ev.CANDIDATES:
+        right = float(tested.loc[(name, "w96"), ["p0", "p1", "p2", "p3"]].to_numpy(float).argmax() == area["y"])
+        assert (record["match_areas"][name]["test"]["n"], record["match_areas"][name]["test"]["same"]) == (1, right)
+        assert record["match"][name]["test"]["n"] == 3 and record["match_areas"][name]["dev"]["n"] == 0
+
+
+def test_the_way_down_an_area_is_kept_unless_it_is_only_a_straight_line(tmp_path):
+    straight = {"elevation_flags": "path_straight;path_wide", **dict.fromkeys(mc.PATH_PREDICTORS)}
+    folders = [make_viewer_dir(tmp_path / name, rows=rows) for name, rows in (("a", {}), ("b", {"w96": straight}))]
+    (own, file), (stuck, _) = [(area_of(files), next(file for file in files if file["areas"]))
+                               for _, files, _ in map(built, folders)]
+    [way] = own["path"]
+    x, y, z = np.array(way).reshape(-1, 3).T / 10
+    assert z[0] > z[-1] and x + file["x0"] == pytest.approx(fx.X0 + 10, abs=0.2)
+    assert [y[0] + file["y0"], y[-1] + file["y0"]] == pytest.approx([fx.Y0 + 260, fx.Y0 + 340], abs=0.2)
+    assert z + file["base"] == pytest.approx(fx.plane(x + file["x0"], y + file["y0"]), abs=0.2)
+    assert stuck["path"] == [] and stuck["w"] == ["path_straight", "path_wide"] and stuck["l"] == own["l"]
+
+
+def test_ranges_and_bands_of_areas_come_from_those_off_a_line(tmp_path):
+    """w95 is the only area among the development runs, and only in the second folder it shares no ground with a line."""
+    folders = [make_viewer_dir(tmp_path / name, rows=rows)
+               for name, rows in (("on", {}), ("off", {"w95": {"area_on_line": 0, "length_m": 321.0}}))]
+    on, off = [built(folder)[0] for folder in folders]
+    assert on["ranges"]["line"] == off["ranges"]["line"] and on["trust"]["line"] == off["trust"]["line"]
+    assert on["ranges"]["area"]["length_m"] == [[None, None]] * 4
+    assert off["ranges"]["area"]["length_m"] == [[None, None]] * 3 + [[321, 321]]
+    assert [sum(band["n"] for band in bands) for index in (on, off) for bands in index["trust"]["area"]] == [0] * 3 + [1] * 3
+
+
+def test_a_build_that_loses_the_areas_stops(tmp_path, monkeypatch, capsys):
+    """The shares can't tell: they are compared for the areas that are in the files."""
+    data_dir, write = make_viewer_dir(tmp_path), rv.resort_file
+    monkeypatch.setattr(rv, "resort_file", lambda *args: write(*args) | {"areas": []})
+    with pytest.raises(SystemExit, match="Self-checks failed; no files written"):
+        rv.main(["--data-dir", str(data_dir)])
+    assert "a run area is in no file: w96" in capsys.readouterr().out
+
+
+def test_an_area_without_a_resort_name_is_a_guest_of_the_nearest_resort(tmp_path):
+    index, files, _ = built(make_viewer_dir(tmp_path, rows={"w96": {"resort": None}}))
+    entry = next(e for e in index["resorts"] if e["name"] == "Alpha")
+    assert "nearby" in area_of(files)["w"] and entry["nearby"] == 1 and entry["areas"] == 1         # w3; lines only
+
+
+def test_a_run_area_without_an_outline_stops_the_build(tmp_path):
+    data_dir = make_viewer_dir(tmp_path)
+    path = data_dir / "out" / "ski_nature_merged.gpkg"
+    areas = pyogrio.read_dataframe(path, layer="multipolygons")
+    pyogrio.write_dataframe(areas[areas["osm_way_id"] != "96"], path, layer="multipolygons")
+    record_inputs(data_dir)
+    with pytest.raises(SystemExit, match="ski_nature_merged.gpkg has no outline for w96"):
+        rv.main(["--data-dir", str(data_dir)])
 
 
 # ---------------------------------------------------------------- the checks before anything is written
@@ -410,7 +497,7 @@ def known_class(df, *_):
 def test_the_checks_find_a_secret_that_got_into_a_file(tmp_path, monkeypatch, capsys, module, name, mistake, words):
     data_dir = make_viewer_dir(tmp_path)
     oof = pd.read_csv(data_dir / "model" / "oof_predictions.csv")
-    tests = pd.concat([oof[oof["osm_key"] == "w1"].assign(osm_key=key) for key in ("w4", "w8", "w9")])
+    tests = pd.concat([oof[oof["osm_key"] == "w1"].assign(osm_key=key) for key in HELD_BACK])
     pd.concat([oof, tests]).to_csv(data_dir / "model" / "oof_predictions.csv", index=False)      # else the missing ones stop it
     change_json(data_dir / "model" / "development.json", oof_md5=tm.oof_md5(data_dir / "model"))
     monkeypatch.setattr(module, name, mistake)
@@ -458,7 +545,9 @@ def steeper(t):
     ("open", lambda f: change_table(f / "predictions_all_runs.csv",
                                     candidate_2_p0=lambda t: t["candidate_2_p0"].mask(t["osm_key"] == "w1", 0.9)),
      "out-of-fold for w1"),                                      # says that it is, but oof_predictions.csv has another one
-    ("open", miscount, "the test shares of candidate_2 are not those of test_predictions.csv"),
+    ("open", miscount, "the test shares of candidate_2 for runs mapped as lines are not those of test_predictions.csv"),
+    ("open", lambda f: miscount(f, key="w96"),
+     "the test shares of candidate_2 for runs mapped as areas are not those of test_predictions.csv"),
     ("open", lambda f: (f / "test_predictions.csv").unlink(), "evaluate_models.py"),
     ("open", lambda f: change_json(f / "metrics.json", candidates_md5="other"), "evaluate_models.py"),
     ("open", lambda f: (f / "metrics.json").unlink(), "evaluate_models.py"),
@@ -485,20 +574,22 @@ def test_other_shares_of_the_pretend_test_runs_stop_a_quick_build(tmp_path, monk
     monkeypatch.setattr(ev, "test_set_labels", pretend)
     data_dir = make_viewer_dir(tmp_path, "open", quick=True)
     miscount(data_dir / "model" / "quick", key="w2")
-    with pytest.raises(SystemExit, match="the test shares of candidate_2 are not those of test_predictions.csv"):
+    with pytest.raises(SystemExit, match="the test shares of candidate_2 for runs mapped as lines are not those"):
         rv.main(["--data-dir", str(data_dir), "--quick"])
     assert not (data_dir / "model" / "quick" / "resorts").exists()
 
 
-def test_a_run_line_that_gets_lost_stops_the_build(tmp_path, monkeypatch):
-    """All other checks compare with the runs that were read, so none of them notices that w3 is gone."""
-    def read_without_w3(*args):
+@pytest.mark.parametrize("key, words", [("w3", "11 run lines were read from {}, but {} counts 12"),
+                                        ("w96", "1 run area was read from {}, but {} counts 2")])
+def test_a_run_that_gets_lost_stops_the_build(tmp_path, monkeypatch, key, words):
+    """All other checks compare with the runs that were read, so none of them notices that it is gone."""
+    def read_without_it(*args):
         df = read_runs(*args)
-        return df[df["osm_key"] != "w3"].reset_index(drop=True)
+        return df[df["osm_key"] != key].reset_index(drop=True)
 
     data_dir, read_runs = make_viewer_dir(tmp_path), rv.read_runs
-    monkeypatch.setattr(rv, "read_runs", read_without_w3)
-    words = "11 run lines were read from difficulty_model_data.csv, but difficulty_dataset.json counts 12"
+    monkeypatch.setattr(rv, "read_runs", read_without_it)
+    words = words.format("difficulty_model_data.csv", "difficulty_dataset.json")
     for flags in ([], ["--report"], ["--resorts", "beta"]):
         with pytest.raises(SystemExit, match=re.escape(words)):
             rv.main(["--data-dir", str(data_dir), *flags])
@@ -561,11 +652,11 @@ def test_without_the_records_of_the_dataset_nothing_is_built(tmp_path, name, scr
 def test_shares_that_differ_from_the_stored_ones_are_named():
     right = {m: {"dev": [[3, 1, 0, 0], [0, 2, 0, 0], [0, 0, 1, 0], [0, 0, 0, 0]]} for m in ev.CANDIDATES}
     wrong = right | {"candidate_2": {"dev": [[3, 0, 0, 1], [0, 2, 0, 0], [0, 0, 1, 0], [0, 0, 0, 0]]}}
-    assert rv.share_problems(right, right) == []
-    [problem] = rv.share_problems(wrong, right)
-    assert "candidate_2" in problem and "oof_predictions.csv" in problem
+    assert rv.share_problems(right, right, "line") == []
+    [problem] = rv.share_problems(wrong, right, "area")
+    assert "candidate_2" in problem and "oof_predictions.csv" in problem and "mapped as areas" in problem
     nothing = {"candidate_1": {"test": [[0] * 4] * 4}}
-    assert rv.share_problems(nothing, nothing) == []                         # without runs the shares are NaN on both sides
+    assert rv.share_problems(nothing, nothing, "line") == []                 # without runs the shares are NaN on both sides
 
 
 @pytest.fixture(scope="module")
@@ -582,7 +673,7 @@ def check_files(data_dir, change=lambda shapes, entries: None):
     shapes, entries = rv.file_shapes(folder), rv.read_js(folder / "index.js")["resorts"]
     change(shapes, entries)
     df = rv.read_runs(data_dir / "model" / tm.DATA_NAME, quick=False, opened=False)
-    return rv.self_checks(shapes, entries, df, opened=False, full=True, sizes={})
+    return rv.self_checks(shapes, entries, df, ["w96"], opened=False, full=True, sizes={})
 
 
 def row_of(shapes, key):
@@ -592,11 +683,16 @@ def row_of(shapes, key):
 @pytest.mark.parametrize("change, message", [
     (lambda shapes, entries: row_of(shapes, "w7").update(raw="easy"),
      "a run held back for the final test shows a rating or a prediction: w7"),       # it was dropped, but not by R11
-    (lambda shapes, entries: row_of(shapes, "w96").update(y=0), "a run area shows more than its name and place: w96"),
-    (lambda shapes, entries: row_of(shapes, "w96").update(area_on_line=0), "a run area shows more than its name and place: w96"),
-    (lambda shapes, entries: shapes.append(row_of(shapes, "w1") | {"k": "w95"}), "a run that is no run line of the dataset: w95"),
+    (lambda shapes, entries: row_of(shapes, "w96").update(y=0),
+     "a run held back for the final test shows a rating or a prediction: w96"),
+    (lambda shapes, entries: row_of(shapes, "w96").update(kind="test_in"),
+     "the final test is not finished, but a test run is shown: w96"),
+    (lambda shapes, entries: shapes.append(row_of(shapes, "w1") | {"k": "w94"}), "a run that is not in the dataset: w94"),
+    (lambda shapes, entries: shapes.append(row_of(shapes, "w1") | {"k": "w95"}),
+     "a line among the run areas, or an area among the lines: w95"),
     (lambda shapes, entries: shapes.append(row_of(shapes, "w5") | {"file": "w8.js"}), "in more than one file: w5"),
     (lambda shapes, entries: shapes.remove(row_of(shapes, "w5")), "in no file: w5"),
+    (lambda shapes, entries: shapes.remove(row_of(shapes, "w96")), "a run area is in no file: w96"),
     (lambda shapes, entries: row_of(shapes, "w96").update(drawn=False), "no line, or a coordinate is missing: w96"),
     (lambda shapes, entries: entries[1].update(key=entries[0]["key"]), "two resorts have the same key: "),
     (lambda shapes, entries: entries[1].update(label=entries[0]["label"]), "two resorts have the same label: Alpha, USA")])
@@ -662,7 +758,8 @@ def test_the_files_hold_what_the_schema_says(tmp_path):
     assert all(isinstance(value, int) for run in runs.values() for part in run["l"] for value in part)     # none is missing
     alpha = next(f for f in files if any(r["k"] == "w1" for r in f["runs"]))
     [area], [lift] = alpha["areas"], alpha["lifts"]
-    assert set(area) == {"k", "n", "at", "l"} and area["n"] == "The Bowl" and len(area["at"]) == 2
+    assert set(area) == RUN | {"path"} and area["n"] == "Run w96" and len(area["at"]) == 2       # the name in the dataset
+    assert set(index["ranges"]) == {"line", "area"} == set(index["trust"])
     assert area["l"][0][:3] == area["l"][0][-3:]
     assert set(lift) == {"k", "n", "t", "l"} and (lift["n"], lift["t"]) == ("Big Chair", "chair_lift")
     assert runs["w2"]["m"] == ["w2", "w202"] and runs["w1"]["m"] is None
@@ -683,8 +780,8 @@ def test_the_files_hold_what_the_schema_says(tmp_path):
     assert names["Alpha"]["others"] == [far["label"]] and names["Beta"]["others"] == []
     manifest = json.loads((data_dir / "model" / "resorts" / "manifest.json").read_text())
     assert set(manifest) == set("inputs data_rules_hash page_rules_hash quick opened candidates_md5 frozen_at openings "
-                                "resorts entries runs runs_by_kind runs_nearby areas_shown areas_far coarse_ground "
-                                "lines_without_heights match bytes started finished".split())
+                                "resorts entries runs runs_by_kind runs_nearby areas_shown areas_by_kind areas_far "
+                                "coarse_ground lines_without_heights match match_areas bytes started finished".split())
     assert manifest["lines_without_heights"] == 0
 
 
@@ -767,7 +864,7 @@ def test_lines_without_any_height_are_left_out_and_counted(tmp_path):
 
 @pytest.mark.parametrize("state, quick", [("closed", False), ("open", False), ("open", True)])
 def test_counts_in_the_index_equal_the_stored_results(tmp_path, monkeypatch, state, quick):
-    """The stored tables hold the run areas too, which the page does not count."""
+    """Of the lines. The stored tables hold the run areas too, which are counted apart."""
     data_dir = make_viewer_dir(tmp_path, state, quick)
     if quick:
         monkeypatch.setattr(ev, "test_set_labels", pretend)
@@ -780,8 +877,8 @@ def test_counts_in_the_index_equal_the_stored_results(tmp_path, monkeypatch, sta
         rows = own[own["model"] == name]
         predicted = rows[["p0", "p1", "p2", "p3"]].to_numpy()
         assert sum(e["same"]["dev"][m] for e in index["resorts"]) == (predicted.argmax(axis=1) == rows["y"]).sum()
-        assert sum(band["n"] for band in index["trust"][m]) == len(rows) == sum(e["dev"] for e in index["resorts"])
-        assert sum(band["same"] for band in index["trust"][m]) == sum(e["same"]["dev"][m] for e in index["resorts"])
+        assert sum(band["n"] for band in index["trust"]["line"][m]) == len(rows) == sum(e["dev"] for e in index["resorts"])
+        assert sum(band["same"] for band in index["trust"]["line"][m]) == sum(e["same"]["dev"][m] for e in index["resorts"])
         if state == "open":
             tested = pd.read_csv(folder / "test_predictions.csv")
             rows = tested[(tested["model"] == name) & tested["osm_key"].isin(lines)]
@@ -808,21 +905,24 @@ def test_the_readers_take_what_the_scripts_write(quick_model_dir):
     """Everywhere else the results are made up here, with the columns and names that resort_viewer.py expects."""
     folder, data_path = mc.model_dir(quick_model_dir, quick=True), mc.model_dir(quick_model_dir) / tm.DATA_NAME
     df = rv.read_runs(data_path, quick=True, opened=False).assign(dem_source="usgs-1m")      # the made-up dataset lacks this one
+    assert df["is_area"].is_monotonic_increasing and df["is_area"].nunique() == 2
     names = ("oof_predictions.csv", rv.ALL_RUNS_NAME, ev.PREDICTIONS_NAME)
     oof, all_runs, tested = (mc.read_table(folder / name) for name in names)
-    assert not set(oof["osm_key"]) <= set(df["osm_key"]) and not set(tested["osm_key"]) <= set(df["osm_key"])     # areas as well
+    assert set(oof["osm_key"]) | set(tested["osm_key"]) <= set(df["osm_key"])
     proba, failures = rv.run_predictions(df, oof, all_runs)
     assert failures == [] and {"dev_unseen", "pretend_test", "unrated", "freeride", "held_back"} == set(df["kind"])
     needed = df["kind"].isin(["dev_unseen", *rv.FINAL_KINDS]).to_numpy()
     assert np.isfinite(proba[:, needed]).all() and np.isnan(proba[:, ~needed]).all()
 
-    counts = rv.share_counts(list(rv.run_facts(df, proba, pd.Series(False, index=df.index)).values()))
-    stand_ins = set(df.loc[df["kind"] == "pretend_test", "osm_key"])
-    stored = rv.stored_counts(oof, tested, set(df["osm_key"]), stand_ins)
-    assert rv.share_problems(counts, stored) == []
-    for name in ev.CANDIDATES:                                                 # and nothing is compared with nothing
-        assert {evidence: int(np.sum(own)) for evidence, own in stored[name].items()} == {
-            "dev": (df["kind"] == "dev_unseen").sum(), "test": len(stand_ins)} and len(stand_ins) > 0
+    about, stand_ins = rv.run_facts(df, proba, pd.Series(False, index=df.index)), df["kind"] == "pretend_test"
+    for is_area, mapped in enumerate(rv.MAPPED_AS):
+        own = df["is_area"] == is_area
+        counts = rv.share_counts([about[key] for key in df.loc[own, "osm_key"]])
+        stored = rv.stored_counts(oof, tested, set(df.loc[own, "osm_key"]), set(df.loc[stand_ins, "osm_key"]))
+        assert rv.share_problems(counts, stored, mapped) == []
+        for name in ev.CANDIDATES:                                             # and nothing is compared with nothing
+            right = {"dev": (own & (df["kind"] == "dev_unseen")).sum(), "test": (own & stand_ins).sum()}
+            assert {evidence: int(np.sum(table)) for evidence, table in stored[name].items()} == right and min(right.values()) > 0
 
 
 def test_what_a_run_is_compared_with_never_uses_a_test_run(tmp_path):
@@ -830,6 +930,7 @@ def test_what_a_run_is_compared_with_never_uses_a_test_run(tmp_path):
     assert before["ranges"] == after["ranges"] and before["trust"] == after["trust"]
     table = mc.read_table(tmp_path / "open" / "model" / "difficulty_model_data.csv").set_index("osm_key")
     row = table.loc[["w3", "w11"], "length_m"]                               # the easy ones
+    before["ranges"] = before["ranges"]["line"]
     assert before["ranges"]["length_m"][0] == pytest.approx([np.percentile(row, 10), np.percentile(row, 90)])
     assert "gladed" not in before["ranges"]
     assert before["ranges"]["length_m"][3] == [None, None]                   # the only expert development run is an area
@@ -883,7 +984,7 @@ def test_report_says_what_a_build_would_write(tmp_path, capsys, monkeypatch):
     rv.main(["--data-dir", str(data_dir), "--report"])
     text = capsys.readouterr().out
     assert "4 resorts, 12 run lines, 1 run mapped only as an area" in text
-    assert re.search(r"held_back\s+3\b", text) and "Alpha, USA: 10 m" in text
+    assert re.search(r"held_back\s+3\s+1\b", text) and "Alpha, USA: 10 m" in text
     assert "index.js" in text and not (data_dir / "model" / "resorts").exists()
     assert "difficulty_model_resorts.html" in text and not list((data_dir / "model").glob("*.html"))
 

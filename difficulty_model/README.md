@@ -2,7 +2,7 @@
 
 Learns how hard a downhill run is from its terrain. The training labels are the difficulty ratings mappers gave runs in OpenStreetMap; the predictors come from the files the OSM pipeline writes (slope, size, surroundings, tags). The result is three candidate models, tested on runs they never saw, and one dashboard page with every result.
 
-**Status:** built, trained on run lines and run areas, and tested once on 2026-12-25. The parts: the settings (`model_config.py`), the steepness figures worked out from the slope samples of each run line and run area (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), a 3D page of every resort with its runs (`resort_viewer.py`, with the shapes in `resort_shapes.py` and the text of the page in `resort_page.py`), the pages that say how it was all made (`process_pages.py`, with their words in `process_text.py`), and their tests. Runs that are mapped as an area are rated like run lines, and the results show the two apart as well as together. The 3D page shows ratings and predictions of lines only.
+**Status:** built, trained on run lines and run areas, and tested once on 2026-12-25. The parts: the settings (`model_config.py`), the steepness figures worked out from the slope samples of each run line and run area (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), a 3D page of every resort with its runs (`resort_viewer.py`, with the shapes in `resort_shapes.py` and the text of the page in `resort_page.py`), the pages that say how it was all made (`process_pages.py`, with their words in `process_text.py`), and their tests. Runs that are mapped as an area are rated like run lines, and the results show the two apart as well as together. The 3D page shows both and counts them apart.
 
 **Result of the final test** (recommended model, candidate 3; "slope rule" is baseline B1, which knows only how steep a run is):
 
@@ -27,7 +27,7 @@ The scripts read the outputs of `osm_data/elevation.py` and `osm_data/run_featur
 | 2 | `clean_dataset.py` | Repairs, flags or drops doubtful runs, lists them for review with OSM links, and sets the test runs aside |
 | 3 | `train_models.py` | Chooses predictors, tunes the models and fixes the three candidates, without looking at the test runs |
 | 4 | `evaluate_models.py` | Scores the candidates once on both sets of test runs |
-| 5 | `resort_viewer.py` | Draws every resort in 3D with its runs, each run line with its official rating beside what the models predict |
+| 5 | `resort_viewer.py` | Draws every resort in 3D with its runs, each with its official rating beside what the models predict |
 | 6 | `model_dashboard.py` | Puts all results on one HTML page |
 | 7 | `process_pages.py` | Writes the pages that document every step |
 
@@ -256,9 +256,9 @@ So the difference between the two rows shows what fitting without the other runs
 When the runs allow no fit, the figures are missing and `note` says why; the log says it too. The file has no rows when `model_config.py` changed since the candidates were frozen, because such refits would say nothing about them.
 
 ## Step 5: the 3D page (`resort_viewer.py`)
-Draws every resort in 3D with its ground, runs, run areas and lifts, and sets the official rating of each run line beside what the three candidates predict. It only shows predictions that steps 3 and 4 stored; it fits and predicts nothing.
+Draws every resort in 3D with its ground, runs, run areas and lifts, and sets the official rating of each run beside what the three candidates predict. It only shows predictions that steps 3 and 4 stored; it fits and predicts nothing.
 
-**The page is about runs mapped as lines.** The models rate run areas too, but here a run that is mapped only as an area is an outline with a name, without rating and prediction. So only run lines count for the shares of a resort, for the usual range of each figure and for how often predictions as sure as the one shown were right. The shares differ from those of the dashboard, which counts areas too. Only the rank of a run beside its neighbours, and how many these are, count lines and areas; the page then says "runs and run areas".
+**Lines and areas are counted apart.** A run that is mapped only as an area is drawn as an outline, with its rating, its predictions and the same panel as a line. The figures of the ground, the vertical and the surroundings are about the whole area; its length, its height profile and the figures along the run are about one way down it. Where no way down was found the panel says so and there is no profile. An area with a run line inside is not drawn, because that line stands for it, and neither is one over 500 m from every run line. The shares of a resort, the usual range of each figure and how often predictions as sure as the one shown were right are about lines or about areas, never both; for areas the last two come from the development areas that share no ground with a run line. So the shares differ from those of the dashboard, which counts all lines and areas together. Only the rank of a run beside its neighbours, and how many these are, count lines and areas; the page then says "runs and run areas".
 
 It reads heights, as `elevation.py` does. So activate the conda env before you run it (`conda activate coding-projects`; it sets `PROJ_NETWORK=ON`), and make sure that `cdn.proj.org` can be reached. Otherwise heights on USGS data differ by up to 0.3 m.
 
@@ -281,15 +281,15 @@ The script stops and leaves the old files as they are, among others:
 
 - when the map or the heights changed since step 1: run the steps again from step 1 first;
 - when step 1 ran again and step 2 did not, so that the runs are those of an older dataset: run `clean_dataset.py` first;
-- when a run line got lost: as many must be read as `difficulty_dataset.json` counts;
-- when the results of the final test are not complete (`metrics.json`, `predictions_all_runs.csv` and `test_predictions.csv`), or the shares counted on the page are not those of the run lines in the stored predictions;
+- when a run line or a run area got lost: as many must be read as `difficulty_dataset.json` counts;
+- when the results of the final test are not complete (`metrics.json`, `predictions_all_runs.csv` and `test_predictions.csv`), or the shares counted on the page, for lines and for areas, are not those of the same runs in the stored predictions;
 - when fewer than half of the points of a resort's runs have known ground below them. Then the heights could not be read, most likely because `cdn.proj.org` was out of reach.
 
 | Option | What it does |
 |---|---|
 | `--quick` | Works on the results of the smoke test in `model/quick/`, which mean nothing. The real test runs stay hidden there for good |
 | `--resorts TEXT ...` | Builds only the resorts whose label contains one of the texts, for a quick look. They get a page of their own, `difficulty_model_resorts_part.html`, with its files in `resorts_part/`; the full page stays as it is |
-| `--report` | Prints what a build would hold: the run lines by kind, how many runs are mapped only as areas, and the resorts with coarse ground. Writes nothing |
+| `--report` | Prints what a build would hold: the run lines and the runs mapped only as areas by kind, and the resorts with coarse ground. Writes nothing |
 | `--force` | Builds everything again. Without it, files that are up to date are left alone, and when only the code of the page changed, only the page is written again |
 
 **In a full build, run steps 5, 6 and 7 in this order.** The dashboard and the process pages warn when the 3D page shows other models than the present candidates, or was built before their final test.
@@ -305,7 +305,7 @@ What the fields of the page do:
 | Official rating, Only runs the model rates differently | Show only some of the runs |
 | Heights | Draws the heights 1, 1.5 or 2 times as large |
 | Whole resort | Shows the whole resort again and clears the chosen run |
-| Counted here | Below the view: whether the shares and the list of disagreements are about development runs or test runs. The two are never added up |
+| Counted here | Below the view: whether the shares and the list of disagreements are about development runs or test runs, mapped as lines or only as areas. The four are never added up |
 
 In the view:
 

@@ -1232,17 +1232,16 @@ def match_tables(step: pt.Step, records: dict) -> Markup:
 
 
 def viewer_tables(step: pt.Step, records: dict) -> Markup:
-    """The kinds of run lines and the run areas, the warnings, and the resorts with a coarse ground."""
-    counts = counts_of(step, records, "runs_by_kind", rs.KINDS)
-    areas = look_up(records.get(step.manifest, {}), "areas_shown")
-    counts["area"] = pt.WORDS["not_recorded"] if areas is MISSING or areas is None else areas      # they are not among the runs
+    """The kinds of run with the number of lines and of areas, the warnings, and the resorts with a coarse ground."""
+    lines, areas = (counts_of(step, records, place, rs.KINDS) for place in ("runs_by_kind", "areas_by_kind"))
     kinds = []
-    for kind, n in counts.items():
+    for kind in {**lines, **areas}:
         _, badge, sentence = rs.KINDS.get(kind, ("", "", ""))
-        kinds.append((code(kind), badge, pt.WORDS["kind_dropped"] if kind == "dropped" else sentence, n))
+        kinds.append((code(kind), badge, pt.WORDS["kind_dropped"] if kind == "dropped" else sentence,
+                      lines.get(kind, 0), areas.get(kind, 0)))
     coarse = sorted(part_of(step, records, "coarse_ground").items(), key=lambda item: -item[1])
-    return (table("run_kinds_title", [("col_kind", "text"), ("col_badge", "text"), ("col_means", "text"), ("col_runs", "number")],
-                  kinds, "run_kinds_note")
+    return (table("run_kinds_title", [("col_kind", "text"), ("col_badge", "text"), ("col_means", "text"),
+                                      ("col_run_lines", "number"), ("col_run_areas", "number")], kinds, "run_kinds_note")
             + table("coarse_ground_title", [("col_resort", "text"), ("col_grid_step", "number")], coarse, "coarse_ground_note")
             + table("warnings_title", [("col_warning", "text"), ("col_means", "text")],
                     [(code(name), text) for name, text in rs.WARNINGS.items()], "warnings_note", level=3))

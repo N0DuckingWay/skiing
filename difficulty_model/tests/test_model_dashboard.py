@@ -409,7 +409,7 @@ def test_results_of_other_candidates_are_named_in_one_sentence(art):
 # ---------------------------------------------------------------- links between the pages
 
 def test_errors_link_into_the_3d_page(quick_model_dir):
-    """The 3D page shows ratings and predictions of run lines only, so a run area has no link."""
+    """The 3D page leaves out the run areas that a line stands for, so a run area has no link."""
     html = visible(page(quick_model_dir))
     errors = pd.read_csv(quick_model_dir / "model" / "quick" / "difficulty_model_errors.csv", dtype=str).head(md.TOP_MISSES)
     assert md.viewer_link("w12") == "difficulty_model_resorts.html#run=w12" and set(errors["mapped_as"]) == {"line", "area"}

@@ -37,6 +37,7 @@ from scipy.spatial import cKDTree
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "osm_data"))
 
 import model_config as mc  # noqa: E402
+from elevation import PATH_WIDE_M  # noqa: E402
 from merge_features import ground_length  # noqa: E402
 from run_groups import EARTH_RADIUS_M  # noqa: E402
 
@@ -78,9 +79,6 @@ KINDS = {   # kind of run -> (what a comparison with its rating is worth: "dev",
                  "Mapped as freeride, which is a type of terrain and not a step between easy and expert. The model was not "
                  "trained on such runs."),
     "dropped": ("", "Left out", "Left out of the modeling:"),       # the page adds the rule that dropped it
-    "area": ("", "Mapped as an area",
-             "Mapped as an area without a centre line. The models rate run areas too, but this page shows ratings and predictions "
-             "of lines only."),
 }
 WARNINGS = {    # code -> what to be careful about, in the order in which a run's warnings are listed
     "tiny_group": "No comparison with neighbouring runs: too few runs here.",
@@ -92,10 +90,16 @@ WARNINGS = {    # code -> what to be careful about, in the order in which a run'
     "short": f"Short piece, under {mc.VERY_SHORT_M} m: often part of a longer, harder trail.",
     "flat": f"Nearly flat, under {mc.FLAT_VERTICAL_M} m of vertical: often part of a longer, harder trail.",
     "nearby": "No resort name in OpenStreetMap; shown here because it is the nearest.",
+    "path_straight": "No way down could be followed inside this area. So its figures along the run are measured in the straight "
+                     "direction from top to bottom, and it has no height profile. On a wide face that direction can run across "
+                     "the slope, and these figures are then too gentle.",
+    "path_wide": f"On average {PATH_WIDE_M:.0f} m wide or more: what is measured along the run is about one line down of many, "
+                 "and the ground may include parts that nobody skis.",
 }
-WARNING_FLAGS = {   # code of WARNINGS -> the 0/1 column of the dataset behind it; "nearby" comes from assign_entries
+WARNING_FLAGS = {   # code of WARNINGS -> the 0/1 column behind it; "nearby" comes from read_scenes of resort_viewer.py
     "tiny_group": "ctx_missing", "mixed_rating": "label_conflict", "coarse": "dem_coarse", "mixed_sources": "mixed_sources",
-    "uphill": "drawn_uphill", "short": "very_short", "flat": "flat"}
+    "uphill": "drawn_uphill", "short": "very_short", "flat": "flat", "path_straight": "path_straight", "path_wide": "path_wide"}
+AREA_FLAGS = ("path_straight", "path_wide")     # the ones of them that only a run area can have (elevation.py)
 FIGURES = {     # column of the dataset -> (label, unit, decimals shown; None = text), in the order of the panel
     "p90_grade_pct": ("Steepest tenth, along the run", "%", 0),
     "slope_p90_deg": ("Steepest tenth, ground slope", "°", 1),
@@ -199,10 +203,9 @@ def nearest_entries(outlines: pd.DataFrame, points: pd.DataFrame, entry: pd.Seri
 
 
 def areas_without_line(areas: gpd.GeoDataFrame, runs: gpd.GeoDataFrame) -> pd.Series:
-    """Find the run areas that no run line stands for.
+    """Find the run areas that no run line stands for, which are those the page shows.
 
-    Most run areas are also mapped as a line through their middle, which is the run the page shows. The
-    others would be missing without a word.
+    Most run areas are also mapped as a line through their middle, which is then the run the page shows.
 
     Args:
         areas: The run areas in EPSG:4326, with osm_key.
