@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Give every ski run and lift a permanent id that survives database reloads.
+"""Give every ski run, lift and run area a permanent id that survives database reloads.
 
 Each load of the database replaces the osm schema, and fids, even the osm_id of a merged
 feature, can change between builds. Things that can't be rebuilt from OpenStreetMap
 (skiers' saved runs, condition history, ids cached in the app) need an id that stays the
 same. This module keeps those ids in the registry schema, which loads never replace:
 
-    registry.features         one row per permanent id: kind (run or lift), status
-                              (active, retired, merged), name, detail (difficulty or lift
+    registry.features         one row per permanent id: kind (run, lift or run_area),
+                              status (active, retired, merged), name, detail (difficulty or lift
                               type), first and last snapshot seen, merged_into, split_from
                               and the last known shape.
     registry.feature_members  the OSM objects each feature is made of, with the snapshots
@@ -18,11 +18,11 @@ same. This module keeps those ids in the registry schema, which loads never repl
 load_database.py calls assign() between staging and the swap, and applies the result in the
 same transaction as the swap (apply_statements), so a failed load changes nothing.
 
-Each run or lift in the new data is matched to an existing id by these rules, in order:
+Each run, lift or run area in the new data is matched to an existing id by these rules, in order:
     exact       the same set of OSM objects as the id's current members.
     overlap     shares at least MIN_OVERLAP (50%) of current members, counted against the
                 larger of the two member sets. When an old feature split, its id goes to the
-                piece sharing the most members (ties: the longer piece). When old features
+                piece sharing the most members (ties: the longer or larger piece). When old features
                 were joined, the new feature keeps the id it shares the most with.
     history     shares at least MIN_OVERLAP of the members an active or retired feature had
                 at some earlier load, counted against the larger of the two member sets (a
@@ -33,7 +33,9 @@ Each run or lift in the new data is matched to an existing id by these rules, in
                 old shape: a feature that was drawn again.
     new         a new id: the feature's first OSM id (w4271938), with -2, -3, ... added if
                 that id was ever used before. Ids are never reused.
-An active id that nothing matched is retired. Runs only match runs and lifts only lifts.
+An active id that nothing matched is retired. Runs only match runs, lifts only lifts and run
+areas only run areas: a run drawn as a line and an area on the same ground are two features,
+each with its own id. Run routes have none.
 
 Splits and joins are recorded even when too little is shared to keep the id, so saved data
 can still follow a feature to where it went:
@@ -43,7 +45,8 @@ can still follow a feature to where it went:
                 now in that one feature; the old id becomes merged instead of retired.
 
 Every decision except exact is written to <data-dir>/out/feature_ids_review.csv and
-feature_ids_review.html, with openstreetmap.org links before and after.
+feature_ids_review.html, with openstreetmap.org links before and after. A load in which every
+decision is exact leaves the files of the last load that had others.
 
 Typical usage example:
 
@@ -69,7 +72,9 @@ import pyogrio
 import shapely
 
 from common import DEFAULT_DATA_DIR, finish, log, read_json, setup_logging, tmp_path
+from download_dem import osm_key
 from merge_features import (
+    GEOD,
     compare_names,
     ground_length,
     map_link,
@@ -81,8 +86,11 @@ from merge_features import (
     write_csv,
 )
 
-# The kinds of feature that get ids, in the order they are matched.
-KINDS = ("run", "lift")
+# The kinds of feature that get ids, in the order they are matched. A run is a line and a
+# run_area a polygon; they never match each other.
+KINDS = ("run", "lift", "run_area")
+# The layer (and table of the osm schema) that holds each kind. A fid is unique only within it.
+LAYER_OF = {"run": "lines", "lift": "lines", "run_area": "multipolygons"}
 # How far (metres, on the ground) a redrawn feature may lie from its old shape: every
 # point of each must be this close to the other (Hausdorff distance).
 SHAPE_MATCH_M = 30.0
@@ -91,17 +99,18 @@ SHAPE_MATCH_M = 30.0
 # the old count is the members the id had at one earlier load. Also the smallest share of
 # a piece's own members for split_from, and of an old id's members for merged_into.
 MIN_OVERLAP = 0.5
-# Rows of the review file on the first load, when every feature is new.
+# Rows of each kind in the review file on the first load, when every feature is new.
 BOOTSTRAP_SAMPLE = 200
 # OSM type letters used in merged_ids and member lists.
 OSM_TYPES = {"n": "node", "w": "way", "r": "relation"}
 
-# The registry schema. Created once and never dropped; see the module docs.
+# The registry schema. Created once and never dropped; see the module docs. The last statement
+# lets a registry that was made before run areas had ids take them.
 REGISTRY_DDL = """
 CREATE SCHEMA IF NOT EXISTS registry;
 CREATE TABLE IF NOT EXISTS registry.features (
     feature_id text PRIMARY KEY,
-    kind text NOT NULL CHECK (kind IN ('run', 'lift')),
+    kind text NOT NULL,
     status text NOT NULL CHECK (status IN ('active', 'retired', 'merged')),
     name text,
     detail text,
@@ -131,14 +140,28 @@ CREATE TABLE IF NOT EXISTS registry.match_log (
     note text
 );
 CREATE INDEX IF NOT EXISTS match_log_feature ON registry.match_log (feature_id);
+""" + f"""
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'registry.features'::regclass
+                   AND conname = 'features_kind_check' AND pg_get_constraintdef(oid) LIKE '%{KINDS[-1]}%') THEN
+        ALTER TABLE registry.features DROP CONSTRAINT IF EXISTS features_kind_check,
+            ADD CONSTRAINT features_kind_check CHECK (kind IN ({", ".join(f"'{kind}'" for kind in KINDS)}));
+    END IF;
+END $$;
 """
 
-# Where assign() stages its decisions. feature_ids is renamed to osm.feature_ids with the
-# rest of the staging schema and joined by the ski.runs and ski.lifts views;
+# Where assign() stages its decisions. permanent_ids is renamed to osm.permanent_ids with the
+# rest of the staging schema and joined by the ski views; osm_key is the OSM object a row stands
+# for, as in the terrain tables;
 # id_old_changes is dropped once applied.
+# It was called feature_ids before run areas had ids. An older checkout doesn't know the new
+# name, so its load fails at the swap and changes nothing. Under the old name it would close
+# the members of every run area, which it doesn't know either.
 STAGING_DDL = """
-CREATE TABLE {s}.feature_ids (
-    fid bigint PRIMARY KEY,
+CREATE TABLE {s}.permanent_ids (
+    layer text NOT NULL,
+    fid bigint NOT NULL,
+    osm_key text NOT NULL,
     feature_id text NOT NULL UNIQUE,
     kind text NOT NULL,
     rule text NOT NULL,
@@ -146,7 +169,9 @@ CREATE TABLE {s}.feature_ids (
     split_from text,
     is_new boolean NOT NULL,
     members text[] NOT NULL,
-    old_members text[]
+    old_members text[],
+    PRIMARY KEY (layer, fid),
+    UNIQUE (layer, osm_key)
 );
 CREATE TABLE {s}.id_old_changes (
     feature_id text PRIMARY KEY,
@@ -165,16 +190,17 @@ CREATE TABLE {s}.id_old_changes (
 
 @dataclass
 class NewFeature:
-    """A run or lift in the data being loaded.
+    """A run, lift or run area in the data being loaded.
 
     Attributes:
-        kind: "run" or "lift".
-        fid: Its row in the lines layer (the same fid in osm.lines).
-        members: Its OSM objects as "w123" / "r456", the representative (longest piece)
-            first. An unmerged feature has one member.
+        kind: "run", "lift" or "run_area".
+        fid: Its row in the layer of its kind (LAYER_OF; the same fid in the osm schema).
+        members: Its OSM objects as "w123" / "r456", the representative (longest or largest
+            piece) first. An unmerged feature has one member.
         name: Its name, or None.
-        detail: Difficulty for a run, lift type for a lift, or None.
-        length_m: Length on the ground in metres.
+        detail: Difficulty for a run or run area, lift type for a lift, or None.
+        size: Length on the ground in metres, or for a run area its square metres. Only
+            compared within a kind, to decide between pieces that share equally much.
         geom: Shapely geometry in EPSG:4326.
     """
 
@@ -183,8 +209,18 @@ class NewFeature:
     members: tuple
     name: str | None
     detail: str | None
-    length_m: float
+    size: float
     geom: object = None
+
+    @property
+    def layer(self) -> str:
+        """The layer its row is in."""
+        return LAYER_OF[self.kind]
+
+    @property
+    def osm_key(self) -> str:
+        """The OSM object its row stands for: the representative, whose osm_id the row keeps."""
+        return self.members[0]
 
     @property
     def member_set(self) -> frozenset:
@@ -202,7 +238,7 @@ class OldFeature:
 
     Attributes:
         feature_id: The permanent id.
-        kind: "run" or "lift".
+        kind: "run", "lift" or "run_area".
         status: "active", "retired" or "merged".
         current: Its current members ("w123"); empty unless active.
         earlier: The member sets it had at earlier loads, in any order. May include the
@@ -330,7 +366,8 @@ def shape_distance_m(a, b) -> float:
 
     This is the Hausdorff distance (every point of each shape is at most this far from
     the other), measured in the North America Lambert projection and corrected to metres
-    on the ground with its scale factor.
+    on the ground with its scale factor. Of polygons only the outer outlines count, so an
+    island of trees that somebody adds to a run area doesn't make it another one.
 
     Args:
         a: A shapely geometry in EPSG:4326.
@@ -339,22 +376,36 @@ def shape_distance_m(a, b) -> float:
     Returns:
         The distance in metres.
     """
-    ma, mb = to_metric([a, b])
+    ma, mb = to_metric([outline(a), outline(b)])
     return float(shapely.hausdorff_distance(ma, mb) / stretch(np.array([a]))[0])
 
 
-def _greedy(pairs: dict, length: dict) -> list[tuple[int, str, int]]:
+def outline(geom):
+    """Reduce a polygon to its outer rings; any other shape stays as it is.
+
+    Args:
+        geom: A shapely geometry.
+
+    Returns:
+        A MultiLineString for a polygon or multipolygon, else geom.
+    """
+    if geom.geom_type not in ("Polygon", "MultiPolygon"):
+        return geom
+    return shapely.multilinestrings(shapely.get_exterior_ring(shapely.get_parts(geom)))
+
+
+def _greedy(pairs: dict, size: dict) -> list[tuple[int, str, int]]:
     """Pair new features with old ids, most shared members first.
 
     Args:
         pairs: {(new index, old id): shared member count}.
-        length: {new index: length in metres}, to break ties toward the longer piece.
+        size: {new index: length or area}, to break ties toward the larger piece.
 
     Returns:
         (new index, old id, shared count) for each pair taken; each index and id is used
         at most once.
     """
-    order = sorted(pairs.items(), key=lambda kv: (-kv[1], -length[kv[0][0]], kv[0][1], kv[0][0]))
+    order = sorted(pairs.items(), key=lambda kv: (-kv[1], -size[kv[0][0]], kv[0][1], kv[0][0]))
     used_new, used_old, out = set(), set(), []
     for (i, oid), n in order:
         if i not in used_new and oid not in used_old:
@@ -370,7 +421,7 @@ def match(new: list[NewFeature], old: list[OldFeature], taken: set) -> Result:
     Pure function: reads nothing and writes nothing, so it can be tested on small cases.
 
     Args:
-        new: The runs and lifts being loaded.
+        new: The runs, lifts and run areas being loaded.
         old: Every id in the registry (any status).
         taken: Every id ever used. New ids are added to it.
 
@@ -403,7 +454,7 @@ def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, resu
             retired old ids are appended to old_changes.
     """
     by_id = {o.feature_id: o for o in olds}
-    length = {i: n.length_m for i, n in enumerate(news)}
+    size = {i: n.size for i, n in enumerate(news)}
     done: dict[int, Assignment] = {}
     used: set[str] = set()
 
@@ -449,12 +500,12 @@ def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, resu
 
     # 2. overlap, then splits and merges
     open_pairs = {k: c for k, c in strong.items() if k[0] not in done and k[1] not in used}
-    for i, oid, _ in _greedy(open_pairs, length):
+    for i, oid, _ in _greedy(open_pairs, size):
         notes = []
         if len(per_old[oid]) > 1:
             tie = sum(c == per_old[oid][i] for c in per_old[oid].values()) > 1
             notes.append(f"split into {len(per_old[oid])} features; kept by the "
-                         + ("longest of the pieces sharing the most" if tie else "piece sharing the most"))
+                         + ("largest of the pieces sharing the most" if tie else "piece sharing the most"))
         if len(per_new[i]) > 1:
             others = sorted(o for o in per_new[i] if o != oid)
             notes.append("joined with " + ", ".join(others))
@@ -475,7 +526,7 @@ def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, resu
         for oid, news_of in per_old.items():
             if oid in used:
                 continue
-            best = max((i for i in news_of if i in done), key=lambda i: (news_of[i], length[i]), default=None)
+            best = max((i for i in news_of if i in done), key=lambda i: (news_of[i], size[i]), default=None)
             if best is None or news_of[best] / len(by_id[oid].current) < MIN_OVERLAP:
                 continue
             target = done[best]
@@ -501,7 +552,7 @@ def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, resu
                 c = len((n.member_set & had) - by_id[oid].current)
                 if c / max(len(n.member_set), len(had)) >= MIN_OVERLAP:
                     hist[(i, oid)] = max(hist[(i, oid)], c)
-    for i, oid, _ in _greedy(hist, length):
+    for i, oid, _ in _greedy(hist, size):
         o = by_id[oid]
         take(i, o, "history", "came back" if o.status == "retired" else "")
 
@@ -559,11 +610,11 @@ def _match_kind(news: list[NewFeature], olds: list[OldFeature], taken: set, resu
 
 # ---------------------------------------------------------------- reading
 
-def members_of(merged_ids, osm_id) -> tuple:
-    """List the OpenStreetMap objects a run or lift is made of, the representative first.
+def members_of(merged_ids, own_key: str) -> tuple:
+    """List the OpenStreetMap objects a run, lift or run area is made of, the representative first.
 
-    A run or lift in the lines layer can be one OSM way, or several ways and relations that
-    merge_features.py joined into one feature. Each OSM object is written as a type letter
+    A feature can be one OSM object, or several ways and relations that
+    merge_features.py joined into one. Each OSM object is written as a type letter
     plus its OSM id: "w" for a way, "r" for a relation, "n" for a node (so "w4271938" is
     way 4271938 on openstreetmap.org). These strings are the "members" that the matching
     rules compare between loads, and they become the rows of registry.feature_members.
@@ -573,17 +624,17 @@ def members_of(merged_ids, osm_id) -> tuple:
             merged feature separated by ";" ("w1;w2;r3"), the representative (the longest
             piece, whose osm_id the row keeps) first. None or NaN if the row was never
             merged.
-        osm_id: The row's own OSM id (a way id in the lines layer). Used only when
-            merged_ids is empty, because then the feature is that single way.
+        own_key: The row's own OSM object ("w123", "r456"; see download_dem.osm_key). Used
+            only when merged_ids is empty, because then the feature is that single object.
 
     Returns:
         The members as a tuple of strings such as "w123". The first is the representative,
         which also names a new permanent id. A feature that was never merged has exactly
-        one member, "w<osm_id>".
+        one member, own_key.
     """
     if present(merged_ids) and str(merged_ids).strip():
         return tuple(m for m in str(merged_ids).split(";") if m)
-    return (f"w{int(osm_id)}",)
+    return (own_key,)
 
 
 def is_downhill(piste_type) -> bool:
@@ -599,36 +650,51 @@ def is_downhill(piste_type) -> bool:
 
 
 def read_new_features(gpkg: Path, lift_types: list[str]) -> list[NewFeature]:
-    """Read the runs and lifts from the lines layer of the GeoPackage being loaded.
+    """Read the runs, lifts and run areas from the GeoPackage being loaded.
 
-    These are the rows of ski.runs and ski.lifts. A line that is both a lift and a run is
-    counted as a lift, so every fid gets one id.
+    These are the rows of ski.runs, ski.lifts and ski.run_areas. A line that is both a lift
+    and a run is counted as a lift, so every row gets one id.
 
     Args:
         gpkg: ski_nature_merged.gpkg.
         lift_types: aerialway values that count as lifts (load_database.LIFT_TYPES).
 
     Returns:
-        The features, in fid order.
+        The features: those of the lines layer in fid order, then the run areas in fid order.
     """
     quoted = ", ".join(f"'{t}'" for t in lift_types)
-    df = pyogrio.read_dataframe(
-        gpkg, layer="lines", fid_as_index=True,
-        columns=["osm_id", "name", "piste_name", "piste_type", "piste_difficulty", "aerialway", "merged_ids"],
-        where=f"piste_type LIKE '%downhill%' OR aerialway IN ({quoted})")
-    lengths = ground_length(df.geometry.values)
+    columns = ["osm_id", "name", "piste_name", "piste_type", "piste_difficulty", "aerialway", "merged_ids"]
     out = []
-    for (fid, row), geom, length in zip(df.iterrows(), df.geometry.values, lengths):
-        if row["aerialway"] in lift_types:
-            kind, detail = "lift", row["aerialway"]
-        elif is_downhill(row["piste_type"]):
-            kind, detail = "run", row["piste_difficulty"] if present(row["piste_difficulty"]) else None
-        else:
-            continue
-        name = row["name"] if present(row["name"]) else (row["piste_name"] if present(row["piste_name"]) else None)
-        out.append(NewFeature(kind, int(fid), members_of(row["merged_ids"], row["osm_id"]), name, detail,
-                              float(length), geom))
-    return sorted(out, key=lambda n: n.fid)
+    for layer, extra, where, measure in (
+            ("lines", [], f"piste_type LIKE '%downhill%' OR aerialway IN ({quoted})", ground_length),
+            ("multipolygons", ["osm_way_id"], "piste_type LIKE '%downhill%'", ground_area)):
+        df = pyogrio.read_dataframe(gpkg, layer=layer, fid_as_index=True, columns=columns + extra, where=where)
+        found = []
+        for (fid, row), geom, size in zip(df.iterrows(), df.geometry.values, measure(df.geometry.values)):
+            if layer == "lines" and row["aerialway"] in lift_types:
+                kind, detail = "lift", row["aerialway"]
+            elif is_downhill(row["piste_type"]):
+                kind = "run" if layer == "lines" else "run_area"
+                detail = row["piste_difficulty"] if present(row["piste_difficulty"]) else None
+            else:
+                continue
+            name = row["name"] if present(row["name"]) else (row["piste_name"] if present(row["piste_name"]) else None)
+            members = members_of(row["merged_ids"], osm_key(layer, row["osm_id"], row.get("osm_way_id")))
+            found.append(NewFeature(kind, int(fid), members, name, detail, float(size), geom))
+        out += sorted(found, key=lambda n: n.fid)
+    return out
+
+
+def ground_area(geoms) -> np.ndarray:
+    """Measure polygons on the ground, on the WGS84 ellipsoid.
+
+    Args:
+        geoms: Shapely polygons or multipolygons in EPSG:4326.
+
+    Returns:
+        Their areas in square metres.
+    """
+    return np.array([abs(GEOD.geometry_area_perimeter(g)[0]) for g in shapely.orient_polygons(list(geoms))], dtype=float)
 
 
 def copy_out(psql_cmd: list[str], query: str) -> list[list[str]]:
@@ -712,7 +778,7 @@ def staging_copy_script(result: Result, staging: str) -> str:
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
     for a in result.assignments:
-        w.writerow([a.feature.fid, a.feature_id, a.feature.kind, a.rule, a.note, a.split_from or "",
+        w.writerow([a.feature.layer, a.feature.fid, a.feature.osm_key, a.feature_id, a.feature.kind, a.rule, a.note, a.split_from or "",
                     "t" if a.is_new else "f", pg_array(a.feature.members), pg_array(sorted(a.old_members))])
     assigned = buf.getvalue()
     buf = io.StringIO()
@@ -722,10 +788,10 @@ def staging_copy_script(result: Result, staging: str) -> str:
                     pg_array(sorted(c.old.current)), pg_array(sorted(c.new_members))])
     changed = buf.getvalue()
     return (STAGING_DDL.format(s=staging)
-            + f"COPY {staging}.feature_ids FROM STDIN WITH (FORMAT csv);\n{assigned}\\.\n"
+            + f"COPY {staging}.permanent_ids FROM STDIN WITH (FORMAT csv);\n{assigned}\\.\n"
             + f"COPY {staging}.id_old_changes FROM STDIN WITH (FORMAT csv, NULL '');\n{changed}\\.\n"
-            + f"UPDATE {staging}.feature_ids SET split_from = NULL WHERE split_from = '';\n"
-            + f"ANALYZE {staging}.feature_ids;\n")
+            + f"UPDATE {staging}.permanent_ids SET split_from = NULL WHERE split_from = '';\n"
+            + f"ANALYZE {staging}.permanent_ids;\n")
 
 
 def apply_statements(staging: str, snapshot_sql: str) -> list[str]:
@@ -741,30 +807,35 @@ def apply_statements(staging: str, snapshot_sql: str) -> list[str]:
         SQL statements, in order.
     """
     s, snap = staging, snapshot_sql
-    name = "coalesce(l.name, l.piste_name)"
-    detail = "CASE a.kind WHEN 'run' THEN l.piste_difficulty ELSE l.aerialway END"
+    name = "coalesce(a.name, a.piste_name)"
+    detail = "CASE a.kind WHEN 'lift' THEN a.aerialway ELSE a.piste_difficulty END"
+    # The rows of the map with an id, from every layer that has any.
+    rows = " UNION ALL ".join(
+        f"SELECT i.*, t.name, t.piste_name, t.piste_difficulty, t.aerialway, t.geom "
+        f"FROM {s}.permanent_ids i JOIN {s}.{layer} t ON i.layer = '{layer}' AND i.fid = t.fid"
+        for layer in dict.fromkeys(LAYER_OF.values()))
     member = "(m.osm_type || m.osm_id)"
     return [
         # Members that left their feature: last seen in the feature's previous snapshot.
         f"""UPDATE registry.feature_members m SET last_seen_snapshot = f.last_seen_snapshot
             FROM registry.features f
             WHERE m.feature_id = f.feature_id AND m.last_seen_snapshot IS NULL
-              AND NOT EXISTS (SELECT 1 FROM {s}.feature_ids a
+              AND NOT EXISTS (SELECT 1 FROM {s}.permanent_ids a
                               WHERE a.feature_id = m.feature_id AND {member} = ANY (a.members));""",
         f"""UPDATE registry.features f
             SET status = 'active', merged_into = NULL, name = {name}, detail = {detail},
-                last_seen_snapshot = {snap}, last_geom = l.geom
-            FROM {s}.feature_ids a JOIN {s}.lines l USING (fid)
+                last_seen_snapshot = {snap}, last_geom = a.geom
+            FROM ({rows}) a
             WHERE f.feature_id = a.feature_id AND NOT a.is_new;""",
         f"""INSERT INTO registry.features (feature_id, kind, status, name, detail, first_seen_snapshot,
                                            last_seen_snapshot, split_from, last_geom)
-            SELECT a.feature_id, a.kind, 'active', {name}, {detail}, {snap}, {snap}, a.split_from, l.geom
-            FROM {s}.feature_ids a JOIN {s}.lines l USING (fid) WHERE a.is_new;""",
+            SELECT a.feature_id, a.kind, 'active', {name}, {detail}, {snap}, {snap}, a.split_from, a.geom
+            FROM ({rows}) a WHERE a.is_new;""",
         f"""UPDATE registry.features f SET status = c.status, merged_into = nullif(c.merged_into, '')
             FROM {s}.id_old_changes c WHERE f.feature_id = c.feature_id;""",
         f"""INSERT INTO registry.feature_members (feature_id, osm_type, osm_id, first_seen_snapshot)
             SELECT a.feature_id, left(x, 1), substr(x, 2)::bigint, {snap}
-            FROM {s}.feature_ids a, unnest(a.members) AS x
+            FROM {s}.permanent_ids a, unnest(a.members) AS x
             WHERE NOT EXISTS (SELECT 1 FROM registry.feature_members m
                               WHERE m.feature_id = a.feature_id AND m.last_seen_snapshot IS NULL
                                 AND {member} = x)
@@ -772,7 +843,7 @@ def apply_statements(staging: str, snapshot_sql: str) -> list[str]:
             DO UPDATE SET last_seen_snapshot = NULL;""",
         f"""INSERT INTO registry.match_log
             SELECT now(), {snap}, feature_id, kind, rule, old_members, members, nullif(note, '')
-            FROM {s}.feature_ids;""",
+            FROM {s}.permanent_ids;""",
         f"""INSERT INTO registry.match_log
             SELECT now(), {snap}, feature_id, kind, rule, old_members, new_members, nullif(note, '')
             FROM {s}.id_old_changes;""",
@@ -795,7 +866,7 @@ def links(members) -> str:
 def review_rows(result: Result) -> list[dict]:
     """Build the review file rows: every decision except exact.
 
-    On the first load (every id new) only BOOTSTRAP_SAMPLE rows are kept.
+    On the first load (every id new) only BOOTSTRAP_SAMPLE rows of each kind are kept.
 
     Args:
         result: What match() decided.
@@ -823,7 +894,7 @@ def review_rows(result: Result) -> list[dict]:
                      "links_before": links(o.current), "links_after": links(c.new_members),
                      "map_link": map_link(o.geom)})
     if result.bootstrap:
-        rows = rows[:BOOTSTRAP_SAMPLE]
+        rows = [row for kind in KINDS for row in [r for r in rows if r["kind"] == kind][:BOOTSTRAP_SAMPLE]]
     return rows
 
 
@@ -847,7 +918,7 @@ th{font-size:12px;color:var(--muted)} a{color:var(--accent);text-decoration:none
 </style></head><body>
 <header><h1>Feature id review</h1><div class="meta" id="meta"></div>
 <div class="controls"><select id="rule"><option value="">All decisions</option></select>
-<select id="kind"><option value="">Runs and lifts</option><option>run</option><option>lift</option></select>
+<select id="kind"><option value="">All kinds</option><option>run</option><option>lift</option><option>run_area</option></select>
 <input id="q" type="search" placeholder="Filter by id, name, OSM id, note..."></div>
 <div class="meta" id="count"></div></header>
 <main><table><thead><tr><th>Decision</th><th>Kind</th><th>Id</th><th>Name before</th><th>Name after</th>
@@ -872,7 +943,10 @@ for(const id of ['rule','kind','q'])$(id).oninput=render;render();
 
 
 def write_review(out: Path, result: Result, snapshot: str | None) -> int:
-    """Write feature_ids_review.csv and feature_ids_review.html.
+    """Write feature_ids_review.csv and feature_ids_review.html, unless there is nothing to review.
+
+    When every feature was found again exactly, the files stay as they are, so that the last
+    decisions that need a look can still be found after the same map was loaded again.
 
     Args:
         out: The output directory.
@@ -880,9 +954,11 @@ def write_review(out: Path, result: Result, snapshot: str | None) -> int:
         snapshot: OSM snapshot time, shown on the page.
 
     Returns:
-        The number of rows written.
+        The number of rows written; 0 if the files were left alone.
     """
     rows = review_rows(result)
+    if not rows and all((out / f"feature_ids_review.{kind}").exists() for kind in ("csv", "html")):
+        return 0
     write_csv(out / "feature_ids_review.csv", rows)
     counts = "; ".join(f"{k}: " + ", ".join(f"{n:,} {r}" for r, n in sorted(v.items()))
                        for k, v in result.counts().items())
@@ -900,7 +976,7 @@ def write_review(out: Path, result: Result, snapshot: str | None) -> int:
 # ---------------------------------------------------------------- entry points
 
 def assign(gpkg: Path, psql_cmd: list[str], lift_types: list[str]) -> Result:
-    """Match the GeoPackage's runs and lifts against the registry.
+    """Match the GeoPackage's runs, lifts and run areas against the registry.
 
     Args:
         gpkg: The GeoPackage being loaded.
@@ -912,10 +988,10 @@ def assign(gpkg: Path, psql_cmd: list[str], lift_types: list[str]) -> Result:
     """
     new = read_new_features(gpkg, lift_types)
     old, taken = read_registry(psql_cmd)
-    log.info("matching %s runs and lifts against %s registry ids", f"{len(new):,}", f"{len(old):,}")
+    log.info("matching %s runs, lifts and run areas against %s registry ids", f"{len(new):,}", f"{len(old):,}")
     result = match(new, old, taken)
     for kind, c in result.counts().items():
-        log.info("  %-4s %s", kind, ", ".join(f"{n:,} {r}" for r, n in sorted(c.items())))
+        log.info("  %-8s %s", kind, ", ".join(f"{n:,} {r}" for r, n in sorted(c.items())))
     return result
 
 

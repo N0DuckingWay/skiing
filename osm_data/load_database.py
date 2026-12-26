@@ -26,10 +26,13 @@ default one named "skiing":
                     there is no elevation data), and run_features (terrain.run_features
                     with feature_id; only when run features were loaded). The views of
                     runs say in mapped_as whether a run is mapped as a line or an area.
-                    runs, lifts and run_features carry feature_id, the permanent id from
-                    the registry (NULL for run areas and run routes, which have none).
-    registry        permanent ids for runs and lifts (see feature_ids.py). Created once
-                    and updated by every load, never replaced.
+                    runs, run_areas, lifts and run_features carry feature_id, the permanent
+                    id from the registry (NULL for run routes, which have none).
+    registry        permanent ids for runs, lifts and run areas (see feature_ids.py). Created
+                    once and updated by every load, never replaced.
+
+The ratings of the difficulty model are in a schema of their own, ratings, which
+difficulty_model/load_ratings.py fills. A load of the map leaves it alone.
 
 If ski_elevation.gpkg is missing the load goes ahead without terrain data, with a warning.
 If it was built from a different ski_nature_merged.gpkg, or by an older elevation.py that
@@ -140,8 +143,8 @@ RUN_AREA_ELEVATION = ({c: typ for c, typ in LINE_ELEVATION.items() if c != "head
 AREA_ELEVATION = {"ele_min": "float8", "ele_max": "float8", "ele_mean": "float8", "dem_res_m": "float8",
                   "flags": "text"}
 
-# Views whose rows have a permanent id (osm.feature_ids, joined as "ids").
-FEATURE_ID_VIEWS = ("runs", "lifts")
+# Views whose rows have a permanent id (osm.permanent_ids, joined as "ids").
+FEATURE_ID_VIEWS = ("runs", "run_areas", "lifts")
 
 # Views over the loaded tables: name -> (layer, elevation columns, select list, WHERE).
 # Lengths and areas are measured on the WGS84 ellipsoid.
@@ -154,7 +157,7 @@ VIEW_PARTS = {
                ST_Length(t.geom::geography) AS length_m,
                t.merged_ids, t.other_tags AS tags""", IS_DOWNHILL),
     # Runs mapped as areas. Kept apart from the centerlines, not linked to them.
-    "run_areas": ("multipolygons", RUN_AREA_ELEVATION, """t.fid, t.osm_id, t.osm_way_id, 'area' AS mapped_as,
+    "run_areas": ("multipolygons", RUN_AREA_ELEVATION, """ids.feature_id, t.fid, t.osm_id, t.osm_way_id, 'area' AS mapped_as,
                coalesce(t.name, t.piste_name) AS name,
                t.piste_difficulty AS difficulty, t.piste_grooming AS grooming, t.gladed,
                ST_Area(t.geom::geography) AS area_m2,
@@ -196,7 +199,7 @@ def views(terrain: bool) -> dict[str, str]:
             extra = [f"NULL::{typ} AS {c if c != 'flags' else 'elevation_flags'}" for c, typ in elevation.items()]
             join = ""
         if name in FEATURE_ID_VIEWS:
-            join = f"LEFT JOIN osm.feature_ids ids ON ids.fid = t.fid {join}"
+            join = f"LEFT JOIN osm.permanent_ids ids ON ids.layer = '{layer}' AND ids.fid = t.fid {join}"
         out[name] = f"""
         SELECT {columns},
                {", ".join(extra)}, t.geom
@@ -205,13 +208,12 @@ def views(terrain: bool) -> dict[str, str]:
     return out
 
 
-# Run coverage shares and elevation per run (terrain.run_features), with the permanent id
-# of run lines. Run areas and run routes have no permanent id, so feature_id is NULL there.
+# Run coverage shares and elevation per run (terrain.run_features), with the permanent id of
+# run lines and run areas. Run routes have none, so feature_id is NULL there.
 RUN_FEATURES_VIEW = """
         SELECT ids.feature_id, rf.*
         FROM terrain.run_features rf
-        LEFT JOIN osm.lines l ON rf.layer = 'lines' AND l.osm_id = substr(rf.osm_key, 2)
-        LEFT JOIN osm.feature_ids ids ON ids.fid = l.fid"""
+        LEFT JOIN osm.permanent_ids ids ON ids.layer = rf.layer AND ids.osm_key = rf.osm_key"""
 
 
 def all_views(terrain: bool, run_features: bool) -> dict[str, str]:
@@ -242,6 +244,17 @@ def find_tool(name: str) -> str:
     if kegs:
         return max(kegs, key=lambda p: int(p.split("@")[1].split("/")[0]))
     sys.exit(f"Missing {name}. Install PostgreSQL: brew install postgresql@18 postgis")
+
+
+def require_server() -> None:
+    """Stop with a clear message, rather than waiting at a password prompt, if no server answers.
+
+    Raises:
+        SystemExit: If PostgreSQL isn't running.
+    """
+    os.environ.setdefault("PGCONNECT_TIMEOUT", "10")
+    if subprocess.run([find_tool("pg_isready"), "-q"]).returncode:
+        sys.exit("PostgreSQL isn't running. Start it: brew services start postgresql@18")
 
 
 def psql_cmd(psql: str, dbname: str) -> list[str]:
@@ -609,7 +622,8 @@ def swap_in(psql: str, dbname: str, signature: dict, counts: dict, merge_info: d
         run_features: Whether terrain_new holds the run features (adds ski.run_features).
     """
     snapshot = merge_info.get("input_snapshot")
-    old_tables = ", ".join(f"osm.{t}" for t in [*LAYERS, "load_info", "feature_ids"])
+    # feature_ids is what permanent_ids was called before run areas had ids.
+    old_tables = ", ".join(f"osm.{t}" for t in [*LAYERS, "load_info", "permanent_ids", "feature_ids"])
     old_terrain = ", ".join(f"terrain.{t}" for t in TERRAIN_TABLES)
     statements = [
         # Hides the "already exists, skipping" notices from the IF EXISTS statements.
@@ -656,11 +670,7 @@ def main() -> None:
     if not shutil.which("ogr2ogr"):
         sys.exit("Missing ogr2ogr. Install GDAL (conda install gdal).")
     psql = find_tool("psql")
-    # Fail with a clear message rather than waiting at a password prompt.
-    os.environ.setdefault("PGCONNECT_TIMEOUT", "10")
-    ready = subprocess.run([find_tool("pg_isready"), "-q"])
-    if ready.returncode:
-        sys.exit("PostgreSQL isn't running. Start it: brew services start postgresql@18")
+    require_server()
 
     terrain = terrain_inputs(args.data_dir, gpkg)
     ensure_database(psql, args.dbname)
@@ -684,7 +694,8 @@ def main() -> None:
     loaded_runs = bool(terrain) and "run_features" in terrain
     swap_in(psql, args.dbname, signature, counts, merge_info, terrain=bool(terrain), run_features=loaded_runs)
     review = feature_ids.write_review(gpkg.parent, ids, merge_info.get("input_snapshot"))
-    log.info("wrote %s rows to %s", f"{review:,}", gpkg.parent / "feature_ids_review.csv")
+    log.info(*(("wrote %s rows to %s", f"{review:,}", gpkg.parent / "feature_ids_review.csv") if review
+               else ("every id was found again exactly; the review files stay as they are",)))
 
     size = sql(psql, args.dbname,
                "SELECT pg_size_pretty(pg_database_size(current_database()));")

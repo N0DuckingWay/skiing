@@ -1,8 +1,8 @@
-"""Tests for load_database.py: the elevation columns of the ski views, the check for old files and
-the tables of the elevation layers.
+"""Tests for load_database.py: the elevation columns of the ski views, the check for old files, the
+tables of the elevation layers, and whole loads of a small map.
 
-Nothing here needs PostgreSQL: the views are checked as SQL text, and a stand-in for psql writes
-down what ogr2ogr sends it.
+Only the whole loads need PostgreSQL, and are skipped without it. For the rest the views are checked as
+SQL text, and a stand-in for psql writes down what ogr2ogr sends it.
 
 Run with:  python -m pytest osm_data/tests
 """
@@ -19,6 +19,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import db_fixtures as dbf  # noqa: E402
+import feature_ids  # noqa: E402
 import load_database as ld  # noqa: E402
 import test_elevation as te  # noqa: E402
 from elevation import BAND_COLUMNS, file_signature  # noqa: E402
@@ -203,3 +205,120 @@ def test_measured_points_of_areas_are_indexed(tmp_path, monkeypatch):
         ("area_path_samples_geom", "area_path_samples", "USING gist ", "geom"),
         ("area_paths_key", "area_paths", "", "layer, osm_key"),
         ("area_paths_geom", "area_paths", "USING gist ", "geom")]
+
+
+def test_views_look_for_an_id_in_their_own_layer():
+    for terrain in (True, False):
+        found = ld.views(terrain)
+        for name, layer in (("runs", "lines"), ("lifts", "lines"), ("run_areas", "multipolygons")):
+            assert f"ids.layer = '{layer}' AND ids.fid = t.fid" in found[name] and "ids.feature_id" in found[name]
+        assert "feature_id" not in found["run_routes"] + found["resorts"]
+
+
+# ---------------------------------------------------------------- whole loads
+
+def load(data: Path, dbname: str, monkeypatch) -> None:
+    """Load <data>/out/ski_nature_merged.gpkg into a database."""
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "argv", ["load_database.py", "--data-dir", str(data), "--dbname", dbname])
+        ld.main()
+
+
+def small_map(data: Path, area_way: str = "10", snapshot: str = dbf.SNAPSHOT) -> None:
+    """Write a map with two runs, a lift and two run areas.
+
+    Args:
+        data: The data folder.
+        area_way: The OSM way of the first area.
+        snapshot: The moment the map is of.
+    """
+    (data / "out").mkdir(exist_ok=True)
+    line = te.shapely.LineString([(-106.0, 39.6), (-106.0, 39.61)])
+    dbf.write_map(data / "out" / ld.INPUT_NAME, lines=[
+        {"osm_id": "10", "geometry": line, "piste_type": "downhill", "piste_difficulty": "easy", "name": "Line"},
+        {"osm_id": "11", "geometry": line, "aerialway": "gondola", "name": "Lift"},
+        {"osm_id": "12", "geometry": line, "piste_type": "downhill", "merged_ids": "w12;w13"}], areas=[
+        {"osm_way_id": area_way, "geometry": dbf.square(-106.0, 39.6), "piste_type": "downhill", "name": "Bowl",
+         "piste_difficulty": "expert"},
+        {"osm_id": "20", "geometry": dbf.square(-105.9, 39.6), "piste_type": "downhill"}], snapshot=snapshot)
+
+
+IDS = "SELECT feature_id, fid, name FROM ski.{} ORDER BY fid"
+
+
+@dbf.needs_database
+def test_lines_and_areas_with_the_same_fid_have_their_own_ids(tmp_path, monkeypatch):
+    small_map(tmp_path)
+    with dbf.temp_database() as name:
+        load(tmp_path, name, monkeypatch)
+        assert dbf.query(name, IDS.format("runs")) == [["w10", "1", "Line"], ["w12", "3", ""]]
+        assert dbf.query(name, IDS.format("lifts")) == [["w11", "2", "Lift"]]
+        assert dbf.query(name, IDS.format("run_areas")) == [["w10-2", "1", "Bowl"], ["r20", "2", ""]]
+        assert dbf.query(name, "SELECT feature_id, kind, status, detail, GeometryType(last_geom) FROM registry.features "
+                               "ORDER BY 1") == [
+            ["r20", "run_area", "active", "", "MULTIPOLYGON"], ["w10", "run", "active", "easy", "LINESTRING"],
+            ["w10-2", "run_area", "active", "expert", "MULTIPOLYGON"], ["w11", "lift", "active", "gondola", "LINESTRING"],
+            ["w12", "run", "active", "", "LINESTRING"]]
+        # The same for the view of the surroundings, which this small map has no file for.
+        dbf.query(name, """CREATE SCHEMA IF NOT EXISTS terrain; CREATE TABLE terrain.run_features (layer text, osm_key text);
+            INSERT INTO terrain.run_features VALUES ('lines', 'w10'), ('multipolygons', 'w10'), ('multipolygons', 'r20'),
+            ('multilinestrings', 'r5')""")
+        assert dbf.query(name, f"SELECT layer, osm_key, feature_id FROM ({ld.RUN_FEATURES_VIEW}) v ORDER BY 1, 2") == [
+            ["lines", "w10", "w10"], ["multilinestrings", "r5", ""], ["multipolygons", "r20", "r20"],
+            ["multipolygons", "w10", "w10-2"]]
+        dbf.query(name, "DROP TABLE terrain.run_features")
+        # The first area is drawn again as another way: the same name and place, so the same id.
+        small_map(tmp_path, area_way="99", snapshot="2026-02-01T00:00:00Z")
+        load(tmp_path, name, monkeypatch)
+        assert dbf.query(name, IDS.format("run_areas")) == [["w10-2", "1", "Bowl"], ["r20", "2", ""]]
+        assert dbf.query(name, IDS.format("runs"))[0][0] == "w10"
+        assert dbf.query(name, "SELECT osm_id FROM registry.feature_members WHERE feature_id = 'w10-2' "
+                               "AND last_seen_snapshot IS NULL") == [["99"]]
+
+
+@dbf.needs_database
+def test_registry_made_before_run_areas_had_ids_takes_them(tmp_path, monkeypatch):
+    small_map(tmp_path)
+    kinds = "SELECT kind, count(*) FROM registry.features GROUP BY 1 ORDER BY 1"
+    with dbf.temp_database() as name:
+        with monkeypatch.context() as patch:            # a load as it was then: only runs and lifts
+            patch.setattr(feature_ids, "KINDS", ("run", "lift"))
+            load(tmp_path, name, monkeypatch)
+        dbf.query(name, "ALTER TABLE registry.features DROP CONSTRAINT features_kind_check, "
+                        "ADD CONSTRAINT features_kind_check CHECK (kind IN ('run', 'lift'));"
+                        "UPDATE osm.load_info SET signature = '{}'")
+        assert dbf.query(name, kinds) == [["lift", "1"], ["run", "2"]]
+        load(tmp_path, name, monkeypatch)
+        assert dbf.query(name, kinds) == [["lift", "1"], ["run", "2"], ["run_area", "2"]]
+        assert dbf.query(name, "SELECT feature_id, rule FROM registry.match_log WHERE kind = 'run' ORDER BY loaded_at, 1") == [
+            ["w10", "new"], ["w12", "new"], ["w10", "exact"], ["w12", "exact"]]
+        assert len((tmp_path / "out" / "feature_ids_review.csv").read_text().splitlines()) == 3    # both areas, and the header
+
+
+@dbf.needs_database
+def test_review_files_stay_when_nothing_changed(tmp_path, monkeypatch):
+    small_map(tmp_path)
+    review = tmp_path / "out" / "feature_ids_review.csv"
+    with dbf.temp_database() as name:
+        load(tmp_path, name, monkeypatch)
+        first = review.read_text()
+        assert len(first.splitlines()) == 6         # every id is new
+        dbf.query(name, "UPDATE osm.load_info SET signature = '{}'")
+        load(tmp_path, name, monkeypatch)           # every id is found again exactly
+        assert review.read_text() == first
+        assert dbf.query(name, "SELECT rule, count(*) FROM registry.match_log GROUP BY 1 ORDER BY 1") == [["exact", "5"], ["new", "5"]]
+
+
+@dbf.needs_database
+def test_loader_from_before_run_areas_had_ids_fails_without_a_change(tmp_path, monkeypatch):
+    small_map(tmp_path)
+    with dbf.temp_database() as name:
+        load(tmp_path, name, monkeypatch)
+        # What that loader did in one transaction: it closed the members it had not staged, then dropped the schema.
+        with pytest.raises(SystemExit, match="cannot drop schema osm"):
+            dbf.query(name, f"""BEGIN; UPDATE registry.feature_members SET last_seen_snapshot = now();
+                {"".join(f"DROP VIEW IF EXISTS ski.{view};" for view in ld.VIEWS)}
+                DROP TABLE IF EXISTS {", ".join(f"osm.{t}" for t in [*ld.LAYERS, "load_info", "feature_ids"])};
+                DROP SCHEMA osm; COMMIT;""")
+        assert dbf.query(name, "SELECT count(*) FROM registry.feature_members WHERE last_seen_snapshot IS NULL") == [["6"]]
+        assert dbf.query(name, IDS.format("run_areas")) == [["w10-2", "1", "Bowl"], ["r20", "2", ""]]
