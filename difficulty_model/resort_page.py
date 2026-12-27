@@ -37,7 +37,8 @@ const CLOSE = 1.6, CLOSEST = 0.25;              // distance of the camera from a
 const MIN_LOOK = 0.02;                          // nearer to its centre, or below it, the camera gives no direction (lookFrom);
                                                 // the wheel stops at 0.01, and the eye can then lie below the centre
 const BARS_M = [200, 500, 1000, 2000];          // lengths of the scale bar
-const AT_FIRST = { resort: null, run: null, model: null, mode: "diff", only: 0, cls: null, x: 1 };     // without an address
+const AT_FIRST = { resort: null, run: null, model: null, mode: "diff", only: 0, cls: null, x: 1,
+  as: null };                                   // without an address; as: the resort where the runs are rated, null for their own
 const CHOICES = { model: [1, 2, 3], mode: ["diff", "official", "model"], only: [0, 1], cls: [0, 1, 2, 3],
   x: [1, 1.5, 2] };                             // what an address may say
 const CLASS_GROUPS = ["c0", "c1", "c2", "c3", "none"];
@@ -52,8 +53,9 @@ const EXTRAPOLATED = ["unrated", "freeride"];   // kinds with a prediction but w
 const RANKS = { slope_p90_grp_rank: "Steepest tenth", steepest_100m_grp_rank: "Steepest 100 m" };      // ranks beside other runs
 const MAX_RATIO = 5, LINE_POINTS = 500;         // of the height profile: how much larger heights are at most; points of its line
 const OSM = "https://www.openstreetmap.org";
-const EVIDENCE = { dev: "development", test: "test", dev_area: "development (areas)", test_area: "test (areas)" };
-                                                // what a comparison is worth, lines and areas apart; never added up
+const EVIDENCE = { dev: "development", test: "test", dev_area: "development (areas)", test_area: "test (areas)",
+  moved: "rated there", moved_area: "rated there (areas)" };    // what a comparison is worth, lines and areas apart; never added
+                                                // up. moved: a run as if at another resort, compared with its rating here
 const COUNTED = { ...EVIDENCE, other: "without a comparison", other_area: "without a comparison (areas)" };
 
 // ---------- one resort
@@ -148,11 +150,120 @@ function joined(lines) {
 const barLength = width => BARS_M.reduce((best, own) =>         // of the scale bar: about a quarter of the ground's width
   Math.abs(own - width / 4) < Math.abs(best - width / 4) ? own : best);
 
+// ---------- a run as if it lay at another resort. The definition is that of run_groups.context_features, after this one run was
+// added to the group there. rules: what as_if.js holds (what_if.shared); own: slope, steepest 100 m, length and vertical of the
+// run, and how high its top is above the lowest run of its own group; group: an entry of rules.groups.
+
+function quantile(values, share) {              // of sorted values, linear between two of them, as pandas has it
+  const at = (values.length - 1) * share, low = Math.floor(at), next = Math.min(low + 1, values.length - 1);
+  return values[low] + (values[next] - values[low]) * (at - low);
+}
+
+function rankAmong(values, own) {               // of own among the values and itself: 1 = the highest; equal ones share theirs
+  if (own === null) return null;
+  const below = values.filter(value => value < own).length, equal = 1 + values.filter(value => value === own).length;
+  return (below + (equal + 1) / 2) / (values.length + 1);
+}
+
+function groupFigures(own, group, rules) {      // the resort-related predictors there: block G of model_config.py
+  const [slope, steepest, length, vertical, top] = own, n = group.n + 1, small = n < rules.min_runs;
+  const slopes = [...group.s, ...(slope === null ? [] : [slope])].sort((a, b) => a - b);
+  const median = quantile(slopes, 0.5), iqr = quantile(slopes, 0.75) - quantile(slopes, 0.25);
+  const high = Math.max(group.high, top);       // a run that rises above everything there makes that mountain higher
+  const z = (slope - median) / (iqr / rules.iqr_per_sd);        // endless where the quartiles are equal, hence the limit
+  const figures = { grp_n_runs: n, grp_vertical_m: high, grp_slope_p90_median: median, grp_slope_p90_iqr: iqr,
+    slope_p90_grp_rank: rankAmong(group.s, slope),
+    slope_p90_grp_z: slope === null ? null : slope === median ? 0 : Math.max(-rules.z_limit, Math.min(rules.z_limit, z)),
+    steepest_100m_grp_rank: rankAmong(group.t, steepest), length_grp_rank: rankAmong(group.l, length),
+    vertical_grp_rank: rankAmong(group.v, vertical), ele_top_rel: high ? top / high : null };
+  if (small) for (const column of Object.keys(figures)) figures[column] = null;
+  return { ...figures, ctx_missing: Number(small) };
+}
+
+const sigmoid = value => 1 / (1 + Math.exp(-value));
+const plusFloor = (proba, floor) => proba.map(own => (own + floor) / (1 + proba.length * floor));
+const steps = limits => [...limits, 1].map((limit, k) => limit - (k ? limits[k - 1] : 0));     // P(y <= k) of each k -> P(y = k)
+
+function softmax(values) {
+  const most = Math.max(...values), powers = values.map(value => Math.exp(value - most));
+  return powers.map(power => power / powers.reduce((a, b) => a + b));
+}
+
+function leafOf(tree, values) {                 // values: 32-bit numbers, as the splits are; null: missing
+  let node = 0;
+  while (tree.f[node] >= 0) {
+    const value = values[tree.f[node]], left = value === null ? tree.d[node] === 1 : value < tree.t[node];
+    node = left ? tree.l[node] : tree.r[node];
+  }
+  return tree.t[node];
+}
+
+function firstSums(inputs, fixed, figures) {    // of a logit or a network: what the other predictors add, and what these add
+  const sums = [...fixed];
+  for (const [column, step] of Object.entries(inputs)) {
+    let value = figures[column];
+    if (value !== null && step.clip) value = Math.max(step.clip[0], Math.min(step.clip[1], value));
+    if (value === null && step.fill !== null) value = step.fill;
+    if (step.log) value = Math.log1p(value);
+    if (step.share) value /= 100;
+    if (step.indicator) value = Number(value > 0);
+    step.weights.forEach((weight, unit) => { sums[unit] += weight * (value - step.mean) / step.scale; });
+  }
+  return sums;
+}
+
+function modelAs(model, values, fixed, figures) {       // the probabilities of one exported model, before its temperature
+  if (model.kind === "trees") {
+    const row = model.columns.map(column => values[column] === null ? null : Math.fround(values[column]));
+    const harder = model.thresholds.map(({ base, trees }) =>
+      sigmoid(trees.reduce((sum, tree) => sum + leafOf(tree, row), base)));
+    for (let k = 1; k < harder.length; k += 1) harder[k] = Math.min(harder[k], harder[k - 1]);
+    return plusFloor(steps(harder.map(share => 1 - share)), model.floor);
+  }
+  const sums = firstSums(model.inputs, fixed, figures);
+  if (model.kind === "logit") return plusFloor(steps(model.cuts.map(cut => sigmoid(cut - sums[0]))), model.floor);
+  return softmax(model.layers.reduce((before, { weights, bias }) => {
+    const units = before.map(value => Math.max(0, value));      // what a layer hands on to the next
+    return bias.map((start, to) => units.reduce((sum, value, from) => sum + value * weights[from][to], start)); }, sums));
+}
+
+function probabilitiesAs(inputs, figures, rules) {      // inputs: the field wi of a run; per candidate, null without an export
+  const values = { ...figures };
+  rules.columns.forEach((column, i) => { values[column] = inputs.x[i]; });
+  return rules.models.map((model, m) => {
+    if (!model) return null;
+    const proba = modelAs(model, values, inputs.fixed[m], figures);
+    return model.temperature === null ? proba
+      : softmax(proba.map(own => Math.log(Math.max(own, rules.logit_clip)) / model.temperature)); });
+}
+
+function ratedAs(run, group, rules) {           // c, p: as in the file of a resort, null for a model without an export
+  const figures = groupFigures(run.wi.own, group, rules), all = probabilitiesAs(run.wi, figures, rules);
+  return { figures, c: all.map(proba => proba && proba.indexOf(Math.max(...proba))),
+    p: all.map(proba => proba && proba.map(own => Math.round(1000 * own))) };
+}
+
+const GROUP_COLUMNS = ["grp_n_runs", "grp_vertical_m", "grp_slope_p90_median", "grp_slope_p90_iqr", "slope_p90_grp_rank",
+  "slope_p90_grp_z", "steepest_100m_grp_rank", "length_grp_rank", "vertical_grp_rank", "ele_top_rel",
+  "ctx_missing"];                               // in the order of the field here.g
+
+// The run with its ratings there, and in `here` those at its own resort, by the same models. group: null when the run is compared
+// with the same runs there. Never give its own group: the run would count twice. A run without a prediction gets none.
+function movedWay(run, group, rules) {
+  if (!run.wi) return { ...run, evidence: "" };
+  const { c, p, g } = run.wi.here, atHome = Object.fromEntries(GROUP_COLUMNS.map((column, i) => [column, g[i]]));
+  const there = group ? ratedAs(run, group, rules) : { c, p, figures: atHome };
+  return { ...run, ...there, here: { c, p }, evidence: run.area ? "moved_area" : "moved",
+    w: [...(there.figures.ctx_missing ? ["tiny_group"] : []), ...run.w.filter(code => code !== "tiny_group")] };
+}
+
 // ---------- colours, counts and filters
 
+const reference = (run, m) => run.here ? run.here.c[m] : run.y;         // what a model's class is compared with
+
 function difference(run, m) {
-  const model = run.c ? run.c[m] : null;
-  return run.y === null || model === null ? null : model - run.y;
+  const model = run.c ? run.c[m] : null, other = reference(run, m);
+  return other === null || model === null ? null : model - other;
 }
 
 function groupOf(run, mode, m) {
@@ -165,7 +276,8 @@ function groupOf(run, mode, m) {
   return level === null ? "none" : "c" + level;
 }
 
-// Whether the filters leave a run in. only: those the model rates differently; cls: those of this official class, or null.
+// Whether the filters leave a run in. only: those the model rates differently (see difference); cls: those of this official
+// class, or null.
 function isKept(run, only, cls, m) {
   return (!only || Boolean(difference(run, m))) && (cls === null || groupOf(run, "official", m) === "c" + cls);
 }
@@ -194,9 +306,9 @@ function counts(runs, m, evidence) {            // numbers of runs, by the rules
     within_one: which(by => Math.abs(by) <= 1), within_two: which(by => Math.abs(by) <= 2) };
 }
 
-function crossTable(runs, m, evidence) {        // a row per official class, in it a number of runs per class of the model
+function crossTable(runs, m, evidence) {        // a row per class of reference(), in it a number of runs per class of the model
   const table = [0, 1, 2, 3].map(() => [0, 0, 0, 0]);
-  for (const run of compared(runs, m, evidence)) table[run.y][run.c[m]] += 1;
+  for (const run of compared(runs, m, evidence)) table[reference(run, m)][run.c[m]] += 1;
   return table;
 }
 
@@ -220,8 +332,8 @@ function judgement(n, average) {                // what to make of the shares of
   return `Most differences here go one way. The resort may simply rate ${average > 0 ? "softer" : "harder"} than others.`;
 }
 
-function disagreements(runs, m, evidence) {     // keys; first those most classes apart, then the least sure of the official class
-  const far = run => Math.abs(difference(run, m)), given = run => run.p[m][run.y];
+function disagreements(runs, m, evidence) {     // keys; first those most classes apart, then the least sure of reference()
+  const far = run => Math.abs(difference(run, m)), given = run => run.p[m][reference(run, m)];
   return compared(runs, m, evidence).filter(run => difference(run, m)).sort((a, b) => far(b) - far(a) || given(a) - given(b))
     .map(run => run.k);
 }
@@ -230,7 +342,8 @@ function listRows(runs, m, evidence, figures) { // what the list of disagreement
   const own = new Map(runs.map(run => [run.k, run]));
   return disagreements(runs, m, evidence).map(key => {
     const run = own.get(key);
-    return { key, name: run.n, official: run.y, model: run.c[m], by: difference(run, m), given: run.p[m][run.y],
+    const official = reference(run, m);         // of a moved run its rating here
+    return { key, name: run.n, official, model: run.c[m], by: difference(run, m), given: run.p[m][official],
       steepest: figureOf(run, "p90_grade_pct", figures) }; });
 }
 
@@ -270,11 +383,15 @@ function linksOf(run) {                         // own: its page, its history an
 function kindText(run, kinds, drops) {          // what the prediction for a run is worth, or why it has none
   const { text } = kinds[run.kind];
   if (run.kind === "dropped") return `${text} ${drops[run.drop]}.`;
+  if (run.here) return "Rated by the finished model, here and there, so that the two can be compared. "
+    + `It was ${run.kind === "dev_unseen" ? "" : "not "}trained on this run.`;
   if (!EXTRAPOLATED.includes(run.kind)) return text;
   return `${text} ${run.seen ? "The model trained on other runs of this resort." : "The model never saw this resort."}`;
 }
 
-function verdict(run, classes, m) {             // the official rating beside that of the model; "" where neither is shown
+// The official rating beside that of the model; "" where neither is shown. Of a moved run its rating there beside that here.
+// there: the label of the other resort; title: the name of the candidate. Both are for moved runs only.
+function verdict(run, classes, m, there = null, title = "") {
   if (run.kind === "held_back") return "";
   const mapped = run.y !== null && run.raw && run.raw.trim().toLowerCase() !== classes[run.y] ? ` (mapped as ${run.raw})` : "";
   const official = run.y !== null ? capital(classes[run.y]) + mapped : run.raw || (run.kind === "unrated" ? "none"
@@ -282,19 +399,24 @@ function verdict(run, classes, m) {             // the official rating beside th
       + "this one may be a second drawing of it" : null);       // twin: a run that was left out; the file has no rating of it
   const parts = official ? [`Official: ${official}.`] : [];
   if (!run.c) return [...parts, "No prediction."].join(" ");
-  const by = difference(run, m), model = `Model: ${capital(classes[run.c[m]])}`;
+  const by = difference(run, m);
+  if (run.here) return [...parts, `${title} at ${there}: ${capital(classes[run.c[m]])}, ${byWords(by)}`
+    + (by ? ` than here (${capital(classes[run.here.c[m]])}).` : " as here.")].join(" ");
+  const model = `Model: ${capital(classes[run.c[m]])}`;
   if (by === null) return [...parts, `${model}.`].join(" ");
   const given = `The model gave ${capital(classes[run.y])} ${percent(run.p[m][run.y])}.`;
   return [...parts, `${model}, ${byWords(by)}.`, given].join(" ");
 }
 
-function betweenModels(run, classes) {          // whether the three candidates give a run the same class
-  if (!run.c) return "";
+function betweenModels(run, classes) {          // whether the candidates that rate a run give it the same class
+  const rated = (run.c || []).filter(own => own !== null).length;
+  if (rated < 2) return "";
   const times = classes.map((name, level) => [run.c.filter(own => own === level).length, capital(name)])
     .filter(([n]) => n).sort((a, b) => b[0] - a[0]);
-  if (times.length === 1) return `All three models say ${times[0][1]}.`;
+  if (times.length === 1) return `${rated === 2 ? "Both" : "All three"} models say ${times[0][1]}.`;
   return "The models disagree with each other: "
-    + (times.length === 2 ? `two say ${times[0][1]}, one says ${times[1][1]}.` : "each gives another rating.");
+    + (rated === 2 ? `one says ${times[0][1]}, one says ${times[1][1]}.` : times.length === 2
+      ? `two say ${times[0][1]}, one says ${times[1][1]}.` : "each gives another rating.");
 }
 
 const isStraight = run => run.w.includes("path_straight");      // an area without a way down, measured in one direction
@@ -309,8 +431,10 @@ function areaNote(run) {                        // what the figures of a run are
 
 const mappedAs = run => run.area ? "area" : "line";     // the key of what the index says about lines and areas apart
 
-function trustText(trust, m, run) {             // how often development runs as sure as this one got their official rating
+// How often development runs as sure as this one got their official rating. there: as for verdict().
+function trustText(trust, m, run, there = null) {
   if (!run.p) return "";
+  if (run.here) return `Nobody rated this run at ${there}, so this cannot be checked.`;
   if (EXTRAPOLATED.includes(run.kind)) return "This prediction cannot be checked: the run has no rating on the scale, and such "
     + "runs may differ from the rated ones the models learned from.";
   const sure = Math.max(...run.p[m]) / 1000, bands = trust[mappedAs(run)][m];
@@ -321,7 +445,8 @@ function trustText(trust, m, run) {             // how often development runs as
     + `rating in ${share} of ${howMany(n)}.`;
 }
 
-const warningTexts = (run, warnings) => run.w.map(code => warnings[code]
+const TINY_THERE = "No comparison with other runs: too few runs there.";
+const warningTexts = (run, warnings) => run.w.map(code => (run.here && code === "tiny_group" ? TINY_THERE : warnings[code])
   + (code === "mixed_rating" && run.also ? ` Ratings of the pieces: ${run.also.split(";").join(", ")}.` : ""));
 
 function figureText(value, { column, unit, digits }) {
@@ -364,7 +489,8 @@ function figureRows(run, figures, ranges) {
 
 // ---------- what to know about a resort before judging the model by it: a list of {text, banner}
 
-function notesOf(entry, ways, figures) {         // ways: lines and areas, which are counted apart
+// ways: lines and areas, which are counted apart. other: the entry of the resort at which the runs are rated, null for their own.
+function notesOf(entry, ways, figures, other = null) {
   const runs = ways.filter(way => !way.area), areas = ways.filter(way => way.area), notes = [];
   const add = (text, banner = false) => notes.push({ text, banner });
   const count = (which, one, many) => { for (const [own, name] of [[runs, "run"], [areas, "run area"]]) {
@@ -382,8 +508,10 @@ function notesOf(entry, ways, figures) {         // ways: lines and areas, which
   add("Where the ground is cut away, no heights were fetched; it is not flat.");
   count(isKind("held_back"), "is kept for the final test: its rating and predictions are held back.",
     "are kept for the final test: their ratings and predictions are held back.");
-  if (entry.others.length) add("The model compares a run with all runs and run areas of these resorts together: "
-    + `${["this resort", ...entry.others].join("; ")}.`);
+  const around = other ? [other.label, ...other.others] : ["this resort", ...entry.others];
+  if (around.length > 1)
+    add(`The model compares a run with all runs and run areas of these resorts together: ${around.join("; ")}.`);
+  else if (other) add(`The model compares a run with all runs and run areas of ${around[0]}.`);
   if (!entry.named) add("No resort name in OpenStreetMap; called after "
     + `${entry.label.startsWith("Runs near") ? "its position" : "a mapped place nearby"}.`);
   count(isKind("unrated"), "has no official rating.", "have no official rating.");
@@ -637,14 +765,17 @@ function openingResort(entries) {               // the named one with the most d
   return (named.length ? named : entries).reduce((best, entry) => entry.dev > best.dev ? entry : best);
 }
 
-function aboutRun(run, classes, m, model) {     // the lines beside the pointer; model: the name of the candidate
+// The lines beside the pointer. model: the name of the candidate; there: as for verdict().
+function aboutRun(run, classes, m, model, there = null) {
   const lines = [run.n || "Unnamed", ...(run.area ? ["Mapped as an area"] : [])];
   if (run.kind === "dropped") return [...lines, "Left out of the modeling"];
   const official = { held_back: "held back", unrated: "none", freeride: "freeride" }[run.kind] || classes[run.y];
-  return [...lines, `Official rating: ${official}`, ...(run.c ? [`${model}: ${classes[run.c[m]]}`] : [])];
+  const own = !run.c ? [] : !run.here ? [`${model}: ${classes[run.c[m]]}`]
+    : [`${model} at ${there}: ${classes[run.c[m]]}`, `Here: ${classes[run.here.c[m]]}`];
+  return [...lines, `Official rating: ${official}`, ...own];
 }
 
-// ---------- the address: #resort=w1&run=w9&model=2&mode=diff&only=1&cls=3&x=1.5
+// ---------- the address: #resort=w1&run=w9&model=2&mode=diff&only=1&cls=3&x=1.5&as=w5
 
 function readHash(text) {
   const parts = new Map(text.replace(/^#/, "").split("&").map(part => part.split("=")));
@@ -652,7 +783,7 @@ function readHash(text) {
     try { return decodeURIComponent(parts.get(name) || "") || null; } catch (error) { return parts.get(name); } };
   const known = Object.entries(CHOICES).map(([name, values]) =>
     [name, values.find(value => String(value) === parts.get(name)) ?? AT_FIRST[name]]);
-  return { resort: free("resort"), run: free("run"), ...Object.fromEntries(known) };
+  return { resort: free("resort"), run: free("run"), as: free("as"), ...Object.fromEntries(known) };
 }
 
 const writeHash = state => "#" + Object.keys(AT_FIRST).filter(name => state[name] !== AT_FIRST[name])

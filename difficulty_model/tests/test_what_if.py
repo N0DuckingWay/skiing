@@ -17,9 +17,11 @@ sys.path.insert(0, str(PACKAGE_DIR))
 
 import model_config as mc  # noqa: E402
 import ordinal_models as om  # noqa: E402
+import run_groups as rg  # noqa: E402
 import train_models as tm  # noqa: E402
 import what_if as wi  # noqa: E402
 from conftest import GROUP_SPEC, fit_small  # noqa: E402
+from test_resort_page import needs_jsc, run_js  # noqa: E402
 
 G = mc.BLOCKS["G"]
 
@@ -229,3 +231,140 @@ def test_shared_has_the_models_and_the_settings_and_can_be_written_as_json(small
         mc.MIN_GROUP_RUNS, mc.IQR_PER_SD, mc.GROUP_Z_LIMIT, mc.LOGIT_CLIP]
     inputs = wi.run_inputs(model_frame, small_models, everyone(model_frame))
     assert json.loads(json.dumps(shared, allow_nan=False)) and json.loads(json.dumps(inputs, allow_nan=False)) == inputs
+
+
+# ---------------------------------------------------------------- the page against Python
+
+def as_if_at(live: pd.DataFrame, key: str, group: str) -> pd.DataFrame:
+    """The run `key` with block G worked out as if it lay in `group`: added to it, with its base on the base there."""
+    host, run = live[live["group_id"] == group], live[live["osm_key"] == key]
+    lowest = live.loc[live["group_id"] == run["group_id"].iloc[0], "ele_min"].min()
+    lift = host["ele_min"].min() - lowest
+    run = run.assign(group_id=group, ele_min=run["ele_min"] + lift, ele_max=run["ele_max"] + lift)
+    return run.assign(**rg.context_features(pd.concat([host, run], ignore_index=True)).iloc[-1].to_dict())
+
+
+def by_the_page(tmp_path, runs: pd.DataFrame, models: list[dict], pairs: list[tuple[str, str]]) -> tuple[np.ndarray, np.ndarray]:
+    """The figures (pairs, 11) and the probabilities before rounding (pairs, models, 4) that the page's script works out."""
+    inputs = dict(zip(runs["osm_key"], wi.run_inputs(runs, models, everyone(runs))))
+    wanted = {key: {"wi": inputs[key]} for key, _ in pairs}
+    figures, proba = run_js(tmp_path, f"""const RULES={json.dumps(wi.shared(models, runs))}, W={json.dumps(wanted)},
+        P={json.dumps(pairs)}, G={json.dumps(G)};
+        const F=P.map(([key,group])=>groupFigures(W[key].wi.own,RULES.groups[group],RULES));
+        print(JSON.stringify([F.map(own=>G.map(c=>own[c])),P.map(([key],i)=>probabilitiesAs(W[key].wi,F[i],RULES))]));""")
+    return np.array(figures, dtype=float), np.array(proba, dtype=float)
+
+
+def compare(tmp_path, runs: pd.DataFrame, models: list[dict], pairs: list[tuple[str, str]]) -> pd.DataFrame:
+    """Check that the page and Python agree on these runs (key, group). The runs with their figures there, by Python."""
+    there = pd.concat([as_if_at(runs, *pair) for pair in pairs], ignore_index=True)
+    figures, proba = by_the_page(tmp_path, runs, models, pairs)
+    assert figures == pytest.approx(there[G].to_numpy(float), abs=1e-9, nan_ok=True)
+    for m, saved in enumerate(models):
+        assert proba[:, m] == pytest.approx(wi.finished_probabilities(saved, there), abs=1e-6), saved["family"]
+    return there
+
+
+def key_in(runs: pd.DataFrame, group: str) -> str:
+    """The first run of a group."""
+    return runs.loc[runs["group_id"] == group, "osm_key"].iloc[0]
+
+
+def sized(runs: pd.DataFrame, group: str, n: int) -> pd.DataFrame:
+    """The runs, with only the first n of a group."""
+    return runs[(runs["group_id"] != group) | (runs.groupby("group_id").cumcount() < n)].reset_index(drop=True)
+
+
+@needs_jsc
+def test_page_and_python_give_the_same_figures_and_probabilities(tmp_path, small_models, model_frame):
+    groups = sorted(model_frame["group_id"].unique())
+    pairs = [(key, groups[(i + step) % len(groups)]) for i, key in enumerate(model_frame["osm_key"]) for step in (0, 7, 19)]
+    there = compare(tmp_path, model_frame, small_models, [(key, group) for key, group in pairs
+                                                          if group != model_frame.set_index("osm_key")["group_id"][key]])
+    assert set(there["ctx_missing"]) == {0, 1} and len(there) > 1500
+
+
+@needs_jsc
+@pytest.mark.parametrize("n, missing", [(6, 1), (7, 0)])
+def test_with_too_few_runs_there_nothing_is_compared(tmp_path, small_models, model_frame, n, missing):
+    """The run itself counts: 7 there and this one are 8, the smallest group that is compared."""
+    runs = sized(model_frame, "g5", n)
+    there = compare(tmp_path, runs, small_models, [(key_in(runs, "g1"), "g5")])
+    assert there["ctx_missing"].tolist() == [missing] and there[G[:-1]].isna().all(axis=None) == bool(missing)
+
+
+@needs_jsc
+def test_a_run_beyond_everything_there_is_first_and_at_the_top(tmp_path, small_models, model_frame):
+    runs, key = model_frame.copy(), key_in(model_frame, "g1")
+    beyond = {"slope_p90_deg": 80.0, "steepest_100m_deg": 80.0, "length_m": 30_000.0, "vertical_m": 5000.0, "ele_max": 9000.0}
+    runs.loc[runs["osm_key"] == key, list(beyond)] = list(beyond.values())
+    there = compare(tmp_path, runs, small_models, [(key, "g5")]).iloc[0]
+    assert [there[c] for c in G if c.endswith("_rank")] == [1] * 4 and there["ele_top_rel"] == 1
+
+
+@needs_jsc
+def test_a_missing_figure_leaves_only_its_own_rank_empty(tmp_path, small_models, model_frame):
+    has = model_frame["steepest_100m_deg"].isna() & (model_frame["group_id"] != "g5")
+    there = compare(tmp_path, model_frame, small_models, [(model_frame.loc[has, "osm_key"].iloc[0], "g5")]).iloc[0]
+    assert [c for c in G if pd.isna(there[c])] == ["steepest_100m_grp_rank"]
+
+
+@needs_jsc
+def test_equal_values_share_their_rank(tmp_path, small_models, model_frame):
+    runs, key = model_frame.copy(), key_in(model_frame, "g1")
+    same = runs.loc[runs["group_id"] == "g5", "length_m"].iloc[:4].iloc[-1]
+    runs.loc[(runs["group_id"] == "g5") & (runs.groupby("group_id").cumcount() < 3) | (runs["osm_key"] == key), "length_m"] = same
+    there = compare(tmp_path, runs, small_models, [(key, "g5")]).iloc[0]
+    host = runs.loc[runs["group_id"] == "g5", "length_m"]
+    assert (host == same).sum() == 4 and there["length_grp_rank"] == ((host < same).sum() + 3) / (len(host) + 1)
+
+
+@needs_jsc
+def test_where_the_quartiles_are_equal_the_distance_is_0_or_at_its_limit(tmp_path, small_models, model_frame):
+    runs, key = model_frame.copy(), key_in(model_frame, "g1")
+    runs.loc[runs["group_id"] == "g5", "slope_p90_deg"] = 20.0
+    for slope, z in ((20.0, 0), (20.5, mc.GROUP_Z_LIMIT), (19.5, -mc.GROUP_Z_LIMIT)):
+        runs.loc[runs["osm_key"] == key, "slope_p90_deg"] = slope
+        assert compare(tmp_path, runs, small_models, [(key, "g5")]).iloc[0]["slope_p90_grp_z"] == z
+
+
+@needs_jsc
+def test_a_value_equal_to_a_split_goes_right_as_in_xgboost(tmp_path, small_models, model_frame):
+    """Such values differ from the split only as 64-bit numbers: 0.1 is not the 32-bit number nearest to it."""
+    exported, runs, key = wi.export_model(small_models[2]), model_frame.copy(), key_in(model_frame, "g1")
+    at = exported["columns"].index("slope_p90_deg")
+    splits = {t for own in exported["thresholds"] for tree in own["trees"] for f, t in zip(tree["f"], tree["t"]) if f == at}
+    assert len(splits) > 5
+    for value in sorted(splits)[:6]:
+        for own in (value, float(str(np.float32(value)))):
+            runs.loc[runs["osm_key"] == key, "slope_p90_deg"] = own
+            compare(tmp_path, runs, small_models, [(key, "g5")])
+
+
+@needs_jsc
+def test_a_temperature_and_a_network_with_two_hidden_layers(tmp_path, small_models, model_frame):
+    deep = fit_small(model_frame, "F6", {"hidden_layer_sizes": [8, 5], "max_iter": 20}, None)
+    models = [small_models[0] | {"temperature": 1.3}, deep, small_models[2] | {"temperature": 0.8}]
+    compare(tmp_path, model_frame, models, [(key, "g5") for key in model_frame["osm_key"].iloc[:20]])
+
+
+@needs_jsc
+def test_a_moved_run_has_both_ratings_by_the_finished_model(tmp_path, small_models, model_frame):
+    models = [*small_models[:2], small_models[2] | {"family": "F4"}]            # the third has no export
+    key, inputs = key_in(model_frame, "g1"), wi.run_inputs(model_frame, models, everyone(model_frame))
+    own = dict(zip(model_frame["osm_key"], inputs))[key]
+    there = as_if_at(model_frame, key, "g5")
+    moved, area, same, none, small = run_js(tmp_path, f"""const RULES={json.dumps(wi.shared(models, model_frame))};
+        const run={{k:"w1",y:1,c:[3,3,3],p:[[0,0,0,1000]],w:["tiny_group","short"],wi:{json.dumps(own)},evidence:"dev"}};
+        const g=RULES.groups, few={{...g.g5,n:3}};
+        print(JSON.stringify([movedWay(run,g.g5,RULES),movedWay({{...run,area:true}},g.g5,RULES),movedWay(run,null,RULES),
+          movedWay({{...run,c:null,p:null,wi:null}},g.g5,RULES),movedWay({{...run,w:[]}},few,RULES)]));""")
+    proba = [wi.finished_probabilities(saved, there)[0] for saved in models[:2]]
+    assert moved["c"] == [int(p.argmax()) for p in proba] + [None]
+    assert np.array(moved["p"][:2]) == pytest.approx(1000 * np.array(proba), abs=0.501) and moved["p"][2] is None
+    assert moved["here"] == {name: own["here"][name] for name in ("c", "p")} and moved["y"] == 1
+    assert [moved["figures"][c] for c in G] == pytest.approx(there[G].iloc[0].to_list(), abs=1e-9)
+    assert (moved["evidence"], area["evidence"], none["evidence"]) == ("moved", "moved_area", "")
+    assert same["c"] == own["here"]["c"] and same["p"] == own["here"]["p"] and same["here"] == moved["here"]
+    assert [same["figures"][c] for c in G] == own["here"]["g"] and none["c"] is None and "here" not in none
+    assert moved["w"] == ["short"] and small["w"] == ["tiny_group"]             # the warning goes by the group there

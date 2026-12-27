@@ -64,7 +64,7 @@ def test_the_legend_counts_development_and_test_runs_apart(tmp_path):
             .map(countWords),
           legendCounts([...R,...["unrated","held_back","dropped"].map(kind=>({kind,area:true,evidence:"",y:null,c:null}))],
             "diff",0).none]))""")
-    nothing = {"dev": 0, "test": 0, "dev_area": 0, "test_area": 0, "other": 0, "other_area": 0}
+    nothing = dict.fromkeys(("dev", "test", "dev_area", "test_area", "moved", "moved_area", "other", "other_area"), 0)
     assert got[3] == nothing | {"other": 3, "other_area": 3}    # without a comparison they are counted apart as well
     assert got[0]["harder1"] == nothing | {"dev": 1, "test": 1} and got[0]["none"] == nothing | {"other": 3}
     assert got[1] == nothing | {"dev": 1, "other": 1}
@@ -297,6 +297,80 @@ def test_the_notes_of_a_resort(tmp_path):
         "5 runs are mapped only as areas. They are drawn as outlines and counted apart from the lines.",
         "1 run area has no resort name in OpenStreetMap and is shown here because this is the nearest resort."]
     assert got[10] == [f"! 1 run area here belongs to the final test. {look}", ground, held, one]
+
+
+# ---------------------------------------------------------------- runs as if they lay at another resort
+
+MOVED_JS = PANEL_JS + """const T="Killington, VT", M="Candidate 3 (F5)";
+const away=(k,kind,y,here,c,p,more)=>({...r(kind,y,[c],[p],more),k,n:k,here:{c:[here],p:[[0,0,0,0]]},
+  evidence:more&&more.area?"moved_area":"moved"});
+const R=[away("w1","dev_unseen",0,1,2,[100,300,590,10]),away("w2","test_out",3,2,2,[0,100,800,100]),
+  away("w3","unrated",null,3,1,[0,600,300,100]),away("w4","freeride",null,3,2,[0,0,700,300],{raw:"freeride"}),
+  away("w5","dev_unseen",0,1,0,[900,100,0,0],{area:true}),{...r("dropped",2,null,null),k:"w6",evidence:""}];
+"""
+
+
+@needs_jsc
+def test_moved_runs_are_compared_with_their_rating_here(tmp_path):
+    got = run_js(tmp_path, MOVED_JS + """
+        print(JSON.stringify([R.map(run=>difference(run,0)),counts(R,0,"moved"),counts(R,0,"moved_area"),
+          crossTable(R,0,"moved"),averageDifference(R,0,"moved"),disagreements(R,0,"moved"),listRows(R,0,"moved",[]),
+          legendCounts(R,"diff",0),R.map(run=>groupOf(run,"official",0)),countWords(evidenceCounts(R)),
+          R.filter(run=>isKept(run,1,null,0)).map(run=>run.k)]))""")
+    assert got[0] == [1, 0, -2, -1, -1, None]
+    assert got[1] == {"n": 4, "same": 1, "harder": 1, "easier": 2, "within_one": 3, "within_two": 4} and got[2]["easier"] == 1
+    assert got[3] == [[0, 0, 0, 0], [0, 0, 1, 0], [0, 0, 1, 0], [0, 1, 1, 0]] and got[4] == -0.5       # a row per class here
+    assert got[5] == ["w3", "w1", "w4"]                         # both by one class: here got 30% each there, so in their order
+    assert got[6][0] == {"key": "w3", "name": "w3", "official": 3, "model": 1, "by": -2, "given": 100, "steepest": None}
+    assert got[7]["harder1"]["moved"] == 1 and got[7]["easier1"] == got[7]["easier1"] | {"moved": 1, "moved_area": 1}
+    assert got[8] == ["c0", "c3", "none", "none", "c0", "none"]         # the official rating stays what it is
+    assert got[9] == "4 rated there, 1 rated there (areas), 1 without a comparison" and got[10] == ["w1", "w3", "w4", "w5"]
+
+
+@needs_jsc
+def test_the_texts_of_a_moved_run(tmp_path):
+    kinds = {code: {"text": text} for code, (_, _, text) in rs.KINDS.items()}
+    got = run_js(tmp_path, MOVED_JS + f"""const K={json.dumps(kinds)}, W={json.dumps(rs.WARNINGS)}, D={{R05:"not in use"}};
+        const trust={{line:[[]],area:[[]]}};
+        R[5].drop="R05"; R[0].w=["tiny_group"];
+        print(JSON.stringify([R.map(run=>verdict(run,C,0,T,M)),R.map(run=>kindText(run,K,D)),R.map(run=>aboutRun(run,C,0,M,T)),
+          R.map(run=>trustText(trust,0,run,T)),warningTexts(R[0],W),warningTexts({{...R[0],here:undefined}},W),
+          verdict({{...r("held_back",null,null,null)}},C,0,T,M)]))""")
+    verdicts, kind, about, trust, small, tiny, held = got
+    assert verdicts == [
+        "Official: Easy. Candidate 3 (F5) at Killington, VT: Advanced, one class harder than here (Intermediate).",
+        "Official: Expert. Candidate 3 (F5) at Killington, VT: Advanced, the same rating as here.",
+        "Official: none. Candidate 3 (F5) at Killington, VT: Intermediate, two classes easier than here (Expert).",
+        "Official: freeride. Candidate 3 (F5) at Killington, VT: Advanced, one class easier than here (Expert).",
+        "Official: Easy. Candidate 3 (F5) at Killington, VT: Easy, one class easier than here (Intermediate).",
+        "Official: Advanced. No prediction."]
+    both = "Rated by the finished model, here and there, so that the two can be compared."
+    assert kind[0] == f"{both} It was trained on this run." and kind[1] == kind[2] == f"{both} It was not trained on this run."
+    assert kind[5] == "Left out of the modeling: not in use."
+    assert about[0] == ["w1", "Official rating: easy", "Candidate 3 (F5) at Killington, VT: advanced", "Here: intermediate"]
+    assert about[2][1:] == ["Official rating: none", "Candidate 3 (F5) at Killington, VT: intermediate", "Here: expert"]
+    assert about[4][1] == "Mapped as an area" and about[5][1:] == ["Left out of the modeling"]
+    assert trust == ["Nobody rated this run at Killington, VT, so this cannot be checked."] * 5 + [""]
+    assert small == ["No comparison with other runs: too few runs there."] and tiny == [rs.WARNINGS["tiny_group"]] and held == ""
+
+
+@needs_jsc
+def test_only_the_models_with_a_rating_are_compared_with_each_other(tmp_path):
+    got = run_js(tmp_path, MOVED_JS + """
+        print(JSON.stringify([[2,2,null],[null,1,0],[null,1,null],[null,null,null]]
+          .map(c=>betweenModels({...R[0],c},C))))""")
+    assert got == ["Both models say Advanced.", "The models disagree with each other: one says Easy, one says Intermediate.", "", ""]
+
+
+@needs_jsc
+def test_the_notes_name_the_resorts_the_runs_are_compared_with(tmp_path):
+    got = run_js(tmp_path, """const F=[], E={named:true,nearby:0,others:["Brighton, UT"],label:"Alta, UT"};
+        const say=other=>notesOf(E,[],F,other).map(note=>note.text);
+        print(JSON.stringify([say(),say({label:"Killington, VT",others:["Pico, VT"]}),say({label:"Stowe, VT",others:[]})]))""")
+    words = "The model compares a run with all runs and run areas of these resorts together: "
+    assert words + "this resort; Brighton, UT." in got[0] and words + "Killington, VT; Pico, VT." in got[1]
+    assert "The model compares a run with all runs and run areas of Stowe, VT." in got[2]
+    assert not any("this resort" in text or "Brighton" in text for text in got[1] + got[2])
 
 
 # ---------------------------------------------------------------- the height profile
@@ -652,11 +726,11 @@ def test_what_moving_over_a_run_shows(tmp_path):
 
 @needs_jsc
 def test_address(tmp_path):
-    got = run_js(tmp_path, """const s={resort:"w1",run:"w9",model:3,mode:"diff",only:1,cls:2,x:1.5};
+    got = run_js(tmp_path, """const s={resort:"w1",run:"w9",model:3,mode:"diff",only:1,cls:2,x:1.5,as:"w5"};
         print(JSON.stringify([readHash(writeHash(s)),readHash("#run=w9").run,readHash("#mode=nonsense").mode,readHash("#x=7").x,
           readHash("#run=w9").model,readHash("#model=9").model]))""")
-    assert got == [{"resort": "w1", "run": "w9", "model": 3, "mode": "diff", "only": 1, "cls": 2, "x": 1.5}, "w9", "diff", 1,
-                   None, None]
+    assert got == [{"resort": "w1", "run": "w9", "model": 3, "mode": "diff", "only": 1, "cls": 2, "x": 1.5, "as": "w5"},
+                   "w9", "diff", 1, None, None]
 
 
 @needs_jsc
@@ -664,7 +738,7 @@ def test_the_address_leaves_out_what_is_not_set(tmp_path):
     got = run_js(tmp_path, """
         print(JSON.stringify([readHash(""),writeHash(readHash("")),writeHash({...readHash(""),run:"w9",model:2,cls:0}),
           readHash("#cls=0&only=0").cls,readHash("#run=%E0%A4%A&resort=a%20b"),readHash("#run=").run]))""")
-    empty = {"resort": None, "run": None, "model": None, "mode": "diff", "only": 0, "cls": None, "x": 1}
+    empty = {"resort": None, "run": None, "model": None, "mode": "diff", "only": 0, "cls": None, "x": 1, "as": None}
     assert got == [empty, "#", "#run=w9&model=2&cls=0", 0, {**empty, "run": "%E0%A4%A", "resort": "a b"}, None]
 
 
