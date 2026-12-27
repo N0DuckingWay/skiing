@@ -2,7 +2,7 @@
 
 Learns how hard a downhill run is from its terrain. The training labels are the difficulty ratings mappers gave runs in OpenStreetMap; the predictors come from the files the OSM pipeline writes (slope, size, surroundings, tags). The result is three candidate models, tested on runs they never saw, and one dashboard page with every result.
 
-**Status:** built, trained on run lines and run areas, and tested once on 2026-12-25. The parts: the settings (`model_config.py`), the steepness figures worked out from the slope samples of each run line and run area (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), a 3D page of every resort with its runs (`resort_viewer.py`, with the shapes in `resort_shapes.py` and the text of the page in `resort_page.py`), the pages that say how it was all made (`process_pages.py`, with their words in `process_text.py`), and their tests. Runs that are mapped as an area are rated like run lines, and the results show the two apart as well as together. The 3D page shows both and counts them apart.
+**Status:** built, trained on run lines and run areas, and tested once on 2026-12-25. The parts: the settings (`model_config.py`), the steepness figures worked out from the slope samples of each run line and run area (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), a 3D page of every resort with its runs (`resort_viewer.py`, with the shapes in `resort_shapes.py` and the text of the page in `resort_page.py`), the script that puts the ratings into the database (`load_ratings.py`), the pages that say how it was all made (`process_pages.py`, with their words in `process_text.py`), and their tests. Runs that are mapped as an area are rated like run lines, and the results show the two apart as well as together. The 3D page shows both and counts them apart.
 
 **Result of the final test** (recommended model, candidate 3; "slope rule" is baseline B1, which knows only how steep a run is):
 
@@ -29,7 +29,8 @@ The scripts read the outputs of `osm_data/elevation.py` and `osm_data/run_featur
 | 4 | `evaluate_models.py` | Scores the candidates once on both sets of test runs |
 | 5 | `resort_viewer.py` | Draws every resort in 3D with its runs, each with its official rating beside what the models predict |
 | 6 | `model_dashboard.py` | Puts all results on one HTML page |
-| 7 | `process_pages.py` | Writes the pages that document every step |
+| 7 | `load_ratings.py` | Copies the ratings of the recommended model into the database, by permanent id |
+| 8 | `process_pages.py` | Writes the pages that document every step |
 
 Run each from the repository root and always pass the data folder of the main checkout. Steps 1 to 3:
 
@@ -41,7 +42,7 @@ python difficulty_model/train_models.py --data-dir "/Users/zdhoffman/Coding Proj
 
 The command of step 4 is not in this block, because it opens the test runs. It is in the section on step 4, with what to know before you run it.
 
-Steps 5 to 7 make the pages, in this order, and each has its command in its own section. The pages of steps 6 and 7 check whether the 3D page of step 5 shows the same models as they do.
+Steps 5, 6 and 8 make the pages, in this order, and each step has its command in its own section. Step 7 only needs step 4 and the database. The pages of steps 6 and 8 check whether the 3D page of step 5 shows the same models as they do.
 
 All results go to `<data-dir>/model/`, which git ignores. A script does nothing when its inputs, the settings and its code are the same as last time. `--force` runs it anyway, and `--report` prints the summary without writing anything.
 
@@ -53,7 +54,8 @@ Run times on the full data:
 - Step 4: 2 min 33 s with `--jobs 6` and 1.0 GB.
 - Step 5: 3 min 15 s and 2.1 GB. It writes 95 MB.
 - Step 6: 7 s. The page has 9 MB.
-- Step 7: 3 s. The page has 0.5 MB.
+- Step 7: 10 s.
+- Step 8: 3 s. The page has 0.5 MB.
 
 ## Target
 The four classes the models predict, and the OSM ratings (`piste:difficulty`) each one holds:
@@ -344,18 +346,49 @@ The page is a single file that opens in any browser without a network, in a ligh
 
 Before step 4 has run, the page shows the development and says "not available" or "not evaluated yet" where the test results will be. The same happens to results of an older `evaluate_models.py` that lack something the page needs: it names what is missing and asks you to run that script again. Test results of other candidates than the present ones, and development figures of another training, are not shown either, nor are those of which nobody can tell whose they are: their places say so and name what to do. Runs without a resort name appear under the resort that most runs of their group carry ("Snow Valley, runs without a resort name"), or as "unnamed area near" their latitude and longitude when no run of the group has one, because the group ids are new with every build of the dataset. When the dataset is not the file that the results were made from, a warning says so and groups go by their id alone. It names what to do: running step 4 again is enough when the file was only written again, and nothing is opened a second time. The page never shows where the files lie on your computer; the review files are links that work as long as the page stays in its folder. It is built again when a file it reads, the settings, the code or the version of plotly changed. `--force` builds it anyway, `--report` prints the main results without writing, and `--quick` shows the smoke test of the other scripts (in `model/quick/`), whose results mean nothing. The quick page takes only the dataset files from `model/`; results that are missing in `model/quick/` are "not available", even when the full run has them. A page of more than 12 MB is not written.
 
-## Step 7: how it was made (`process_pages.py`)
+## Step 7: the ratings in the database (`load_ratings.py`)
+Copies the predictions of the recommended candidate for every run and run area from `predictions_all_runs.csv` into the local PostGIS database (see `osm_data/README.md`). It fits and scores nothing and changes no file.
+
+```bash
+python difficulty_model/load_ratings.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
+```
+
+| In schema `ratings` | Contents |
+|---|---|
+| `models` | One row per training: which candidate is the recommended one, how often it was right in the final test (`accuracy_new_resorts`, `accuracy_new_trails`) and at most one class off (`within_one_*`), when it was frozen, tested and loaded, and of which moment the map was (`osm_snapshot`). |
+| `run_ratings` | One row per training and run: `model_class` (0 to 3) and `model_difficulty` (its name), `model_score` (the expected class, such as 1.7), `p_easy` to `p_expert`, the official rating on the same scale (`official_class`, `official_difficulty`; empty for unrated and freeride runs), `prediction_type` and `split`. |
+| `current_ratings` | A view of the training that was loaded last, for all runs that are on the map now, with their kind and name. Use this one. |
+
+`prediction_type` is `oof` for development runs, whose prediction is by a model that never saw their group, and `final` for all others, which the finished model rates. So no run is rated by a model that learned from its rating.
+
+The runs that the model rates harder than their official rating, the largest differences first:
+
+```sql
+SELECT r.name, r.official_difficulty, r.model_difficulty, round(v.max_grade_pct) AS max_pct
+FROM ratings.current_ratings AS r JOIN ski.runs AS v USING (feature_id)
+WHERE r.model_class > r.official_class ORDER BY r.model_score - r.official_class DESC LIMIT 20;
+```
+
+For run areas join `ski.run_areas`. `ski.runs` has a column `difficulty` too: that is the rating as it is in OSM, with more words than the four classes, so compare `model_difficulty` with `official_difficulty`.
+
+- **After a map update** the ratings stay with their runs, because they are stored by permanent id. A run that is gone is not in `current_ratings`; a new one has no rating until a model rates it; one that was redrawn keeps the rating of its old shape.
+- **Loading again:** the script does nothing when these ratings are the last ones loaded. Another training is added beside the older ones, and `current_ratings` then shows it. The ids come from the log of the load of the ratings' own map, so this also works when the database holds a newer map by now.
+- **It stops** and changes nothing when the final test is not finished, when the files are not all about the same candidates and runs, when the counts of the test or the predictions of the development runs come out different, or when a run has no permanent id because its map was never loaded with this version of `load_database.py`, or only with the pieces of runs joined in another way. Never rebuild the dataset to get past such a stop: that would need a new training.
+
+Flags: `--data-dir`, `--dbname` (default `skiing`), `--force`, `--report` (says what is loaded, writes nothing).
+
+## Step 8: how it was made (`process_pages.py`)
 Writes `difficulty_model_process.html`, which documents how the data and the results were made, one page per step. It reads what the other scripts recorded and changes nothing, so it can be run at any time.
 
 ```bash
 python difficulty_model/process_pages.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 ```
 
-There are twenty-five pages:
+There are twenty-six pages:
 
 - an overview and the steps of the OSM pipeline, from the download of the map to the database;
 - steps 1 to 3 above: the dataset with a definition of every predictor, its cleaning, the test runs, the choice of the predictors, their preparation, the models, the training, the candidates, and the correction of their probabilities;
-- the results: the test, the further analyses, the 3D map, and the agreement with the official rating with an example to count along;
+- the results: the test, the further analyses, the 3D map, the agreement with the official rating with an example to count along, and the ratings in the database;
 - about everything: what the numbers do not show, where all of it comes from (state of the map, every setting, seeds, hashes, versions, run times, and all commands in order), and what each measure means and how it is worked out.
 
 The pages on the test, the further analyses and the agreement say how far the final test is. Until it is finished for the present candidates they explain the method and show no result.
@@ -384,4 +417,4 @@ After you change a script, read its text in `process_text.py` against it. Then c
 python -m pytest difficulty_model/tests
 ```
 
-The tests need no real data and no database.
+The tests need no real data. Those of `load_ratings.py` that load something make a temporary database on the local PostgreSQL server and remove it again; without a server they are skipped, so look for skipped tests before you rely on them.

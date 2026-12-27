@@ -493,8 +493,8 @@ STEPS: tuple[Step, ...] = (
         )),
     Step(
         key="database", title="Load the database", scripts=("load_database.py", "feature_ids.py"),
-        what="Loads the map, the heights and the surroundings into a database on this computer and gives every run line and "
-             "every lift an id that never changes. Run areas and run routes have none.",
+        what="Loads the map, the heights and the surroundings into a database on this computer and gives every run line, every "
+             "run area and every lift an id that never changes. Run routes have none.",
         why="Later parts of the app need answers to questions such as which runs lie near a place, and a database gives them "
             "quickly. And what a skier saves about a run must still find that run after the map was updated, although OSM may "
             "have cut, joined or redrawn it.",
@@ -516,14 +516,15 @@ STEPS: tuple[Step, ...] = (
             ("Where its record is", "This step leaves no record in the data folder, so this page has no counts. The database "
              "holds them: `osm.load_info` says what was loaded and from which files, and `registry.match_log` holds every "
              "decision about an id."),
-            ("Permanent ids", "An id is the number of the OSM object that a run or lift first appeared with. It is never changed "
-             "and never given to another one, so it is only a name and says nothing about the OSM object of today."),
+            ("Permanent ids", "An id is the number of the OSM object that a run, run area or lift first appeared with. It is "
+             "never changed and never given to another one, so it is only a name and says nothing about the OSM object of today. "
+             "A run that is mapped as a line and as an area has an id for each, and nothing links the two."),
             ("Runs that split or join", "When a run was cut in two, the piece that has most of the old one keeps the id, and the "
              "other gets a new id that says where it came from. When two runs became one, it keeps the id of the one it has most "
              "of, and the other id points to it. An id that nothing fits any more is retired, and can come back."),
-            ("What the review files hold", "Every decision except those of the first rule. An empty table means that every run "
-             "and lift was found again with exactly the same OSM objects. When the database is filled for the first time every "
-             "id is new, and the files hold only a sample."),
+            ("What the review files hold", "Every decision of a load except those of the first rule. When a load finds "
+             "everything again with exactly the same OSM objects, it has nothing to list and leaves the files of the load before "
+             "it. When the database is filled for the first time every id is new, and the files hold only a sample."),
         )),
     Step(
         key="dataset", title="Build the dataset", scripts=("build_dataset.py", "sample_features.py", "run_groups.py"),
@@ -574,7 +575,8 @@ STEPS: tuple[Step, ...] = (
             ("What a row is", "A row is a run after joining, so a run that was in pieces in OSM is one row. It is a run line or a "
              "run area, and the column `mapped_as` says which; the lines come first. A run that is mapped both ways has a row for "
              "each, with the rating and the tags of its own, and nothing is passed from one to the other. The run routes are not "
-             "in the table. Only lines have a permanent id."),
+             "in the table. The table has the permanent ids of the lines only; those of the areas are in "
+             "the database."),
             ("How groups are made", "Runs of one resort share the mountain and the habits of the people who rated them, so later "
              "steps must know which runs belong together. Two runs are in one group when a start, middle or end point of one "
              "lies within {model_config.GROUP_LINK_M} m of such a point of the other. If both carry the same resort name, "
@@ -1296,6 +1298,44 @@ STEPS: tuple[Step, ...] = (
              "nothing."),
         )),
     Step(
+        key="ratings", title="Put the ratings into the database", scripts=("load_ratings.py",),
+        what="Copies what the recommended candidate predicts for every run and run area into the database of the map, each under "
+             "the permanent id of its run. It works out nothing new.",
+        why="The predictions are in a file that names a run by its OSM object, which can change with the next map. In the "
+            "database one question gives a run with its place, its heights and its rating, and the rating stays with its run when "
+            "the map is updated.",
+        reads=(("model/candidates.json", "which candidate is recommended, and whether its test is finished"),
+               ("model/metrics.json", "the results of the test, to make sure that the predictions are those that were tested"),
+               ("model/predictions_all_runs.csv", "the predictions"),
+               ("model/oof_predictions.csv", "the predictions for the development runs, as the training left them"),
+               ("model/difficulty_model_data.csv", "the runs with their official ratings and their part in the test"),
+               ("model/difficulty_cleaning.json", "from which dataset these runs were cleaned"),
+               ("model/difficulty_dataset.csv", "that dataset; only its size and time are looked at"),
+               ("model/difficulty_dataset.json", "of which moment the map was")),
+        writes=(),
+        checks=("The final test of the candidates must be finished, and all files must be about the same candidates and runs.",
+                "The counts of the final test are worked out again from the predictions and must be the same.",
+                "Every prediction for a development run must be the one that the training left: by a model that never saw the "
+                "group of the run.",
+                "Every run must have a permanent id from the map that the ratings are about. It is looked up by all OSM objects that "
+                "the run is made of, so a rating cannot land on another run that begins with the same one.",
+                "Everything is written in a single step. If any of this fails, the ratings in the database stay as they were."),
+        more=(
+            ("What is stored", "For each run the most probable class, the expected class as a number between the classes, the "
+             "probability of every class, and the official rating on the same scale, which is empty for a run without one. "
+             "`ratings.current_ratings` shows this for all runs that are on the map today. `ratings.models` says how good the "
+             "model was in its test."),
+            ("How a prediction was made", "The column `prediction_type` tells the two kinds apart. For a development run it is "
+             "`oof`: by a model that was fitted without the group of the run. For all others it is `final`: by the finished "
+             "model, which never saw them. So no run is rated by a model that learned from its own rating."),
+            ("When the map is updated", "The ratings stay as they are and are found by the permanent id. A run that is no longer "
+             "on the map is not shown, and a new one has no rating until a model rates it. A run that was redrawn keeps the "
+             "rating it got for its old shape; the column `osm_snapshot` says of which moment the map was."),
+            ("Where its record is", "This step leaves no record in the data folder, so this page has no counts. The table "
+             "`ratings.models` says which training was loaded, when, and from which files. The results of a smoke test are never "
+             "loaded."),
+        )),
+    Step(
         key="limits", title="What the numbers do not show", scripts=(),
         what="Names what to keep in mind before relying on a prediction or a result.",
         why="Every figure on these pages answers one narrow question. Most mistakes come from reading more into it.",
@@ -1866,9 +1906,9 @@ WORDS: dict[str, str] = {
     "calibration_note": "Each column looks at the points that have an edge within the largest distance of the table, and says "
                         "which share of them has one within the distance of the line.",
     "schemas_title": "The parts of the database",
-    "matching_title": "How a run or lift gets its id",
-    "matching_note": "The rules are tried in this order for every run and lift of the new map, and the first that fits decides. "
-                     "Runs are only compared with runs, and lifts with lifts.",
+    "matching_title": "How a run, run area or lift gets its id",
+    "matching_note": "The rules are tried in this order for everything on the new map that gets an id, and the first that fits "
+                     "decides. Run lines are only compared with run lines, run areas with run areas, and lifts with lifts.",
     "ratings_title": "From rating to class",
     "ratings_note": "OSM has more ratings than the model has classes. Ratings that say nearly the same share a class.",
     "no_class": "none, predicted only",
@@ -2249,13 +2289,16 @@ WORDS: dict[str, str] = {
     "schema:ski": "Views that are ready to use: runs, run areas, run routes and lifts with their heights and steepness, resorts "
                   "with their heights, and the surroundings of the runs.",
     "schema:registry": "The permanent ids and their history. A load adds to it and never replaces it.",
+    "schema:ratings": "What the recommended model says about every run and run area. A step of its own fills it, and a load of "
+                      "the map leaves it alone.",
     "match:exact": "It is made of exactly the same OSM objects as before.",
     "match:overlap": "It shares a part of at least {feature_ids.MIN_OVERLAP} of its OSM objects with those of an id, counted on "
                      "the larger of the two sets.",
     "match:history": "It shares as many with those that an id had at an earlier load. An id that was retired can come back this "
                      "way.",
-    "match:name_shape": "It has the same name, for a lift also the same type, and no point of its line is more than "
-                        "{feature_ids.SHAPE_MATCH_M} m from the old line: it was drawn again.",
+    "match:name_shape": "It has the same name, for a lift also the same type, and no point of its line or outline is "
+                        "more than {feature_ids.SHAPE_MATCH_M} m from the old one: it was drawn again. Holes in a run area do "
+                        "not count.",
     "match:new": "Nothing fits: it gets a new id.",
 }
 
@@ -2269,8 +2312,8 @@ CHECKED: dict[str, str] = {
     "download_dem.py": "9d2fbe105c32883a143cbaacc5bf39d6",
     "elevation.py": "6f6d81e217c5795e7d2193f3c2822bb6",
     "run_features.py": "f4734f6f96b9d6b78884834e40dcbb2f",
-    "load_database.py": "e4370981bb755c02a2d0fe489511b070",
-    "feature_ids.py": "ff537a0fd852e303eff7c19d1bdbd0cf",
+    "load_database.py": "50bd61a13461f54015f3965ba9beda01",
+    "feature_ids.py": "6c5139dc4a4a7f01971ab8b0243375bc",
     "build_dataset.py": "505e1676c05377c7957a793f92c8a9b8",
     "sample_features.py": "648e4ff5d60fb6e779b413cb74a4bb4e",
     "run_groups.py": "447c64418202264e1aedf08c66d4234a",
@@ -2285,5 +2328,6 @@ CHECKED: dict[str, str] = {
     "resort_shapes.py": "ec69d2646497fb2d8b8ee4dc57cfb563",
     "resort_page.py": "ad0cd4562c46d52b0107a775a80db316",
     "model_config.py": "9dc7fe20fbe500f26959c2c7deb8cc34",
+    "load_ratings.py": "3afed497febeee305eb70d3eb08dcd68",
     "process_pages.py": "0e816dc5863203115a1b13bce3be9de6",
 }

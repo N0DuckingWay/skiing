@@ -1,4 +1,4 @@
-"""Tests for feature_ids.py: how runs and lifts keep their permanent ids across loads.
+"""Tests for feature_ids.py: how runs, lifts and run areas keep their permanent ids across loads.
 
 Run with:  python -m pytest osm_data/tests
 """
@@ -9,31 +9,36 @@ from pathlib import Path
 import shapely
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import db_fixtures as dbf  # noqa: E402
 import feature_ids as fi  # noqa: E402
 
 # A line near Vail, about 1.1 km long, and a copy about 10 m east of it.
 LINE = shapely.LineString([(-106.374, 39.606), (-106.374, 39.616)])
 NEARBY = shapely.LineString([(-106.37388, 39.606), (-106.37388, 39.616)])
 FAR = shapely.LineString([(-106.36, 39.606), (-106.36, 39.616)])
+# A run area of about 170 x 220 m, and a copy about 10 m east of it.
+AREA = shapely.MultiPolygon([shapely.box(-106.374, 39.606, -106.372, 39.608)])
+AREA_NEARBY = shapely.MultiPolygon([shapely.box(-106.37388, 39.606, -106.37188, 39.608)])
 
 
-def new(fid, *members, name="Cougar", kind="run", detail="advanced", length=1000.0, geom=LINE):
+def new(fid, *members, name="Cougar", kind="run", detail="advanced", size=1000.0, geom=LINE):
     """Make a NewFeature for a test.
 
     Args:
         fid: Its fid.
         *members: Its OSM members, representative first ("w1", "r2").
         name: Its name.
-        kind: "run" or "lift".
+        kind: "run", "lift" or "run_area".
         detail: Difficulty or lift type.
-        length: Length in metres.
+        size: Length in metres, or area in square metres.
         geom: Its shape.
 
     Returns:
         The NewFeature.
     """
-    return fi.NewFeature(kind, fid, tuple(members), name, detail, length, geom)
+    return fi.NewFeature(kind, fid, tuple(members), name, detail, size, geom)
 
 
 def old(feature_id, *current, past=(), earlier=(), status="active", name="Cougar", kind="run", detail="advanced",
@@ -47,7 +52,7 @@ def old(feature_id, *current, past=(), earlier=(), status="active", name="Cougar
         earlier: Several earlier member sets, instead of past.
         status: active, retired or merged.
         name: Last known name.
-        kind: "run" or "lift".
+        kind: "run", "lift" or "run_area".
         detail: Difficulty or lift type.
         geom: Last known shape.
 
@@ -126,8 +131,8 @@ def test_split_gives_id_to_longer_piece_and_suffixes_the_clash():
     """On an even split the longer piece keeps the id and the other gets a suffixed one."""
     # Cougar was w4271938 + w9900001. Both pieces share one member; the longer keeps the id.
     olds = [old("w4271938", "w4271938", "w9900001")]
-    news = [new(1, "w9900001", name="Upper Cougar", length=812),
-            new(2, "w4271938", name="Lower Cougar", length=655)]
+    news = [new(1, "w9900001", name="Upper Cougar", size=812),
+            new(2, "w4271938", name="Lower Cougar", size=655)]
     r = run_match(news, olds)
     assert ids(r) == {1: ("w4271938", "overlap"), 2: ("w4271938-2", "split")}
     lower = next(a for a in r.assignments if a.feature.fid == 2)
@@ -308,10 +313,88 @@ def test_mint_suffixes():
 
 
 def test_members_of():
-    """members_of() reads merged_ids, or falls back to the way id."""
-    assert fi.members_of("w5;w3;r9", "5") == ("w5", "w3", "r9")
-    assert fi.members_of(None, "42") == ("w42",)
-    assert fi.members_of(float("nan"), 42) == ("w42",)
+    """members_of() reads merged_ids, or falls back to the row's own object."""
+    assert fi.members_of("w5;w3;r9", "w5") == ("w5", "w3", "r9")
+    assert fi.members_of(None, "r42") == ("r42",)
+    assert fi.members_of(float("nan"), "w42") == ("w42",)
+
+
+def area(fid, *members, **options):
+    """Make a new run area (see new)."""
+    return new(fid, *members, **({"kind": "run_area", "geom": AREA} | options))
+
+
+def old_area(feature_id, *current, **options):
+    """Make a registry id of a run area (see old)."""
+    return old(feature_id, *current, **({"kind": "run_area", "geom": AREA} | options))
+
+
+def test_run_areas_never_match_runs():
+    """A way that was a run line and is now an area gets a new id, whatever its name and place."""
+    r = run_match([area(1, "w10")], [old("w10", "w10", geom=AREA)])
+    assert ids(r) == {1: ("w10-2", "new")} and changes(r) == {"w10": ("retired", None)}
+    r = run_match([new(1, "w10", geom=AREA)], [old_area("w10", "w10")])
+    assert ids(r) == {1: ("w10-2", "new")} and changes(r) == {"w10": ("retired", None)}
+
+
+def test_run_areas_keep_their_ids_like_lines():
+    """The rules by OSM objects are the same for areas; on an even split the larger piece keeps the id."""
+    olds = [old_area("w10", "w10"), old_area("w20", "w20", "r21"), old_area("w30", "w30", name="Gone")]
+    news = [area(1, "w10"), area(2, "r21", name="North", size=500), area(3, "w20", name="South", size=900)]
+    r = run_match(news, olds)
+    assert ids(r) == {1: ("w10", "exact"), 2: ("r21", "split"), 3: ("w20", "overlap")}
+    assert changes(r) == {"w30": ("retired", None)}
+    assert next(a for a in r.assignments if a.feature.fid == 3).note.endswith("kept by the largest of the pieces sharing the most")
+
+
+def test_redrawn_run_area_matches_by_name_and_shape():
+    """An area drawn again close to its old outline keeps its id; another size of it does not count as close."""
+    assert ids(run_match([area(1, "w11", geom=AREA_NEARBY)], [old_area("w10", "w10")])) == {1: ("w10", "name_shape")}
+    inside = shapely.MultiPolygon([shapely.box(-106.3735, 39.6065, -106.3725, 39.6075)])
+    assert ids(run_match([area(1, "w11", geom=inside)], [old_area("w10", "w10")])) == {1: ("w11", "new")}
+
+
+def test_island_in_a_run_area_does_not_make_it_another_one():
+    """Only the outer outline counts for the shape: an island usually turns the way into a relation."""
+    island = AREA.difference(shapely.box(-106.3735, 39.6065, -106.3725, 39.6075))
+    assert ids(run_match([area(1, "r11", geom=island)], [old_area("w10", "w10")])) == {1: ("w10", "name_shape")}
+
+
+def test_first_load_samples_every_kind():
+    """On the first load of all, each kind has its own sample in the review file."""
+    news = [new(i, f"w{i}", name=None) for i in range(1, fi.BOOTSTRAP_SAMPLE + 10)] + [area(1, "r1"), area(2, "r2")]
+    kinds = [row["kind"] for row in fi.review_rows(run_match(news, []))]
+    assert (kinds.count("run"), kinds.count("run_area")) == (fi.BOOTSTRAP_SAMPLE, 2)
+
+
+def test_first_run_areas_of_a_registry_are_all_listed():
+    """When runs have ids already and areas get theirs, every area is in the review file, not a sample."""
+    count = fi.BOOTSTRAP_SAMPLE + 5
+    r = run_match([new(1, "w1"), *(area(i, f"w{i}", name=None) for i in range(2, 2 + count))], [old("w1", "w1")])
+    assert not r.bootstrap and len(fi.review_rows(r)) == count
+
+
+def test_layer_and_key_of_a_feature():
+    """layer and osm_key name a feature as the terrain tables do."""
+    assert (new(1, "w5", "w6").layer, new(1, "w5", "w6").osm_key) == ("lines", "w5")
+    assert area(1, "r7", "w8").layer == "multipolygons" and area(1, "r7", "w8").osm_key == "r7"
+    assert set(fi.LAYER_OF) == set(fi.KINDS)
+
+
+def test_reads_runs_lifts_and_run_areas(tmp_path):
+    """Lines and areas are read from their layers; a closed way and a relation are named by their own ids."""
+    gpkg = dbf.write_map(tmp_path / "map.gpkg", lines=[
+        {"osm_id": "1", "geometry": LINE, "piste_type": "downhill", "piste_difficulty": "easy", "piste_name": "Blue"},
+        {"osm_id": "2", "geometry": LINE, "piste_type": "nordic"},
+        {"osm_id": "3", "geometry": LINE, "aerialway": "gondola", "name": "Lift"}], areas=[
+        {"osm_way_id": "4", "geometry": AREA, "piste_type": "downhill;sled", "piste_difficulty": "expert", "name": "Bowl"},
+        {"osm_id": "5", "geometry": AREA, "piste_type": "downhill", "merged_ids": "r5;w6"},
+        {"osm_way_id": "7", "geometry": AREA, "landuse": "winter_sports", "piste_type": "nordic"}])
+    found = fi.read_new_features(gpkg, ["gondola"])
+    assert [(n.kind, n.fid, n.members, n.name, n.detail) for n in found] == [
+        ("run", 1, ("w1",), "Blue", "easy"), ("lift", 3, ("w3",), "Lift", "gondola"),
+        ("run_area", 1, ("w4",), "Bowl", "expert"), ("run_area", 2, ("r5", "w6"), None, None)]
+    assert 1000 < found[0].size < 1200 and 35000 < found[2].size < 42000        # metres, and square metres
 
 
 def test_review_rows_skip_exact_and_list_changes():
