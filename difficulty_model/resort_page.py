@@ -429,6 +429,13 @@ function areaNote(run) {                        // what the figures of a run are
     + `vertical and the surroundings are about the whole area. ${along}`;
 }
 
+// What a moved run is compared with, and how it compares, at its own resort and there. figures: INDEX.group_figures.
+function changeRows(run, figures) {
+  return figures.map(figure => ({ label: figure.label.replace(" (1 = yes)", ""),
+    here: figureText(run.wi.here.g[GROUP_COLUMNS.indexOf(figure.column)], figure),
+    there: figureText(run.figures[figure.column], figure) }));
+}
+
 const mappedAs = run => run.area ? "area" : "line";     // the key of what the index says about lines and areas apart
 
 // How often development runs as sure as this one got their official rating. there: as for verdict().
@@ -451,7 +458,7 @@ const warningTexts = (run, warnings) => run.w.map(code => (run.here && code === 
 
 function figureText(value, { column, unit, digits }) {
   if (value === null) return "not available";
-  if (column === "gladed") return value ? "yes" : "no";
+  if (column === "gladed" || column === "ctx_missing") return value ? "yes" : "no";
   if (digits === null) return value === "untagged" ? "no tag (unknown)" : value;        // not the same as "not groomed"
   if (column === "p90_grade_pct")               // with its angle: 45% alone reads like a share of the run
     return `${thousands(value)}% grade (${Math.round(Math.atan(value / 100) * 180 / Math.PI)}\u00B0)`;
@@ -799,11 +806,22 @@ const NO_GROUP = { diff: "Nothing to compare", official: "No official rating sho
 const SIGNS = { easier2: "\u25BC\u25BC", easier1: "\u25BC", same: "=", harder1: "\u25B2", harder2: "\u25B2\u25B2" };
 const HINT = "Click a run, or choose one by name.";
 const KEYS = "The keys n and p step through the runs that the model rates differently, Esc clears the choice.";
+const OWN_WORDS = {};                           // the texts of THERE_WORDS as the page has them while no other resort is chosen
+const THERE_WORDS = {                           // id -> what it says while the runs are rated as if at another resort
+  "mode-diff": "rating there beside rating here", "mode-model": "rating by the model there",
+  "only-text": "Only runs rated differently there", "tiles-head": "The rating there beside the rating here",
+  "cross-title": "Every rating here against every rating there",
+  "tiles-note": "Harder (higher) = the most probable class there is above that here; easier (lower) = below it. Within 1 and "
+    + "within 2 include the runs rated the same.",
+  "counted-note": "This shows how far the model goes by the runs around. It does not show how often it is right: nobody rated "
+    + "these runs there. Runs mapped as lines and runs mapped only as areas are counted apart: choose above which of them.",
+  "list-title": "Runs rated differently there" };
 const TILES = { same: "Same rating", harder: "Rated harder", easier: "Rated easier", within_one: "Within 1",
   within_two: "Within 2" };                     // of counts(), in the order of the tiles
 const COLUMNS = { name: ["Run", 1], official: ["Official", 1], model: ["Model", 1], by: ["Difference", -1],
   given: ["Given to the official rating", 1],
   steepest: ["Steepest tenth (grade)", -1] };   // of the list: heading, first direction
+const THERE_COLUMNS = { official: "Here", model: "There", given: "Given there to the rating here" };   // other headings then
 const BANDS = ["Under 10\u00B0", "10\u00B0 to 20\u00B0", "20\u00B0 to 30\u00B0", "30\u00B0 to 40\u00B0", "40\u00B0 or more",
   "Climbs"];                                    // of the profile, in the order of bandLengths()
 const CLIMB = "#8f8c86";                        // grey in both themes, and striped: some eyes see one of the bands as this grey
@@ -820,6 +838,8 @@ let moves = 0;                                  // how often the page itself mov
 let handled = null;                             // the address that was dealt with last
 let evidence = "dev";                           // the runs that the tiles, the table and the list are about: a key of EVIDENCE
 let sorting = null;                             // how the list is sorted, for sorted()
+let asIf = null;                                // the promise of as_if.js, once it was asked for
+let rules = null;                               // what it holds, once it is there
 let listed = { what: "", keys: [], tags: new Map() };   // the list on the page: what it is of, and its rows by key
 
 function make(tag, text = "", kind = "") {
@@ -850,26 +870,38 @@ function say(text, problem = false) {
 
 // ---------- the data
 
-function loadFile(key) {                        // the raw file of a resort; a promise that fails with a message for the reader
-  const file = `${FOLDER}/${key}.js`;
+// A promise of what a data file holds, which fails with a message for the reader. take(): finds what the file stored.
+function loadScript(name, take) {
+  const file = `${FOLDER}/${name}.js`;
   return new Promise((resolve, reject) => {
     const tag = make("script");
     const failed = () => reject(new Error(`${file} could not be loaded. The folder ${FOLDER} must lie beside this page.`));
     tag.onload = () => {
-      const loaded = (window.RESORTS || {})[key];
+      const loaded = take();
       if (!loaded) return failed();
-      delete window.RESORTS[key]; tag.remove();         // it is kept in metres; loading it again takes no time
-      resolve(loaded); };
+      tag.remove(); resolve(loaded); };
     tag.onerror = failed;
     tag.src = file;
     document.head.append(tag);
   });
 }
 
+const loadFile = key => loadScript(key, () => {         // the raw file of a resort
+  const loaded = (window.RESORTS || {})[key];
+  if (loaded) delete window.RESORTS[key];       // it is kept in metres; loading it again takes no time
+  return loaded; });
+
+function loadRules() {                          // as_if.js, only when it is needed and only once; after a failure again
+  asIf = asIf || loadScript("as_if", () => window.AS_IF).then(loaded => { rules = loaded; return loaded; })
+    .catch(error => { asIf = null; throw error; });
+  return asIf;
+}
+
 function prepare(entry, file) {                 // everything about a resort that no choice changes
   const resort = toMetres(file, INDEX.kinds), ways = [...resort.runs, ...resort.areas];
   const nodes = count => Array.from({ length: count }, (_, i) => i * resort.step), ranges = axisRanges(resort);
-  return { ...resort, entry, ranges, all: ways, ways: new Map(ways.map(way => [way.k, way])),
+  return { ...resort, entry, ranges, all: ways, ways: new Map(ways.map(way => [way.k, way])), as: null,
+    base: { runs: resort.runs, areas: resort.areas },           // with the ratings of the file, whatever place() does
     lines: new Map(ways.map(way => [way.k, drape(resort, way.l)])),
     paths: new Map(resort.areas.map(way => [way.k, drape(resort, way.path)])),
     items: inOrder(runLabels(ways, INDEX.figures, INDEX.classes)),
@@ -880,6 +912,21 @@ function prepare(entry, file) {                 // everything about a resort tha
         contours: everyAxis(() => ({ highlight: false })) },
       lifts: lineTrace("Lifts", joined(resort.lifts.map(lift => drape(resort, [lift.l]))), LIFT_LINE) } };
 }
+
+// Rates the runs of a resort as if they lay at another one, or at their own again (other: its entry, or null). Only the ways
+// change: their lines, the ground and the camera stay.
+function place(resort, other) {
+  if (resort.as === (other && other.key)) return;
+  const group = other && other.group !== resort.entry.group ? rules.groups[other.group] : null;
+  const move = ways => other ? ways.map(way => movedWay(way, group, rules)) : ways;
+  resort.as = other && other.key;
+  resort.runs = move(resort.base.runs); resort.areas = move(resort.base.areas);
+  resort.all = [...resort.runs, ...resort.areas];
+  resort.ways = new Map(resort.all.map(way => [way.k, way]));
+}
+
+const placeOf = () => state && state.as !== null ? holders.get(state.as) : null;       // the entry of the other resort, or null
+const placeName = () => placeOf() ? placeOf().label : null;
 
 // ---------- the drawing
 
@@ -971,20 +1018,34 @@ function fillLegend() {                         // under the view, on the colour
   if (outlines.length)
     add(AREA_LINE, "", "Outlines: runs mapped only as areas, in the colours above", thousands(outlines.length));
   const title = INDEX.models[candidate()].title;
-  const heading = { diff: `${title} beside the official rating`, official: "Official rating", model: `Rating by ${title}` };
+  const at = placeOf() ? ` at ${placeName()}` : "";
+  const heading = { diff: `${title}${at} beside ${at ? "its rating here" : "the official rating"}`, official: "Official rating",
+    model: `Rating by ${title}${at}` };
   byId("legend").replaceChildren(make("strong", heading[state.mode]), ...items);
 }
 
 function fill() {                               // sets every control to what is shown
   if (!state) return;
   const chosen = view.items.find(item => item.key === state.run);
-  resortBox.set(view.entry.label); runBox.set(chosen ? chosen.label : "");
+  resortBox.set(view.entry.label); runBox.set(chosen ? chosen.label : ""); asBox.set(placeName() || "");
+  for (const [id, text] of Object.entries(THERE_WORDS)) byId(id).textContent = placeOf() ? text : OWN_WORDS[id];
+  INDEX.models.forEach((model, i) => { byId("model").children[i].disabled = Boolean(placeOf()) && !model.movable; });
+  byId("as-note").hidden = !placeOf(); byId("as-note").textContent = placeOf() ? placeText(placeOf()) : "";
   byId("mode").value = state.mode; byId("model").value = String(state.model); byId("only").checked = Boolean(state.only);
   byId("official-class").value = state.cls === null ? "" : String(state.cls); byId("exaggeration").value = String(state.x);
   byId("exaggeration-note").textContent = exaggerationNote(state.x);
   byId("ground-note").textContent = `Ground drawn every ${Math.round(view.step * 10) / 10} m; `
     + "shorter steep pitches are smoothed. The height profile of a chosen run shows where it is steep.";
   fillLegend(); fillPanel(); fillNotes(); fillTiles(); fillList();
+}
+
+function placeText(other) {                     // what it means that the runs are rated as if at another resort
+  const { n } = rules.groups[other.group], start = `Every run here is rated as if it lay at ${other.label}`;
+  const end = "Clear the field to go back.";
+  if (other.group === view.entry.group) return `${start}. Both are compared with the same runs, so nothing changes. ${end}`;
+  return `${start} (${other.others.length ? "with its neighbours: " : ""}${howMany(n)} and run areas). Only what it is compared `
+    + "with changes, not the run and not how strict that resort is. " + (n + 1 < rules.min_runs
+      ? "There are too few runs there to compare with; the model then rates without a comparison. " : "") + end;
 }
 
 // ---------- the panel of the chosen run
@@ -1009,19 +1070,24 @@ function linkLine(run) {
 
 function kindLine(run) {
   const line = make("p", "", "kind");
-  line.append(make("span", INDEX.kinds[run.kind].badge, "badge"));
+  line.append(make("span", run.here ? "As if at another resort" : INDEX.kinds[run.kind].badge, "badge"));
   line.append(make("span", ` ${kindText(run, INDEX.kinds, INDEX.drops)}`));
   return line;
 }
 
 function ratings(run) {                         // the verdict, and what each candidate says; on the colour of the ground, where
-  const parts = [], said = verdict(run, INDEX.classes, candidate());            // every class colour is clear in both themes
+  const parts = [], there = placeName();        // every class colour is clear in both themes
+  const said = verdict(run, INDEX.classes, candidate(), there, INDEX.models[candidate()].title);
   if (said) parts.push(make("p", said, "verdict"));
   if (!run.c) return parts;
   const box = make("div", "", "lit");
   INDEX.models.forEach((model, i) => {
-    const bar = make("div", "", "odds"), numbers = make("div", "", "numbers"), name = make("div", `${model.title}: `);
-    name.append(make("strong", capital(INDEX.classes[run.c[i]])), make("span", i === candidate() ? " (shown in the view)" : ""));
+    if (run.c[i] === null) return;              // it can't rate a run at another resort
+    const bar = make("div", "", "odds"), numbers = make("div", "", "numbers");
+    const name = make("div", `${model.title}${run.here ? ` at ${there}` : ""}: `);
+    name.append(make("strong", capital(INDEX.classes[run.c[i]])),
+      make("span", run.here ? `. Here: ${capital(INDEX.classes[run.here.c[i]])}` : ""),
+      make("span", i === candidate() ? " (shown in the view)" : ""));
     run.p[i].forEach((share, level) => {
       const part = make("span", "", level === run.y ? "official" : ""), chip = make("span", "", "chip"), item = make("span");
       part.style.flexGrow = String(share); part.style.background = chip.style.background = COLORS.classes[level];
@@ -1029,17 +1095,25 @@ function ratings(run) {                         // the verdict, and what each ca
       bar.append(part); numbers.append(item); });
     box.append(name, bar, numbers); });
   if (run.y !== null) box.append(make("div", "Outlined: the official rating.", "outlined"));
-  const trust = trustText(INDEX.trust, candidate(), run);
+  const trust = trustText(INDEX.trust, candidate(), run, there);
   return [...parts, box, make("p", betweenModels(run, INDEX.classes)), ...(trust ? [make("p", trust)] : [])];
 }
 
 function looks(run) {                           // the figures, each beside what is usual for the runs of every class
-  const table = make("table", "", "figures"), rows = figureRows(run, INDEX.figures, INDEX.ranges[mappedAs(run)]);
+  const table = make("table", "", "figures"), rows = figureRows(run, INDEX.figures, INDEX.ranges[mappedAs(run)])
+    .filter(({ column }) => !run.here || !RANKS[column]);       // of a moved run the ranks are in the second table
   table.append(tableRow(["Figure", "This run", "Usual"], "th"), ...rows.map(({ label, value, strip, usual }) =>
     tableRow([label, value, strip ? stripOf(strip, usual) : ""])));
   return [make("h3", "What this run looks like"), table, make("p", "Usual: the middle 80% of the development runs of each class "
     + `that are mapped ${run.area ? "only as areas" : "as lines"}, from top to bottom ${INDEX.classes.join(", ")}. The upright `
-    + "line is this run.", "small")];
+    + "line is this run.", "small"), ...(run.here ? changes(run) : [])];
+}
+
+function changes(run) {                         // of a moved run: what the models compare it with, here and there
+  const table = make("table", "", "changes");
+  table.append(tableRow(["Compared with other runs", "Here", "There"], "th"),
+    ...changeRows(run, INDEX.group_figures).map(({ label, here, there }) => tableRow([label, here, there])));
+  return [make("h3", "What changes"), table];
 }
 
 function stripOf({ at, bars }, usual) {
@@ -1104,7 +1178,7 @@ async function fillProfile() {
 // ---------- the resort: what to know about it, how often the model gives the official rating, and where it does not
 
 function fillNotes() {
-  const notes = notesOf(view.entry, view.all, INDEX.figures), list = make("ul", "", "small");
+  const notes = notesOf(view.entry, view.all, INDEX.figures, placeOf()), list = make("ul", "", "small");
   list.append(...notes.filter(note => !note.banner).map(note => make("li", note.text)));
   byId("note").replaceChildren(...notes.filter(note => note.banner).map(note => {
     const banner = make("div", "", "banner");
@@ -1115,13 +1189,15 @@ function fillNotes() {
 function fillTiles() {                          // of the chosen model and one kind of evidence
   const m = candidate(), own = counts(view.all, m, evidence), average = averageDifference(view.all, m, evidence);
   const tests = INDEX.quick ? "Test runs (pretend)" : "Test runs";
-  const names = { dev: "Development runs mapped as lines", test: `${tests} mapped as lines`,
+  const usual = { dev: "Development runs mapped as lines", test: `${tests} mapped as lines`,
     dev_area: "Development runs mapped only as areas", test_area: `${tests} mapped only as areas` };
+  const moved = { moved: "Runs mapped as lines", moved_area: "Runs mapped only as areas" }, names = placeOf() ? moved : usual;
   byId("evidence").replaceChildren(...Object.entries(names).map(([which, name]) => {
     const { n } = counts(view.all, m, which);
     return option(which, `${name}: ${thousands(n)}`, !n); }));
   byId("evidence").value = evidence;
-  byId("tiles-title").textContent = `${INDEX.models[m].title} at ${view.entry.label}, counted here: `
+  byId("tiles-title").textContent = `${INDEX.models[m].title}` + (placeOf()
+    ? `: the runs of ${view.entry.label} as if at ${placeName()}. Counted: ` : ` at ${view.entry.label}, counted here: `)
     + `${names[evidence].toLowerCase()}.`;
   const tiles = Object.entries(TILES).map(([part, name]) => [name, shareText(own[part], own.n)]);
   byId("tiles").replaceChildren(...(own.n ? [...tiles, ["Average difference", `${signed(average)} classes`]] : [])
@@ -1129,13 +1205,14 @@ function fillTiles() {                          // of the chosen model and one k
       const tile = make("div", "", "tile");
       tile.append(make("div", name, "small"), make("strong", text));
       return tile; }));
-  byId("judgement").textContent = judgement(own.n, average);
-  byId("cross").replaceChildren(tableRow(["Official rating", ...INDEX.classes.map(name => `Model: ${name}`)], "th"),
+  byId("judgement").textContent = placeOf() ? "" : judgement(own.n, average);     // nobody rated these runs there
+  const [here, there] = placeOf() ? ["Rating here", "There"] : ["Official rating", "Model"];
+  byId("cross").replaceChildren(tableRow([here, ...INDEX.classes.map(name => `${there}: ${name}`)], "th"),
     ...crossTable(view.all, m, evidence).map((row, level) => tableRow([INDEX.classes[level], ...row.map(thousands)])));
 }
 
 function fillList() {                           // its rows stay when only the choice changes, so that the focus stays as well
-  const m = candidate(), what = [view.key, m, evidence, sorting].join(" ");
+  const m = candidate(), what = [view.key, m, evidence, sorting, state.as].join(" ");
   if (listed.what !== what) {
     const rows = sorted(listRows(view.all, m, evidence, INDEX.figures), sorting);
     const steepest = INDEX.figures.find(figure => figure.column === "p90_grade_pct");
@@ -1148,8 +1225,10 @@ function fillList() {                           // its rows stay when only the c
       return [row.key, tag]; })) };
     byId("list").replaceChildren(...listed.tags.values());
     byId("list-note").textContent = rows.length ? `${howMany(rows.length)}. Click one to go there. ${KEYS}` : "There is none.";
-    for (const head of byId("list-head").children) head.setAttribute("aria-sort", !sorting || head.dataset.column !== sorting[0]
-      ? "none" : sorting[1] > 0 ? "ascending" : "descending");
+    for (const head of byId("list-head").children) {
+      const { column } = head.dataset;
+      head.setAttribute("aria-sort", !sorting || column !== sorting[0] ? "none" : sorting[1] > 0 ? "ascending" : "descending");
+      head.children[0].textContent = placeOf() && THERE_COLUMNS[column] || COLUMNS[column][0]; }
   }
   for (const [key, tag] of listed.tags) {
     const chosen = key === state.run, box = byId("list-box");
@@ -1175,7 +1254,8 @@ function listHead() {                           // a click sorts, a second one t
 
 function pressed(event) {                       // n, p and Esc, unless someone is typing or a file is on its way
   const typing = event.target.tagName === "INPUT" && event.target.type !== "checkbox";
-  if (typing || event.ctrlKey || event.metaKey || event.altKey || !state || wanted.resort !== state.resort) return;
+  const loading = !state || wanted.resort !== state.resort || wanted.as !== state.as;
+  if (typing || event.ctrlKey || event.metaKey || event.altKey || loading) return;
   if (event.key === "Escape" && state.run !== null) show({ ...wanted, run: null });
   const by = { n: 1, p: -1 }[event.key], key = by ? stepped(listed.keys, state.run, by) : null;
   if (key !== null && key !== state.run) show({ ...wanted, run: key }, "close", true);
@@ -1208,31 +1288,50 @@ function cameraFor(now, next, asked, aim) {     // returns `now` itself when the
 // "whole", or nothing: go up to the run if it is another one. sameStep: Back passes over it, even if the run is another one.
 // Screen and address stay as they are until the file is there.
 async function show(asked, aim = "", sameStep = false) {
-  const mine = ++ticket;
-  let note = "", entry = holders.get(asked.run);
-  if (asked.run !== null && !entry) note = `No resort holds the run ${asked.run}.`;
+  const mine = ++ticket, problems = [], remarks = [];           // both are said; a problem is a mistake in what was asked for
+  const first = asked;
+  let entry = holders.get(asked.run);
+  if (asked.run !== null && !entry) problems.push(`No resort holds the run ${asked.run}.`);
   if (!entry) asked = { ...asked, run: null };
   entry = entry || holders.get(asked.resort);
-  if (!entry && asked.resort !== null) note = note || `There is no resort ${asked.resort}.`;
+  if (!entry && asked.resort !== null && !problems.length) problems.push(`There is no resort ${asked.resort}.`);
   entry = entry || (view ? view.entry : openingResort(INDEX.resorts));
-  wanted = { ...asked, resort: entry.key, model: asked.model ?? INDEX.models.findIndex(model => model.recommended) + 1 };
-  asked = wanted;
+  let model = asked.model ?? INDEX.models.findIndex(own => own.recommended) + 1, other = null;
+  if (asked.as !== null) {
+    const { found, problem, remark } = otherResort(asked.as, entry);
+    other = found;
+    if (problem) problems.push(problem);
+    if (remark) remarks.push(remark);
+  }
+  if (other && !INDEX.models[model - 1].movable) {
+    const next = INDEX.models.findIndex(own => own.movable) + 1;
+    remarks.push(`${INDEX.models[model - 1].title} can't rate runs at another resort, `
+      + `so ${INDEX.models[next - 1].title} is shown.`);
+    model = next;
+  }
+  asked = wanted = { ...asked, resort: entry.key, model, as: other && other.key };
   let next = view;
-  if (!view || view.entry !== entry) {
-    say(`Loading ${entry.label} ...`);
+  if (!view || view.entry !== entry || (other && !rules)) {
+    say(view && view.entry === entry ? "Loading what other resorts are like ..." : `Loading ${entry.label} ...`);
     try {
-      const file = await loadFile(entry.key);
+      const [file] = await Promise.all([view && view.entry === entry ? null : loadFile(entry.key), other && loadRules()]);
       if (mine !== ticket) return;
-      next = prepare(entry, file);
+      if (file) next = prepare(entry, file);
     } catch (error) {
-      if (mine === ticket) { wanted = state || wanted; fill(); say(error.message, true); }
+      if (mine !== ticket) return;
+      if (!state && other) await show({ ...first, as: null }, aim, sameStep);           // the resort alone may still be there
+      else { wanted = state || wanted; fill(); }
+      if (ticket <= mine + 1) say(error.message, true);
       return;
     }
   }
   const now = cameraNow(), camera = cameraFor(now, next, asked, aim);
   if (camera !== now) moves += 1;
-  const another = !state || state.resort !== asked.resort || state.run !== asked.run;
-  if (next !== view) evidence = Object.keys(EVIDENCE).find(which => next.all.some(run => run.evidence === which)) || "test";
+  const another = !state || ["resort", "run", "as"].some(name => state[name] !== asked[name]);
+  const others = next !== view || next.as !== asked.as;         // other runs, or runs that are compared with something else
+  place(next, other);
+  if (others) evidence = Object.keys(EVIDENCE).find(which => next.all.some(run => run.evidence === which))
+    || (other ? "moved" : "test");
   view = next; state = asked;
   saveAddress(another && !sameStep);
   fill();
@@ -1241,12 +1340,22 @@ async function show(asked, aim = "", sameStep = false) {
     if (mine === ticket) say(`The 3D view could not be drawn: ${error.message}`, true);
     return;
   }
-  if (mine === ticket) say(note || (state.run === null ? HINT : `${aboutWay(state.run).join(". ")}.`), Boolean(note));
+  const note = [...problems, ...remarks].join(" ");
+  if (mine === ticket) say(note || (state.run === null ? HINT : `${aboutWay(state.run).join(". ")}.`), problems.length > 0);
 }
 
-const aboutWay = key => aboutRun(view.ways.get(key), INDEX.classes, candidate(), INDEX.models[candidate()].title);
+function otherResort(key, entry) {              // the resort to rate the runs at, or why there is none; entry: the one shown
+  const found = holders.get(key);
+  if (!found) return { found: null, problem: `There is no resort ${key}.` };
+  if (found === entry) return { found: null, remark: "This is the resort itself, so nothing is compared." };
+  if (!canMove) return { found: null, problem: "None of these models can rate runs at another resort." };
+  return found.comparable ? { found } : { found: null, problem: "No run there can be compared with." };
+}
 
-function saveAddress(another) {                 // another resort or run is a new step for Back; everything else is not
+const aboutWay = key =>
+  aboutRun(view.ways.get(key), INDEX.classes, candidate(), INDEX.models[candidate()].title, placeName());
+
+function saveAddress(another) {                 // another resort, run or place is a new step for Back; everything else is not
   const address = writeHash(state);
   try { if (address !== location.hash) history[another ? "pushState" : "replaceState"](null, "", address); } catch (error) {}
   handled = location.hash;                      // a browser may refuse too many steps; then the address stays behind
@@ -1312,10 +1421,14 @@ function combobox(name, items, meant, choose, emptied = () => {}) {
 }
 
 const resorts = INDEX ? resortOrder(INDEX.resorts) : [];
+const comparable = resorts.filter(entry => entry.comparable);           // with runs that others can be compared with
+const canMove = INDEX ? INDEX.models.some(model => model.movable) : false;      // whether a model can rate runs elsewhere
 const keyOf = item => item ? item.key : null;
 const runItems = () => view ? view.items : [];
 const resortBox = combobox("resort", () => resorts, text => keyOf(meantItem(text, resorts)),
   key => show({ ...wanted, resort: key, run: null }));
+const asBox = combobox("as", () => comparable, text => keyOf(meantItem(text, comparable)),
+  key => show({ ...wanted, as: key }), () => { if (wanted && wanted.as !== null) show({ ...wanted, as: null }); });
 const runBox = combobox("run", runItems, text => runMeant(text, runItems(), holders), key => {
   plotBox.focus({ preventScroll: true });       // in the field, n and p would be letters
   show({ ...wanted, run: key }, "close"); },
@@ -1383,6 +1496,9 @@ function start() {
   byId("reset").addEventListener("click", () => show({ ...wanted, run: null }, "whole"));
   byId("evidence").addEventListener("change", () => { evidence = byId("evidence").value; fillTiles(); fillList(); });
   listHead();
+  for (const id of Object.keys(THERE_WORDS)) OWN_WORDS[id] = byId(id).textContent;
+  byId("as").disabled = !canMove;
+  if (!canMove) byId("as").placeholder = "not possible with these models";
   watchPointer();
   window.addEventListener("keydown", pressed);
   const drawProfile = () => { if (state) fillProfile(); };
@@ -1460,6 +1576,7 @@ main { max-width: 1640px; margin: 0 auto; padding: 20px 24px 60px; }
 #panel th, #panel td { padding: 4px 6px 4px 0; }
 #panel th { position: static; }
 .figures td:nth-child(2) { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.changes td:nth-child(n + 2) { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .strip { position: relative; width: 110px; height: 26px; background: {{ scene.lit }}; border-radius: 3px; overflow: hidden; }
 .strip span { position: absolute; height: 3px; min-width: 2px; }
 .strip .mark { top: 0; width: 2px; height: 100%; margin-left: -1px; background: {{ scene.ink }}; }
@@ -1500,24 +1617,30 @@ footer { margin-top: 28px; padding-top: 12px; border-top: 1px solid var(--grid);
 <input type="text" id="resort" role="combobox" aria-expanded="false" aria-controls="resort-list" aria-autocomplete="list"
  autocomplete="off" spellcheck="false" placeholder="type a name">
 <ul id="resort-list" role="listbox" aria-label="Resorts" hidden></ul></div>
+<div class="field"><label for="as">Rate as if at</label>
+<input type="text" id="as" role="combobox" aria-expanded="false" aria-controls="as-list" aria-autocomplete="list"
+ autocomplete="off" spellcheck="false" placeholder="its own place; type another resort">
+<ul id="as-list" role="listbox" aria-label="Resorts to rate the runs at" hidden></ul></div>
 <div class="field"><label for="run">Run</label>
 <input type="text" id="run" role="combobox" aria-expanded="false" aria-controls="run-list" aria-autocomplete="list"
  autocomplete="off" spellcheck="false" placeholder="type a name, or the id of any run">
 <ul id="run-list" role="listbox" aria-label="Runs" hidden></ul></div>
 <div class="field"><label for="mode">Colour by</label><select id="mode" autocomplete="off">
-<option value="diff" selected>model beside official rating</option>
+<option value="diff" id="mode-diff" selected>model beside official rating</option>
 <option value="official">official rating</option>
-<option value="model">rating by the model</option></select></div>
+<option value="model" id="mode-model">rating by the model</option></select></div>
 <div class="field"><label for="model">Model</label><select id="model" autocomplete="off"></select></div>
 <div class="field"><label for="official-class">Official rating</label>
 <select id="official-class" autocomplete="off"></select></div>
-<label class="tick"><input type="checkbox" id="only" autocomplete="off">Only runs the model rates differently</label>
+<label class="tick"><input type="checkbox" id="only" autocomplete="off"><span
+ id="only-text">Only runs the model rates differently</span></label>
 <div class="field"><label for="exaggeration">Heights</label><select id="exaggeration" autocomplete="off">
 <option value="1" selected>1x</option>
 <option value="1.5">1.5x</option>
 <option value="2">2x</option></select></div>
 <button type="button" id="reset">Whole resort</button>
 </div>
+<div id="as-note" class="banner" role="note" hidden></div>
 <p id="message" class="small" role="status">Loading ...</p>
 <div class="columns">
 <section class="stage" aria-label="3D view">
@@ -1540,21 +1663,23 @@ footer { margin-top: 28px; padding-top: 12px; border-top: 1px solid var(--grid);
 <section class="resort" aria-label="The resort">
 <div id="note"></div>
 <div class="box">
-<h2>The model beside the official rating</h2>
+<h2 id="tiles-head">The model beside the official rating</h2>
 <div class="field"><label for="evidence">Counted here</label><select id="evidence" autocomplete="off"></select></div>
 <p id="tiles-title" class="small"></p>
 <div id="tiles"></div>
 <p id="judgement"></p>
-<details><summary>Every official rating against every rating by the model</summary>
+<details><summary id="cross-title">Every official rating against every rating by the model</summary>
 <div class="scroll"><table id="cross"></table></div></details>
-<p class="small">Harder (higher) = the most probable class of the model is above the official rating; easier (lower) = below it.
+<p id="tiles-note" class="small">Harder (higher) = the most probable class of the model is above the official rating; easier
+ (lower) = below it.
  Within 1 and within 2 include the runs rated the same.</p>
-<p class="small">Runs mapped as lines and runs mapped only as areas are counted apart: choose above which of them the shares, the
+<p id="counted-note" class="small">Runs mapped as lines and runs mapped only as areas are counted apart: choose above which of
+ them the shares, the
  table and the list below are about. An area with a run line inside is not on this page, nor is one far from every run line. The
  dashboard counts all lines and areas together, so its shares differ from these.</p>
 </div>
 <div class="box">
-<h2>Runs that the model rates differently</h2>
+<h2 id="list-title">Runs that the model rates differently</h2>
 <p id="list-note" class="small"></p>
 <div class="scroll" id="list-box"><table><thead><tr id="list-head"></tr></thead><tbody id="list"></tbody></table></div>
 </div>
