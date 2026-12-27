@@ -345,7 +345,9 @@ def test_the_texts_of_a_moved_run(tmp_path):
         "Official: Easy. Candidate 3 (F5) at Killington, VT: Easy, one class easier than here (Intermediate).",
         "Official: Advanced. No prediction."]
     both = "Rated by the finished model, here and there, so that the two can be compared."
-    assert kind[0] == f"{both} It was trained on this run." and kind[1] == kind[2] == f"{both} It was not trained on this run."
+    assert kind[1] == kind[2] == f"{both} It was not trained on this run."
+    assert kind[0] == (f"{both} It was trained on this run, so the rating here can differ from the one shown while the field is "
+                       "empty: that one is by a copy of the model that never saw this resort.")
     assert kind[5] == "Left out of the modeling: not in use."
     assert about[0] == ["w1", "Official rating: easy", "Candidate 3 (F5) at Killington, VT: advanced", "Here: intermediate"]
     assert about[2][1:] == ["Official rating: none", "Candidate 3 (F5) at Killington, VT: intermediate", "Here: expert"]
@@ -365,12 +367,14 @@ def test_only_the_models_with_a_rating_are_compared_with_each_other(tmp_path):
 @needs_jsc
 def test_the_notes_name_the_resorts_the_runs_are_compared_with(tmp_path):
     got = run_js(tmp_path, """const F=[], E={named:true,nearby:0,others:["Brighton, UT"],label:"Alta, UT"};
-        const say=other=>notesOf(E,[],F,other).map(note=>note.text);
-        print(JSON.stringify([say(),say({label:"Killington, VT",others:["Pico, VT"]}),say({label:"Stowe, VT",others:[]})]))""")
+        const say=(other,few)=>notesOf(E,[],F,other,few).map(note=>note.text), P={label:"Killington, VT",others:["Pico, VT"]};
+        print(JSON.stringify([say(),say(P),say({label:"Stowe, VT",others:[]}),say({label:"Stowe, VT",others:[]},true),
+          say(P,true)]))""")
     words = "The model compares a run with all runs and run areas of these resorts together: "
     assert words + "this resort; Brighton, UT." in got[0] and words + "Killington, VT; Pico, VT." in got[1]
     assert "The model compares a run with all runs and run areas of Stowe, VT." in got[2]
     assert not any("this resort" in text or "Brighton" in text for text in got[1] + got[2])
+    assert not any("compares" in text for text in got[3] + got[4])          # with too few runs there it compares with none
 
 
 # ---------------------------------------------------------------- the height profile
@@ -1673,6 +1677,10 @@ LOOK = """
 """
 
 
+SAME_MODEL = ("Both ratings, there and here, are by the finished model, so the rating here can differ from the one shown while the "
+              "field is empty. Clear the field to go back.")
+
+
 def visit_as(tmp_path, story, start="#resort=w1", index=AS_INDEX, files=AS_FILES):
     return visit(tmp_path, LOOK + story, start, index, files)
 
@@ -1686,8 +1694,8 @@ def test_the_field_rates_every_run_as_if_at_another_resort(tmp_path):
     assert there["hash"] == "#resort=w1&model=2&as=w20" and there["as"] == "Killington, VT" and not there["hidden"]
     assert there["loaded"] == ["w1.js", "as_if.js"] and there["camera"] == before["camera"]
     assert there["texts"]["as-note"] == (
-        "Every run here is rated as if it lay at Killington, VT (with its neighbours: 1,255 runs and run areas). Only what it is "
-        "compared with changes, not the run and not how strict that resort is. Clear the field to go back.")
+        "Every run with a prediction is rated as if it lay at Killington, VT (with its neighbours: 1,255 runs and run areas). Only "
+        "what it is compared with changes, not the run and not how strict that resort is. " + SAME_MODEL)
     assert set(there["names"]) & {"Rated harder by one", "Rated harder by two or more", "Same rating"} == {
         "Rated harder by one", "Rated harder by two or more", "Same rating"}          # 2 to 3, 1 to 3, 3 to 3 by candidate 2
     for name in ("texts", "names", "hash", "camera", "box", "options"):               # as if it had never been chosen
@@ -1711,6 +1719,8 @@ def test_every_heading_says_there_and_here(tmp_path):
     assert seen["options"] == [["Runs mapped as lines: 4", False], ["Runs mapped only as areas: 1", False]]
     assert said["mode-diff"] == "rating there beside rating here" and said["mode-model"] == "rating by the model there"
     assert said["only-text"] == "Only runs rated differently there"
+    keys = "The keys n and p step through the runs rated differently there, Esc clears the choice."
+    assert keys in said["list-note"] and keys in said["panel-run"]
     assert "nobody rated these runs there" in said["counted-note"]
     assert "compares a run with all runs and run areas of these resorts together: Killington, VT; Pico, VT." in said["note"]
     for name, text in said.items():
@@ -1746,8 +1756,10 @@ def test_the_panel_of_a_moved_run(tmp_path):
     assert "Nobody rated this run at Killington, VT, so this cannot be checked." in said
     assert "steeper than" not in said and "What changes Compared with other runs Here There" in said
     assert "Runs and run areas it is compared with, itself included 21 1,256" in said
-    assert "Rank by steepest tenth (1 = steepest) 0.05 1.00" in said and "Too few runs to compare with no no" in said
-    assert "Rank by steepest 100 m (1 = steepest) not available not available" in said
+    assert "Share of them that are less steep (steepest tenth) 0% 100%" in said     # of the others: 1 of 21 is the run itself
+    assert "Too few runs to compare with no no" in said
+    assert "Share of them that are less steep (steepest 100 m) not available not available" in said
+    assert "Share of them that are shorter 45%" in said and "Usual steepness of these runs (steepest tenth) 25.0° 10.0°" in said
     assert seen["message"].endswith("Candidate 2 (F2) at Killington, VT: expert. Here: intermediate.")
     assert "Official: none. Candidate 2 (F2) at Killington, VT: Expert, three classes harder than here (Easy)." in (
         unrated["texts"]["panel-run"])
@@ -1772,7 +1784,8 @@ def test_the_other_resort_stays_until_it_is_the_one_that_is_shown(tmp_path):
 
 
 @needs_jsc
-@pytest.mark.parametrize("key, words", [("x", "There is no resort x."), ("w23", "No run there can be compared with."),
+@pytest.mark.parametrize("key, words", [("x", "There is no resort x."), ("w23", "All runs of Closed Hill, VT were left "
+                                         "out of the modeling, so there is nothing to compare with."),
                                         ("w1", "This is the resort itself, so nothing is compared.")])
 def test_an_address_with_a_resort_that_cannot_be_chosen(tmp_path, key, words):
     [seen] = visit_as(tmp_path, "look();", f"#resort=w1&as={key}")
@@ -1791,11 +1804,13 @@ def test_only_resorts_with_runs_to_compare_with_are_in_the_list(tmp_path):
 def test_two_resorts_of_one_group_and_a_resort_with_too_few_runs(tmp_path):
     same, tiny, run = visit_as(tmp_path, """look(); await type("as", "tiny"); look(); await type("run", "shaft"); look();""",
                                "#resort=w1&as=w24")
-    assert same["texts"]["as-note"] == ("Every run here is rated as if it lay at Alpha East, UT. Both are compared with the same "
-                                        "runs, so nothing changes. Clear the field to go back.")
+    assert same["texts"]["as-note"] == (
+        "Every run with a prediction is rated as if it lay at Alpha East, UT. The models compare the runs of both resorts with the "
+        "same runs, so none is rated differently there than here. " + SAME_MODEL)
     assert same["list"] == [] and "Same rating 4 of 4 runs" in same["texts"]["tiles"]
     assert ("There are too few runs there to compare with; the model then rates without a comparison."
             in tiny["texts"]["as-note"])
+    assert "The model compares" not in tiny["texts"]["note"] and "The model compares" in same["texts"]["note"]
     assert tiny["list"] and "Too few runs to compare with no yes" in run["texts"]["panel-run"]
     assert "No comparison with other runs: too few runs there." in run["texts"]["panel-warnings"]
     assert "NaN" not in run["texts"]["panel-run"]
@@ -1842,3 +1857,13 @@ def test_a_model_that_cannot_move_a_run_gives_way_to_one_that_can(tmp_path):
     none = AS_INDEX | {"models": [own | {"movable": False} for own in INDEX["models"]]}
     [seen] = visit_as(tmp_path, "look(); told[0].off = TAGS.as.disabled;", "#resort=w1&as=w20", none)
     assert seen["off"] is True and seen["as"] == "" and seen["message"] == "None of these models can rate runs at another resort."
+
+
+@needs_jsc
+def test_a_resort_without_any_prediction_says_so(tmp_path):
+    """Its runs were all left out of the modeling, or are all held back."""
+    bare = [with_inputs(run) for run in FILES["w1"]["runs"] if run["c"] is None]
+    files = AS_FILES | {"w1": AS_FILES["w1"] | {"runs": bare, "areas": []}}
+    seen, usual = visit_as(tmp_path, """look(); await come("#resort=w1"); look();""", "#resort=w1&as=w20", files=files)
+    assert seen["texts"]["judgement"] == "No run here has a prediction, so none can be rated there." and not seen["texts"]["tiles"]
+    assert usual["texts"]["judgement"].startswith("There is nothing to compare here")

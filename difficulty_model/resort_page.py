@@ -384,7 +384,8 @@ function kindText(run, kinds, drops) {          // what the prediction for a run
   const { text } = kinds[run.kind];
   if (run.kind === "dropped") return `${text} ${drops[run.drop]}.`;
   if (run.here) return "Rated by the finished model, here and there, so that the two can be compared. "
-    + `It was ${run.kind === "dev_unseen" ? "" : "not "}trained on this run.`;
+    + (run.kind === "dev_unseen" ? "It was trained on this run, so the rating here can differ from the one shown while the field "
+      + "is empty: that one is by a copy of the model that never saw this resort." : "It was not trained on this run.");
   if (!EXTRAPOLATED.includes(run.kind)) return text;
   return `${text} ${run.seen ? "The model trained on other runs of this resort." : "The model never saw this resort."}`;
 }
@@ -431,9 +432,12 @@ function areaNote(run) {                        // what the figures of a run are
 
 // What a moved run is compared with, and how it compares, at its own resort and there. figures: INDEX.group_figures.
 function changeRows(run, figures) {
-  return figures.map(figure => ({ label: figure.label.replace(" (1 = yes)", ""),
-    here: figureText(run.wi.here.g[GROUP_COLUMNS.indexOf(figure.column)], figure),
-    there: figureText(run.figures[figure.column], figure) }));
+  const here = Object.fromEntries(GROUP_COLUMNS.map((column, at) => [column, run.wi.here.g[at]]));
+  const text = (own, figure) => {               // a rank counts the run itself, which is not steeper or longer than itself
+    const value = own[figure.column], isShare = figure.column.endsWith("_grp_rank") && value !== null;
+    return figureText(isShare ? 100 * Math.max(0, value - 1 / own.grp_n_runs) : value, figure); };
+  return figures.map(figure => ({ label: figure.label.replace(" (1 = yes)", ""), here: text(here, figure),
+    there: text(run.figures, figure) }));
 }
 
 const mappedAs = run => run.area ? "area" : "line";     // the key of what the index says about lines and areas apart
@@ -497,7 +501,8 @@ function figureRows(run, figures, ranges) {
 // ---------- what to know about a resort before judging the model by it: a list of {text, banner}
 
 // ways: lines and areas, which are counted apart. other: the entry of the resort at which the runs are rated, null for their own.
-function notesOf(entry, ways, figures, other = null) {
+// other: the entry of the resort they are rated at, or null. few: whether there are too few runs there to compare with.
+function notesOf(entry, ways, figures, other = null, few = false) {
   const runs = ways.filter(way => !way.area), areas = ways.filter(way => way.area), notes = [];
   const add = (text, banner = false) => notes.push({ text, banner });
   const count = (which, one, many) => { for (const [own, name] of [[runs, "run"], [areas, "run area"]]) {
@@ -516,9 +521,9 @@ function notesOf(entry, ways, figures, other = null) {
   count(isKind("held_back"), "is kept for the final test: its rating and predictions are held back.",
     "are kept for the final test: their ratings and predictions are held back.");
   const around = other ? [other.label, ...other.others] : ["this resort", ...entry.others];
-  if (around.length > 1)
+  if (!few && around.length > 1)
     add(`The model compares a run with all runs and run areas of these resorts together: ${around.join("; ")}.`);
-  else if (other) add(`The model compares a run with all runs and run areas of ${around[0]}.`);
+  else if (!few && other) add(`The model compares a run with all runs and run areas of ${around[0]}.`);
   if (!entry.named) add("No resort name in OpenStreetMap; called after "
     + `${entry.label.startsWith("Runs near") ? "its position" : "a mapped place nearby"}.`);
   count(isKind("unrated"), "has no official rating.", "have no official rating.");
@@ -805,7 +810,8 @@ const NAMES = { easier2: "Rated easier by two or more", easier1: "Rated easier b
 const NO_GROUP = { diff: "Nothing to compare", official: "No official rating shown", model: "No prediction" };
 const SIGNS = { easier2: "\u25BC\u25BC", easier1: "\u25BC", same: "=", harder1: "\u25B2", harder2: "\u25B2\u25B2" };
 const HINT = "Click a run, or choose one by name.";
-const KEYS = "The keys n and p step through the runs that the model rates differently, Esc clears the choice.";
+const keysText = () => `The keys n and p step through the runs ${placeOf() ? "rated differently there"
+  : "that the model rates differently"}, Esc clears the choice.`;
 const OWN_WORDS = {};                           // the texts of THERE_WORDS as the page has them while no other resort is chosen
 const THERE_WORDS = {                           // id -> what it says while the runs are rated as if at another resort
   "mode-diff": "rating there beside rating here", "mode-model": "rating by the model there",
@@ -1039,12 +1045,16 @@ function fill() {                               // sets every control to what is
   fillLegend(); fillPanel(); fillNotes(); fillTiles(); fillList();
 }
 
+const tooFew = other => rules.groups[other.group].n + 1 < rules.min_runs;       // with the run that is rated there
+
 function placeText(other) {                     // what it means that the runs are rated as if at another resort
-  const { n } = rules.groups[other.group], start = `Every run here is rated as if it lay at ${other.label}`;
-  const end = "Clear the field to go back.";
-  if (other.group === view.entry.group) return `${start}. Both are compared with the same runs, so nothing changes. ${end}`;
+  const { n } = rules.groups[other.group], start = `Every run with a prediction is rated as if it lay at ${other.label}`;
+  const end = "Both ratings, there and here, are by the finished model, so the rating here can differ from the one shown while "
+    + "the field is empty. Clear the field to go back.";
+  if (other.group === view.entry.group) return `${start}. The models compare the runs of both resorts with the same runs, so `
+    + `none is rated differently there than here. ${end}`;
   return `${start} (${other.others.length ? "with its neighbours: " : ""}${howMany(n)} and run areas). Only what it is compared `
-    + "with changes, not the run and not how strict that resort is. " + (n + 1 < rules.min_runs
+    + "with changes, not the run and not how strict that resort is. " + (tooFew(other)
       ? "There are too few runs there to compare with; the model then rates without a comparison. " : "") + end;
 }
 
@@ -1052,7 +1062,7 @@ function placeText(other) {                     // what it means that the runs a
 
 function fillPanel() {
   const run = state.run === null ? null : view.ways.get(state.run);
-  const parts = !run ? [make("h2", "No run is chosen"), make("p", `${HINT} ${KEYS}`, "small")]
+  const parts = !run ? [make("h2", "No run is chosen"), make("p", `${HINT} ${keysText()}`, "small")]
     : [make("h2", run.n || "Unnamed run"), linkLine(run), kindLine(run),
       ...(run.area ? [make("p", areaNote(run), "small")] : []), ...ratings(run), ...looks(run)];
   byId("panel-run").replaceChildren(...parts);
@@ -1178,7 +1188,8 @@ async function fillProfile() {
 // ---------- the resort: what to know about it, how often the model gives the official rating, and where it does not
 
 function fillNotes() {
-  const notes = notesOf(view.entry, view.all, INDEX.figures, placeOf()), list = make("ul", "", "small");
+  const other = placeOf(), list = make("ul", "", "small");
+  const notes = notesOf(view.entry, view.all, INDEX.figures, other, other !== null && tooFew(other));
   list.append(...notes.filter(note => !note.banner).map(note => make("li", note.text)));
   byId("note").replaceChildren(...notes.filter(note => note.banner).map(note => {
     const banner = make("div", "", "banner");
@@ -1205,7 +1216,8 @@ function fillTiles() {                          // of the chosen model and one k
       const tile = make("div", "", "tile");
       tile.append(make("div", name, "small"), make("strong", text));
       return tile; }));
-  byId("judgement").textContent = placeOf() ? "" : judgement(own.n, average);     // nobody rated these runs there
+  byId("judgement").textContent = !placeOf() ? judgement(own.n, average)          // there nobody rated them, so no judgement
+    : own.n ? "" : "No run here has a prediction, so none can be rated there.";
   const [here, there] = placeOf() ? ["Rating here", "There"] : ["Official rating", "Model"];
   byId("cross").replaceChildren(tableRow([here, ...INDEX.classes.map(name => `${there}: ${name}`)], "th"),
     ...crossTable(view.all, m, evidence).map((row, level) => tableRow([INDEX.classes[level], ...row.map(thousands)])));
@@ -1224,7 +1236,8 @@ function fillList() {                           // its rows stay when only the c
       tag.addEventListener("keydown", event => { if (event.key === "Enter") choose(); });
       return [row.key, tag]; })) };
     byId("list").replaceChildren(...listed.tags.values());
-    byId("list-note").textContent = rows.length ? `${howMany(rows.length)}. Click one to go there. ${KEYS}` : "There is none.";
+    byId("list-note").textContent = !rows.length ? "There is none."
+      : `${howMany(rows.length)}. Click one to go there. ${keysText()}`;
     for (const head of byId("list-head").children) {
       const { column } = head.dataset;
       head.setAttribute("aria-sort", !sorting || column !== sorting[0] ? "none" : sorting[1] > 0 ? "ascending" : "descending");
@@ -1349,7 +1362,8 @@ function otherResort(key, entry) {              // the resort to rate the runs a
   if (!found) return { found: null, problem: `There is no resort ${key}.` };
   if (found === entry) return { found: null, remark: "This is the resort itself, so nothing is compared." };
   if (!canMove) return { found: null, problem: "None of these models can rate runs at another resort." };
-  return found.comparable ? { found } : { found: null, problem: "No run there can be compared with." };
+  return found.comparable ? { found } : { found: null,
+    problem: `All runs of ${found.label} were left out of the modeling, so there is nothing to compare with.` };
 }
 
 const aboutWay = key =>
