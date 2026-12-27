@@ -124,6 +124,19 @@ FIGURES = {     # column of the dataset -> (label, unit, decimals shown; None = 
     "dem_source": ("Source of the heights", "", None),
     "dem_res_m": ("Spacing of the heights", "m", 0),
 }
+GROUP_FIGURES = {   # the same for block G of model_config.py: what a run is compared with, and how it compares
+    "grp_n_runs": ("Runs and run areas it is compared with, itself included", "", 0),
+    "grp_vertical_m": ("Lowest to highest point of these runs", "m", 0),
+    "grp_slope_p90_median": ("Steepest tenth, ground slope: the run in the middle", "°", 1),
+    "grp_slope_p90_iqr": ("Steepest tenth, ground slope: how far the middle half of the runs is apart", "°", 1),
+    "slope_p90_grp_rank": ("Rank by steepest tenth (1 = steepest)", "", 2),
+    "slope_p90_grp_z": ("Steepest tenth: distance from the run in the middle, in standard deviations", "", 1),
+    "steepest_100m_grp_rank": ("Rank by steepest 100 m (1 = steepest)", "", 2),
+    "length_grp_rank": ("Rank by length (1 = longest)", "", 2),
+    "vertical_grp_rank": ("Rank by vertical (1 = most)", "", 2),
+    "ele_top_rel": ("Height of its top (0 = lowest point there, 1 = highest)", "", 2),
+    "ctx_missing": ("Too few runs to compare with (1 = yes)", "", 0),
+}
 
 
 # ---------------------------------------------------------------- what is near what
