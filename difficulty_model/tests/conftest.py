@@ -54,8 +54,10 @@ CANDS = [{"slot": slot, "family": family, "params": {}, "n_trees": None, "temper
          for slot, family in enumerate(("F1", "F4", "F5"), start=1)]    # the candidates of a candidates.json
 
 GROUP_SPEC = {  # real predictors, some of block G among them, prepared in every way the page can repeat for block G
-    "linear": BASE | {"columns": ["slope_p90_deg", "length_m", "forest_total_pct", "slope_p90_grp_rank", "ctx_missing"],
-                      "log": ["length_m", "ctx_missing"], "share": ["forest_total_pct"], "indicator": ["ctx_missing"]},
+    "linear": BASE | {"columns": ["slope_p90_deg", "length_m", "forest_total_pct", "grooming_cat", "slope_p90_grp_rank",
+                                  "ctx_missing"],
+                      "log": ["length_m", "ctx_missing"], "share": ["forest_total_pct"], "indicator": ["ctx_missing"],
+                      "categorical": ["grooming_cat"]},     # with a category the preparation lists unused columns by name
     "tree": BASE | {"columns": ["slope_p90_deg", "steepest_100m_deg", "length_m", "vertical_m", "forest_total_pct", "grooming_cat",
                                 *mc.BLOCKS["G"]],
                     "log": ["length_m", "grp_n_runs", "ctx_missing"], "share": ["forest_total_pct"],

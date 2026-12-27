@@ -79,6 +79,8 @@ def group_inputs(prepare: ColumnTransformer, weights: np.ndarray) -> dict[str, d
     """
     prepared, inputs = list(prepare.get_feature_names_out()), {}
     for _, steps, columns in prepare.transformers_:
+        if isinstance(steps, str) and steps == "drop":
+            continue                                    # the columns that the model does not use
         for at, column in enumerate(columns):
             if column not in GROUP_COLUMNS:
                 continue
