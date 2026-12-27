@@ -52,7 +52,7 @@ Run times on the full data:
 - Step 2: 11 to 16 s and 0.8 GB. It leaves 29,472 runs for modeling (20,190 for development, 5,880 in the out-of-resort test, 3,402 in the in-resort test), 1,922 of them run areas; 3,075 are only scored and 315 dropped.
 - Step 3: 25 min 35 s with `--jobs 6` and 2.5 GB.
 - Step 4: 2 min 33 s with `--jobs 6` and 1.0 GB.
-- Step 5: 3 min 15 s and 2.1 GB. It writes 95 MB.
+- Step 5: 3 min 34 s and 2.3 GB. It writes 125 MB.
 - Step 6: 7 s. The page has 9 MB.
 - Step 7: 10 s.
 - Step 8: 3 s. The page has 0.5 MB.
