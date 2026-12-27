@@ -1345,6 +1345,7 @@ def test_main_writes_areas(tmp_path, monkeypatch):
     import json
 
     import pandas as pd
+    import pyproj
     run, bowl, outline = line(*RUN), area(100, 100, 400, 300), area(50, 50, 550, 550)
     out = run_main(tmp_path / "with", monkeypatch, lines=[run], run_areas=[bowl], resorts=[outline])
     layers = read_layers(out)
@@ -1368,7 +1369,13 @@ def test_main_writes_areas(tmp_path, monkeypatch):
     assert list(cells) == ["layer", "osm_key", "kind", "seq", "weight_m2", "z", "slope_deg", "aspect_deg", "along_deg", "cross_deg",
                            "dem_source", "geometry"]
     assert cells["along_deg"].isna().all() and cells["cross_deg"].isna().all()         # its path has a direction, the ground has none
-    assert cells["weight_m2"].sum() == pytest.approx(table.loc["r101", "area_m2"], rel=1e-6)
+    # Each size against the outline's size on the WGS84 ellipsoid, never against the other one: area_m2 is measured in a
+    # projection on NAD83, and the step from WGS84 to NAD83 depends on PROJ_NETWORK (with PROJ's grids it stretches this
+    # area by 1.2e-6; its other grid here would shrink it by 1.5e-6). The weights are stored unrounded, which the tight
+    # limit checks: rounded to 0.01 they are 1e-5 off.
+    size = abs(pyproj.Geod(ellps="WGS84").geometry_area_perimeter(run_areas(bowl).geometry.iloc[0])[0])
+    assert cells["weight_m2"].sum() == pytest.approx(size, rel=1e-6)
+    assert table.loc["r101", "area_m2"] == pytest.approx(size, rel=5e-6)
     assert list(layers["area_path_samples"]) == list(layers["way_samples"])
     (path,) = layers["area_paths"].geometry
     z = shapely.get_coordinates(path, include_z=True)[:, 2]
