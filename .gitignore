@@ -10,3 +10,6 @@ __pycache__/
 
 # Credentials: never commit them
 proxyinfo.txt
+
+# Roadmap and to-do list: kept on this computer only
+ROADMAP.md
