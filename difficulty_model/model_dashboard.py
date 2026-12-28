@@ -386,9 +386,9 @@ PLOT_CONFIG = {"responsive": True, "displaylogo": False,
 
 # ---------------------------------------------------------------- the look that all pages share
 
-PAGES = {  # page -> (its file, its name in the bar at the top); the three files lie in one folder
+PAGES = {  # page -> (its file, its name in the bar at the top); all files lie in one folder
     "dashboard": (OUTPUT_NAME, "Results"), "resorts": ("difficulty_model_resorts.html", "3D resorts"),
-    "process": ("difficulty_model_process.html", "How it was made")}
+    "process": ("difficulty_model_process.html", "How it was made"), "groups": ("difficulty_model_groups.html", "Resort groups")}
 
 
 def color_variables(dark: bool) -> str:
@@ -465,6 +465,81 @@ const isDark = (() => {
       try { localStorage.setItem("theme", root.dataset.theme); } catch (error) {}
       changed(); }; });
   return dark; })();"""        # for a <script> in the <head>, so that a dark page is dark from the start; its one name is isDark
+
+
+# For the <style> of a page: the look of the tables that TABLE_MACROS writes. Finished text, like PAGE_CSS.
+TABLE_CSS = """\
+.how, .note, .detail { color: var(--ink-2); font-size: 13px; }
+.how, .note { margin: 2px 0 10px; }
+.note { margin-top: 10px; }
+.scroll { overflow: auto; max-height: 520px; }
+.scroll::-webkit-scrollbar { width: 10px; height: 10px; }       /* so that it is seen even where the system hides it */
+.scroll::-webkit-scrollbar-thumb { border: 2px solid var(--surface); border-radius: 5px; background: var(--axis); }
+.scroll::-webkit-scrollbar-corner { background: transparent; }
+.frame { position: relative; }
+.frame.more::after { content: ""; position: absolute; inset: 0 0 10px auto; width: 20px; pointer-events: none;
+  background: linear-gradient(to right, transparent, var(--axis)); opacity: .6; }
+.wider { margin: 0 0 6px; }
+th button { padding: 0; border: 0; background: none; text-align: inherit; cursor: pointer; }
+th button::after { content: "\\00a0\\2195"; opacity: .45; }
+th[aria-sort="ascending"] button::after { content: "\\00a0\\2191"; opacity: 1; }
+th[aria-sort="descending"] button::after { content: "\\00a0\\2193"; opacity: 1; }
+.short { white-space: nowrap; }
+.long { min-width: 230px; }
+.detail { display: block; font-size: 12px; white-space: nowrap; }
+tr.marked td { background: var(--page); font-weight: 600; }
+.good::before { content: "\\2713  "; color: var(--good); font-weight: 700; }
+.critical::before { content: "\\2715  "; color: var(--critical); font-weight: 700; }
+.warning::before { content: "\\25B2  "; color: var(--warning); font-weight: 700; }
+td a + a { margin-left: 8px; }"""
+
+# For the template of a page: table_of(table) writes a table of make_table, shown(cell) one of its cells. A link that starts
+# with # stays on the page; any other opens a new tab.
+TABLE_MACROS = """\
+{% macro link_to(link) %}<a href="{{ link.href }}"
+{%- if link.href[0] != "#" %} target="_blank" rel="noopener"{% endif %}
+{%- if link.title %} title="{{ link.title }}"{% endif %}>{{ link.text }}</a>{% endmacro %}
+{% macro shown(cell) %}{% if cell.model %}<span class="chip {{ cell.model }}"></span>{% endif %}
+{% if cell.status %}<span class="{{ cell.status }}">{{ cell.text }}</span>
+{% elif cell.href %}{{ link_to(cell) }}{% else %}{{ cell.text }}{% endif %}
+{% for link in cell.links %}{{ link_to(link) }}
+{% endfor %}
+{% if cell.detail %}<span class="detail">{{ cell.detail }}</span>{% endif %}{% endmacro %}
+{% macro table_of(table) %}<p class="small wider" hidden>This table is wider than its box: scroll it sideways to see every
+ column.</p><div class="frame"><div class="scroll"><table class="sortable"><thead><tr>
+{% for column in table.columns %}<th scope="col"{% if column.numeric %} class="numeric"{% endif %}><button type="button">
+{{- column.label }}</button></th>{% endfor %}</tr></thead><tbody>
+{% for row in table.rows %}<tr{% if row.mark %} class="marked"{% endif %}>
+{% for cell in row.cells %}
+<td class="{{ 'numeric' if table.columns[loop.index0].numeric }}{{ ' short' if cell.text | length < 20 }}
+{{- ' long' if cell.text | length > 40 }}"
+ data-sort="{{ cell.sort if cell.sort is not none else '' }}">{{ shown(cell) }}
+{% if loop.first and row.mark %}<span class="badge">{{ row.mark }}</span>{% endif %}</td>{% endfor %}</tr>
+{% endfor %}</tbody></table></div></div>{% endmacro %}
+"""
+
+# For a <script> at the end of a page: a click on the head of a column sorts its table, and a table too wide for its box says so.
+TABLE_JS = """\
+// A table wider than its box says so, and has a shade at the edge behind which there are more columns.
+const checkWidth = box => {
+  const hidden = box.scrollWidth - box.clientWidth, frame = box.parentElement;
+  frame.previousElementSibling.hidden = hidden < 2;
+  frame.classList.toggle("more", box.scrollLeft < hidden - 1); };
+const widths = new ResizeObserver(entries => entries.forEach(entry => checkWidth(entry.target)));
+document.querySelectorAll(".scroll").forEach(box => { widths.observe(box); box.onscroll = () => checkWidth(box); });
+document.querySelectorAll(".sortable th button").forEach(button => button.onclick = () => {
+  const head = button.parentElement, body = head.closest("table").tBodies[0], column = head.cellIndex;
+  const down = head.getAttribute("aria-sort") === "ascending", value = row => row.cells[column].dataset.sort;
+  head.parentElement.querySelectorAll("th").forEach(other => other.removeAttribute("aria-sort"));
+  head.setAttribute("aria-sort", down ? "descending" : "ascending");
+  const compare = (a, b) => a === "" || b === "" ? (a === "") - (b === "")      // no value: always at the end
+    : (down ? -1 : 1) * (isNaN(a) || isNaN(b) ? a.localeCompare(b) : a - b);
+  body.append(...[...body.rows].sort((a, b) => compare(value(a), value(b)))); });"""
+
+# For the <script> of a page that draws figures: themed(part) gives a part of a figure the colours of the theme. Needs THEME_JS.
+THEMED_JS = f"const DARK = {json.dumps(DARK_COLORS)};\n" + """\
+const themed = part => isDark()
+  ? JSON.parse(JSON.stringify(part).replace(/#[0-9a-f]{6}\\b/gi, color => DARK[color.toLowerCase()] || color)) : part;"""
 
 
 def top_bar(current: str) -> str:
@@ -958,7 +1033,8 @@ def cell(value: object, kind: str = "text") -> dict:
         A dict with text (what is shown; a dash when there is no value) and sort (the plain value that the
         table is sorted by, or None). A ready cell may also have detail (a second, smaller line), model (the
         model whose colour goes beside it), status ("good", "warning" or "critical", for a mark beside it),
-        href (a page that the text links to) and links (more links after the text, each with text and href).
+        href (a page that the text links to), title (what a pointer on that link shows) and links (more links after the text,
+        each with text and href).
     """
     if isinstance(value, dict):
         return value
@@ -5027,9 +5103,6 @@ nav.sections a[aria-current] { background: var(--surface); color: var(--ink); fo
   box-shadow: inset 3px 0 0 var(--ink); }
 main { padding: 28px 24px 80px; min-width: 0; }
 .top { margin-bottom: 20px; }
-.how, .note, .detail { color: var(--ink-2); font-size: 13px; }
-.how, .note { margin: 2px 0 10px; }
-.note { margin-top: 10px; }
 .fold { padding: 2px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--ink-2);
   font-size: 13px; white-space: nowrap; cursor: pointer; }
 .fold::before { content: "\\2212\\00a0"; }
@@ -5047,26 +5120,7 @@ section:has(.fold[aria-expanded="false"]) { padding-bottom: 8px; }
 .cards table { margin-top: 6px; }
 .cards th, .cards td { position: static; padding: 5px 0 5px 10px; }
 .cards th:first-child, .cards td:first-child { padding-left: 0; }
-.scroll { overflow: auto; max-height: 520px; }
-.scroll::-webkit-scrollbar { width: 10px; height: 10px; }       /* so that it is seen even where the system hides it */
-.scroll::-webkit-scrollbar-thumb { border: 2px solid var(--surface); border-radius: 5px; background: var(--axis); }
-.scroll::-webkit-scrollbar-corner { background: transparent; }
-.frame { position: relative; }
-.frame.more::after { content: ""; position: absolute; inset: 0 0 10px auto; width: 20px; pointer-events: none;
-  background: linear-gradient(to right, transparent, var(--axis)); opacity: .6; }
-.wider { margin: 0 0 6px; }
-th button { padding: 0; border: 0; background: none; text-align: inherit; cursor: pointer; }
-th button::after { content: "\\00a0\\2195"; opacity: .45; }
-th[aria-sort="ascending"] button::after { content: "\\00a0\\2191"; opacity: 1; }
-th[aria-sort="descending"] button::after { content: "\\00a0\\2193"; opacity: 1; }
-.short { white-space: nowrap; }
-.long { min-width: 230px; }
-.detail { display: block; font-size: 12px; white-space: nowrap; }
-tr.marked td { background: var(--page); font-weight: 600; }
-.good::before { content: "\\2713  "; color: var(--good); font-weight: 700; }
-.critical::before { content: "\\2715  "; color: var(--critical); font-weight: 700; }
-.warning::before { content: "\\25B2  "; color: var(--warning); font-weight: 700; }
-td a + a { margin-left: 8px; }
+{{ table_css }}
 .pills { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; margin: 12px 0 16px; padding: 8px 0; border: 0;
   min-width: 0; background: var(--page); }
 .pills legend { float: left; padding: 0; margin-right: 4px; }
@@ -5091,10 +5145,8 @@ td a + a { margin-left: 8px; }
 <script>{{ plotly }}</script>
 <script>
 // Figures come in the colours of the light theme. They are drawn when they come near the screen, in the colours of the theme.
-const DARK = {{ dark_colors }};
+{{ themed_js }}
 const drawn = new Set(), waiting = new Map();
-const themed = part => isDark()
-  ? JSON.parse(JSON.stringify(part).replace(/#[0-9a-f]{6}\\b/gi, color => DARK[color.toLowerCase()] || color)) : part;
 const plot = Plotly.react;
 function draw(id) {
   const figure = waiting.get(id);
@@ -5107,24 +5159,7 @@ Plotly.newPlot = (id, data, layout, config) => {
 </script>
 </head>
 <body>
-{% macro link_to(link) %}<a href="{{ link.href }}" target="_blank" rel="noopener">{{ link.text }}</a>{% endmacro %}
-{% macro shown(cell) %}{% if cell.model %}<span class="chip {{ cell.model }}"></span>{% endif %}
-{% if cell.status %}<span class="{{ cell.status }}">{{ cell.text }}</span>
-{% elif cell.href %}{{ link_to(cell) }}{% else %}{{ cell.text }}{% endif %}
-{% for link in cell.links %}{{ link_to(link) }}
-{% endfor %}
-{% if cell.detail %}<span class="detail">{{ cell.detail }}</span>{% endif %}{% endmacro %}
-{% macro table_of(table) %}<p class="small wider" hidden>This table is wider than its box: scroll it sideways to see every
- column.</p><div class="frame"><div class="scroll"><table class="sortable"><thead><tr>
-{% for column in table.columns %}<th scope="col"{% if column.numeric %} class="numeric"{% endif %}><button type="button">
-{{- column.label }}</button></th>{% endfor %}</tr></thead><tbody>
-{% for row in table.rows %}<tr{% if row.mark %} class="marked"{% endif %}>
-{% for cell in row.cells %}
-<td class="{{ 'numeric' if table.columns[loop.index0].numeric }}{{ ' short' if cell.text | length < 20 }}
-{{- ' long' if cell.text | length > 40 }}"
- data-sort="{{ cell.sort if cell.sort is not none else '' }}">{{ shown(cell) }}
-{% if loop.first and row.mark %}<span class="badge">{{ row.mark }}</span>{% endif %}</td>{% endfor %}</tr>
-{% endfor %}</tbody></table></div></div>{% endmacro %}
+""" + TABLE_MACROS + """\
 {% macro set_of(item) %}{% if item.test_set %} data-test-set="{{ item.test_set }}"
 {%- if item.test_set != "out" %} hidden{% endif %}{% endif %}{% endmacro %}
 {% macro chooser(item) %}<fieldset class="pills chooser"><legend class="small">{{ item.choice }}:</legend>
@@ -5225,25 +5260,11 @@ const inView = new IntersectionObserver(entries => entries.forEach(entry => {
   links.forEach(link => link.removeAttribute("aria-current"));
   links.get(entry.target.id).setAttribute("aria-current", "location"); }), { rootMargin: "-25% 0px -75% 0px" });
 links.forEach((link, id) => inView.observe(document.getElementById(id)));
-// A table wider than its box says so, and has a shade at the edge behind which there are more columns.
-const checkWidth = box => {
-  const hidden = box.scrollWidth - box.clientWidth, frame = box.parentElement;
-  frame.previousElementSibling.hidden = hidden < 2;
-  frame.classList.toggle("more", box.scrollLeft < hidden - 1); };
-const widths = new ResizeObserver(entries => entries.forEach(entry => checkWidth(entry.target)));
-document.querySelectorAll(".scroll").forEach(box => { widths.observe(box); box.onscroll = () => checkWidth(box); });
 document.querySelectorAll(".switch input").forEach(input => input.onchange = () =>
   show(input.closest("section").querySelectorAll("[data-test-set]"), block => block.dataset.testSet === input.value));
 document.querySelectorAll(".chooser").forEach(chooser => chooser.onchange = event =>
   show(chooser.parentElement.querySelectorAll(":scope > [data-option]"), block => block.dataset.option === event.target.value));
-document.querySelectorAll(".sortable th button").forEach(button => button.onclick = () => {
-  const head = button.parentElement, body = head.closest("table").tBodies[0], column = head.cellIndex;
-  const down = head.getAttribute("aria-sort") === "ascending", value = row => row.cells[column].dataset.sort;
-  head.parentElement.querySelectorAll("th").forEach(other => other.removeAttribute("aria-sort"));
-  head.setAttribute("aria-sort", down ? "descending" : "ascending");
-  const compare = (a, b) => a === "" || b === "" ? (a === "") - (b === "")      // no value: always at the end
-    : (down ? -1 : 1) * (isNaN(a) || isNaN(b) ? a.localeCompare(b) : a - b);
-  body.append(...[...body.rows].sort((a, b) => compare(value(a), value(b)))); });
+{{ table_js }}
 </script>
 </body></html>
 """
@@ -5306,7 +5327,7 @@ def render(sections: list[dict], meta: dict) -> str:
     return template.render(
         sections=[prepared(section) for section in sections], meta=meta, test_sets=TEST_SETS, max_tabs=MAX_TABS,
         page_css=Markup(PAGE_CSS), theme_js=Markup(THEME_JS), bar=Markup(top_bar("dashboard")),
-        plotly=Markup(get_plotlyjs()), dark_colors=Markup(json.dumps(DARK_COLORS)))
+        table_css=Markup(TABLE_CSS), table_js=Markup(TABLE_JS), themed_js=Markup(THEMED_JS), plotly=Markup(get_plotlyjs()))
 
 
 def has_nan(fig: go.Figure) -> bool:
