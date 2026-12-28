@@ -492,6 +492,47 @@ STEPS: tuple[Step, ...] = (
              "on such ground."),
         )),
     Step(
+        key="resorts", title="Name the resorts", scripts=("resort_names.py",),
+        what="Gives runs that touch no named resort outline the name of the resort they most likely belong to, and says how each "
+             "name was found. Names that are there already stay.",
+        why="The elevation step gives a run the name of the resort outline that it touches. But some runs are drawn past the edge "
+            "of the outline, and many resorts have no outline in OSM at all, only a point or a relation with their name.",
+        reads=(("out/ski_nature_merged.gpkg", "the runs, the resort outlines, and the points, areas and relations of ski areas"),),
+        writes=(("out/run_resorts.gpkg", "a line per run: its resort, how the name was found, and the OSM object that has it"),
+                ("out/run_resorts.json", "the record: rules and counts"),
+                ("out/run_resorts_review.html", "every name that was added, by resort, with links to OSM"),
+                ("out/run_resorts_review.csv", "the same as a table, a line per run")),
+        manifest="out/run_resorts.json",
+        settings=(Setting("OUTLINE_REACH_M", "resort_names"), Setting("SITE_REACH_M", "resort_names"),
+                  Setting("MEMBER_M", "resort_names"), Setting("FAR_M", "resort_names")),
+        facts=(("The map as it was at", "input_snapshot"), ("Runs, run areas and run routes", "summary.runs"),
+               ("Without a resort before", "summary.runs_without_resort.before"),
+               ("Without a resort after", "summary.runs_without_resort.after"),
+               ("Named after an outline nearby", "summary.runs_by_source.near_outline"),
+               ("Named after a ski site of their group", "summary.runs_by_source.group_site"),
+               ("Groups of runs without a resort before", "summary.groups_without_resort.before"),
+               ("Groups of runs without a resort after", "summary.groups_without_resort.after"),
+               ("Runs named after a place that is closed", "summary.review_flags.closed")),
+        checks=("There must be one line for every run.",
+                "A name that was there already must not have changed.",
+                "No run may be named after an outline that is out of reach.",
+                "Every name must come with the OSM object that it was taken from.",
+                "If any of this fails, nothing is written."),
+        review=("out/run_resorts_review.html", "out/run_resorts_review.csv"),
+        more=(
+            ("An outline nearby", "A run without a resort gets the name of the nearest named outline within "
+             "{resort_names.OUTLINE_REACH_M} m, which is half a mile."),
+            ("A ski site for a whole group", "A group is all runs that lie close together, as in the dataset. When none of them has "
+             "a resort after the first rule, the group takes the name of a ski site: a relation of pistes that holds runs of the "
+             "group, or else a point or area for a ski area within {resort_names.SITE_REACH_M} m of one of them. The site with the "
+             "most runs of the group counts."),
+            ("What is no resort", "Terrain parks, tubing hills, ski jumps, nordic centres, shops and the like never give a run "
+             "their name. They are recognised by their name or their tags, so one with an unusual name can slip through."),
+            ("The model does not use these names", "The groups of the difficulty model, and with them its test runs, were formed "
+             "with the outlines alone. Other names could move runs to other groups, and the test would have to be made again. So "
+             "the dataset keeps the names from the outlines, and the new ones are only in the database."),
+        )),
+    Step(
         key="database", title="Load the database", scripts=("load_database.py", "feature_ids.py"),
         what="Loads the map, the heights and the surroundings into a database on this computer and gives every run line, every "
              "run area and every lift an id that never changes. Run routes have none.",
@@ -500,7 +541,7 @@ STEPS: tuple[Step, ...] = (
             "have cut, joined or redrawn it.",
         reads=(("out/ski_nature_merged.gpkg", "the map after joining"), ("out/ski_elevation.gpkg", "heights and slopes"),
                ("dem/dem_index.gpkg", "the pieces of the elevation models"), ("out/run_features.gpkg", "the surroundings of the "
-                "runs")),
+                "runs"), ("out/run_resorts.gpkg", "the resort of each run")),
         writes=(("out/feature_ids_review.html", "the decisions about ids that were not plain, with links to OSM"),
                 ("out/feature_ids_review.csv", "the same as a table")),
         settings=(Setting("DEFAULT_DBNAME", "load_database"), Setting("LIFT_TYPES", "load_database"),
@@ -508,7 +549,8 @@ STEPS: tuple[Step, ...] = (
                   Setting("SHAPE_MATCH_M", "feature_ids")),
         checks=("Every table must hold as many rows as its file.",
                 "The heights must come from the same map file and hold every column that is needed, or the load stops. If the "
-                "file with the surroundings does not belong to these files, it is left out with a warning.",
+                "file with the surroundings does not belong to these files, it is left out with a warning. So is the file with "
+                "the resorts when it is about another map.",
                 "Everything is built beside the present database and takes its place in a single step. When a load fails, the "
                 "database stays as it was."),
         review=("out/feature_ids_review.html", "out/feature_ids_review.csv"),
@@ -2283,11 +2325,11 @@ WORDS: dict[str, str] = {
     "unmapped": "Ground that lies in no area of forest, scrub, grass, rock, ice, wetland, cliff or water: nobody has mapped what "
                 "covers it.",
     # the database
-    "schema:osm": "The map after joining, a table per layer, and a line on what was loaded.",
+    "schema:osm": "The map after joining, a table per layer, the resort of each run, and a line on what was loaded.",
     "schema:terrain": "The heights, profiles and slopes of the ski ways, the measured ground of the run areas and the ways down "
                       "them, the pieces of the elevation models, and the surroundings of the runs.",
-    "schema:ski": "Views that are ready to use: runs, run areas, run routes and lifts with their heights and steepness, resorts "
-                  "with their heights, and the surroundings of the runs.",
+    "schema:ski": "Views that are ready to use: runs, run areas, run routes and lifts with their heights and steepness, the runs "
+                  "also with their resort, resorts with their heights, and the surroundings of the runs.",
     "schema:registry": "The permanent ids and their history. A load adds to it and never replaces it.",
     "schema:ratings": "What the recommended model says about every run and run area. A step of its own fills it, and a load of "
                       "the map leaves it alone.",
@@ -2312,7 +2354,8 @@ CHECKED: dict[str, str] = {
     "download_dem.py": "9d2fbe105c32883a143cbaacc5bf39d6",
     "elevation.py": "6f6d81e217c5795e7d2193f3c2822bb6",
     "run_features.py": "f4734f6f96b9d6b78884834e40dcbb2f",
-    "load_database.py": "50bd61a13461f54015f3965ba9beda01",
+    "resort_names.py": "c78600952b2336088d3accad48593052",
+    "load_database.py": "543275ef674a0da509a5efa3ebfa6fe4",
     "feature_ids.py": "6c5139dc4a4a7f01971ab8b0243375bc",
     "build_dataset.py": "505e1676c05377c7957a793f92c8a9b8",
     "sample_features.py": "648e4ff5d60fb6e779b413cb74a4bb4e",
@@ -2329,5 +2372,5 @@ CHECKED: dict[str, str] = {
     "resort_page.py": "ad0cd4562c46d52b0107a775a80db316",
     "model_config.py": "9dc7fe20fbe500f26959c2c7deb8cc34",
     "load_ratings.py": "3afed497febeee305eb70d3eb08dcd68",
-    "process_pages.py": "0e816dc5863203115a1b13bce3be9de6",
+    "process_pages.py": "125459416cb765045ba1219144e88971",
 }
