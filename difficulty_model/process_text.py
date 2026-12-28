@@ -1155,7 +1155,7 @@ STEPS: tuple[Step, ...] = (
              "corrected because a model disagrees."),
         )),
     Step(
-        key="viewer", title="The 3D map of the resorts", scripts=("resort_viewer.py", "resort_shapes.py", "resort_page.py"),
+        key="viewer", title="The 3D map of the resorts", scripts=("resort_viewer.py", "resort_shapes.py", "resort_page.py", "what_if.py"),
         what="Draws every resort in 3D with its ground, runs, run areas and lifts, and sets the official rating of each run "
              "beside what the candidates predict.",
         why="A table cannot show why a run is as hard as it is. On its own ground and among its neighbours one sees at a "
@@ -1170,6 +1170,7 @@ STEPS: tuple[Step, ...] = (
                ("model/development.json", "the fingerprints of the model files and of the out-of-fold predictions"),
                ("model/oof_predictions.csv", "the predictions for the development runs"),
                ("model/predictions_all_runs.csv", "the predictions for all other runs"),
+               ("model/models/*.joblib", "the finished candidates, to rate runs as if they lay at another resort"),
                ("model/test_predictions.csv", "the predictions of the test, to check the shares of agreement"),
                ("model/metrics.json", "the record of the test: whether it was a test of these candidates"),
                ("out/ski_nature_merged.gpkg", "the outlines of the run areas, the lifts, and names of ski areas and peaks"),
@@ -1178,6 +1179,8 @@ STEPS: tuple[Step, ...] = (
                ("dem/dem_index.gpkg", "the elevation models, for the ground")),
         writes=(("model/difficulty_model_resorts.html", "the page"),
                 ("model/resorts/index.js", "a list of all resorts, and what they share"),
+                ("model/resorts/as_if.js", "the finished candidates and the terrain of every group, for the field \"Rate as if "
+                 "at\""),
                 ("model/resorts/*.js", "a file per resort with its ground, runs, run areas and lifts"),
                 ("model/resorts/manifest.json", "the record")),
         manifest="model/resorts/manifest.json",
@@ -1207,6 +1210,8 @@ STEPS: tuple[Step, ...] = (
                 "that can be drawn.",
                 "The shares of agreement counted from the files must be those of the same runs in the results of the training "
                 "and of the test, for the lines and for the areas.",
+                "The finished candidates must give the runs that they rated the stored predictions once more. Otherwise a rating "
+                "at another resort would be compared with that of another model.",
                 "In every resort at least a share of {resort_viewer.MIN_GROUND} of the points of its runs must have known "
                 "ground below them. Otherwise the elevation models could not be read properly.",
                 "No two resorts may have the same name on the page, and no file may have more than {resort_viewer.MAX_FILE_MB} "
@@ -1215,8 +1220,19 @@ STEPS: tuple[Step, ...] = (
         more=(
             ("Where everything comes from", "The ground is measured on the elevation models. The lines of the runs and lifts, "
              "with their heights, are those of the elevation step. The predictions were stored before: for a development run "
-             "by a model that was trained without its group, for all others by the final model. This script fits no model and "
-             "predicts nothing."),
+             "by a model that was trained without its group, for all others by the final model. This script fits no model. It "
+             "predicts for one purpose only, the field \"Rate as if at\"."),
+            ("Rating runs as if they lay at another resort", "Some predictors compare a run with the runs around it, such as "
+             "its rank by steepness. The field \"Rate as if at\" works these out anew, as if the run lay at the chosen resort: "
+             "among the runs of that resort and its neighbours, with this one run added. Each run is moved alone. All other "
+             "predictors stay, because the run itself does not change. Its top keeps its height above the lowest point of its "
+             "own group. When there are fewer than {model_config.MIN_GROUP_RUNS} runs to compare with, itself included, the "
+             "candidates rate it without a comparison, as they do for a small resort."),
+            ("What that rating is compared with", "With the rating at the run's own resort by the same finished candidate, so "
+             "that the two differ only because of the resort. For a development run that can be another class than the page "
+             "shows otherwise, because its usual prediction is by a model that was trained without its group. Nobody rated "
+             "these runs at the other resort, so the page shows no share of right ratings then. The candidates know the "
+             "terrain of a resort and not how strict it is with its ratings, so the field says nothing about that."),
             ("What a resort is", "All runs of one group that carry the same resort name. A run without one joins the resort of "
              "the nearest named run of its group, if that is within {resort_shapes.JOIN_REACH_M} m, and says so. What is left "
              "of a group without a name is a resort of its own. It is called after a mapped ski area within "
@@ -1251,8 +1267,8 @@ STEPS: tuple[Step, ...] = (
              "rating of a test run nor a prediction for it. A run that the cleaning dropped shows no rating either when its "
              "group holds test runs, lines or areas. It may be one of them, mapped a second time, and which run it repeats is "
              "not stored. Its panel says why the rating is missing. This is stricter than the review files of the cleaning, "
-             "which still say of a dropped run that it is freeride. No such rating or prediction is in the data files "
-             "of the page, because whoever has a file can read it. The page of a quick run keeps the real test runs back for "
+             "which still say of a dropped run that it is freeride. No such rating or prediction, nor what is needed to "
+             "work one out, is in the data files of the page, because whoever has a file can read it. The page of a quick run keeps the real test runs back for "
              "good."),
             ("How to run it for real", "The ground is measured as in the elevation step, so this script needs the same "
              "correction grids from the internet. Activate the conda env before you run it (`conda activate "
@@ -2383,9 +2399,10 @@ CHECKED: dict[str, str] = {
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
     "evaluate_models.py": "f5a756bc172c676d5620fd89c65b1b93",
     "model_dashboard.py": "bc0651a42a185e4949c2f86f8f5ee389",
-    "resort_viewer.py": "decb7f182c1d36061bc5c138fbd9bc7c",
-    "resort_shapes.py": "ec69d2646497fb2d8b8ee4dc57cfb563",
-    "resort_page.py": "ad0cd4562c46d52b0107a775a80db316",
+    "resort_viewer.py": "387a89568b59309c48c49e759ee630a0",
+    "resort_shapes.py": "817c85731763c39f3f28ef97fdd7066a",
+    "resort_page.py": "e7a25908c102a0ba0e5b2528989d4423",
+    "what_if.py": "9ad2b6e2d560748d69031d00a8cd3ca8",
     "model_config.py": "9dc7fe20fbe500f26959c2c7deb8cc34",
     "group_stats.py": "1ccad72d16cf997226dca4cf137a2ec4",
     "group_page.py": "c93b4b1426bb6c35b5cbeee10806608a",

@@ -8,6 +8,7 @@ Only test_the_readers_take_what_the_scripts_write takes what the scripts really 
 """
 
 import functools
+import io
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import sys
 from pathlib import Path
 
 import geopandas as gpd
+import joblib
 import numpy as np
 import pandas as pd
 import pyogrio
@@ -33,7 +35,8 @@ import model_dashboard as md  # noqa: E402
 import model_metrics as mm  # noqa: E402
 import resort_viewer as rv  # noqa: E402
 import train_models as tm  # noqa: E402
-from conftest import CANDS, SPEC, make_model_frame  # noqa: E402
+import what_if as wi  # noqa: E402
+from conftest import CANDS, SMALL_FAMILIES, SPEC, fit_small, make_model_frame  # noqa: E402
 from download_dem import write_index  # noqa: E402
 from elevation import file_signature  # noqa: E402
 
@@ -54,7 +57,7 @@ AREAS = pd.DataFrame([      # the run areas, rows of the dataset like the lines;
     ("w95", "g0", "Alpha", "model", "dev", None, "expert"), ("w96", "g0", "Alpha", "model", "test_in", None, "easy")],
     columns=RUNS.columns)
 STAND_INS = {"w2": "out", "w95": "out"}         # the pretend test runs of a quick run
-SECRET = ("y", "raw", "also", "c", "p")
+SECRET = ("y", "raw", "also", "c", "p", "wi")
 HELD_BACK = ("w4", "w8", "w9", "w96")           # the runs of the test sets
 
 
@@ -156,13 +159,33 @@ def chances(keys, seed):
     return np.random.default_rng(seed).dirichlet([1.0] * 4, len(keys))
 
 
+TRAINED = [candidate | {"family": family} for candidate, family in zip(CANDS, SMALL_FAMILIES)]       # the candidates here
+
+
+@functools.cache
+def trained():
+    """The three small models of TRAINED, fitted on other made-up runs."""
+    return [fit_small(make_model_frame(), family, *settings) for family, settings in SMALL_FAMILIES.items()]
+
+
+@functools.cache
+def model_bytes():
+    """What the files of these models hold."""
+    files = [io.BytesIO() for _ in trained()]
+    for file, saved in zip(files, trained()):
+        joblib.dump(saved, file)
+    return [file.getvalue() for file in files]
+
+
 def write_training(folder, data_path, candidates, refreeze=False):
-    """What train_models.py leaves behind beside oof_predictions.csv. No model is trained: a few bytes stand for every file."""
+    """What train_models.py leaves behind beside oof_predictions.csv. Of the baselines nothing is read, so they are a few bytes."""
     (folder / "feature_spec.json").write_text(json.dumps(SPEC))
     tm.freeze(candidates, SPEC, folder / "candidates.json", data_path, refreeze=refreeze)
     (folder / "models").mkdir(exist_ok=True)
     for name in tm.MODEL_NAMES:
         (folder / tm.model_file(name)).write_text(f"{name} {candidates[0]['reason']}")
+    for name, content in zip(ev.CANDIDATES, model_bytes()):
+        (folder / tm.model_file(name)).write_bytes(content)
     frozen = json.loads((folder / "candidates.json").read_text())
     (folder / "development.json").write_text(json.dumps({
         "candidates_md5": frozen["candidates_md5"], "model_md5": tm.model_md5(folder), "oof_md5": tm.oof_md5(folder),
@@ -177,7 +200,7 @@ def write_results(folder, data_path, df, oof, quick):
     table = runs[["osm_key", "feature_id", "status", "split"]].assign(prediction_type=np.where(fitted_on, "oof", "final"))
     tested = []
     for i, name in enumerate(ev.CANDIDATES):
-        proba = chances(runs, 100 + i)
+        proba = wi.finished_probabilities(trained()[i], runs)
         proba[fitted_on] = oof[oof["model"] == name].set_index("osm_key").loc[runs["osm_key"][fitted_on], ev.PROBA]
         table[[f"{name}_{column}" for column in ev.PROBA]] = proba
         table[f"{name}_class"], table[f"{name}_score"] = mm.hard_class(proba), mm.expected_score(proba)
@@ -216,14 +239,14 @@ def make_viewer_dir(tmp_path, state="closed", quick=False, ratings={}, rows={}):
     oof = pd.concat([dev[["osm_key", "group_id", "y"]].assign(model=name) for name in tm.MODEL_NAMES], ignore_index=True)
     oof[ev.PROBA] = oof[ev.RAW_PROBA] = chances(oof, 1)
     oof.to_csv(folder / "oof_predictions.csv", index=False)
-    write_training(folder, data_path, CANDS)
+    write_training(folder, data_path, TRAINED)
     if state != "closed":
         ev.open_test(folder / "candidates.json", data_path)
     if state in ("open", "refrozen"):
         ev.complete_opening(folder / "candidates.json")
         write_results(folder, data_path, df, oof, quick)
     if state == "refrozen":
-        write_training(folder, data_path, [candidate | {"reason": "another"} for candidate in CANDS], refreeze=True)
+        write_training(folder, data_path, [candidate | {"reason": "another"} for candidate in TRAINED], refreeze=True)
     return tmp_path
 
 
@@ -256,6 +279,8 @@ def test_before_the_opening_no_test_run_shows_a_rating_or_a_prediction(tmp_path,
     assert runs["w12"]["drop"] == "R11" and runs["w12"]["y"] is None and "mixed_rating" not in runs["w12"]["w"]
     assert runs["w1"]["kind"] == "dev_unseen" and runs["w1"]["y"] == 1 and len(runs["w1"]["c"]) == 3
     assert runs["w5"]["c"] is runs["w5"]["p"] is runs["w6"]["c"] is runs["w6"]["p"] is None
+    assert {key for key, run in runs.items() if run["wi"]} == {"w1", "w2", "w3", "w10", "w11"} == {        # where there is no
+        key for key, run in runs.items() if run["c"]}           # prediction there is nothing to work one out from either
     assert runs["w7"]["drop"] == "R05" and all(runs["w7"][f] is None for f in SECRET)        # any dropped run may be such a run
     assert {key for key, run in runs.items() if run["twin"]} == {"w7", "w12"}                # so that the page can say why
 
@@ -685,6 +710,8 @@ def row_of(shapes, key):
      "a run held back for the final test shows a rating or a prediction: w7"),       # it was dropped, but not by R11
     (lambda shapes, entries: row_of(shapes, "w96").update(y=0),
      "a run held back for the final test shows a rating or a prediction: w96"),
+    (lambda shapes, entries: row_of(shapes, "w96").update(wi={"x": [1]}),
+     "a run held back for the final test shows a rating or a prediction: w96"),       # enough to work one out
     (lambda shapes, entries: row_of(shapes, "w96").update(kind="test_in"),
      "the final test is not finished, but a test run is shown: w96"),
     (lambda shapes, entries: shapes.append(row_of(shapes, "w1") | {"k": "w94"}), "a run that is not in the dataset: w94"),
@@ -740,15 +767,15 @@ def test_ground_under_half_of_the_vertices_is_enough(tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------- what the files hold
 
-ENTRY = set("key label name region named lat lon step n nearby areas dev test same others runs".split())
-RUN = set("k n at kind y raw c p f w seen drop twin also m l".split())
+ENTRY = set("key label name region named lat lon step n nearby areas dev test same others runs group comparable".split())
+RUN = set("k n at kind y raw c p f w seen drop twin also m l wi".split())
 
 
 def test_the_files_hold_what_the_schema_says(tmp_path):
     data_dir = make_viewer_dir(tmp_path)
     index, files, runs = built(data_dir)
     assert set(index) == set("built snapshot quick opened part candidates_md5 frozen_at credits classes models kinds warnings "
-                             "drops figures ranges trust resorts".split())
+                             "drops figures group_figures ranges trust resorts".split())
     assert all(set(entry) == ENTRY for entry in index["resorts"]) and all(set(run) == RUN for run in runs.values())
     assert all(isinstance(run["y"], int | None) for run in runs.values()) and runs["w1"]["y"] == 1    # an index, not 1.0
     for file in files:
@@ -783,6 +810,62 @@ def test_the_files_hold_what_the_schema_says(tmp_path):
                                 "resorts entries runs runs_by_kind runs_nearby areas_shown areas_by_kind areas_far "
                                 "coarse_ground lines_without_heights match match_areas bytes started finished".split())
     assert manifest["lines_without_heights"] == 0
+
+
+# ---------------------------------------------------------------- what the page needs to rate the runs at another resort
+
+def test_every_run_with_a_prediction_can_be_rated_at_another_resort(tmp_path):
+    data_dir = make_viewer_dir(tmp_path, "open")
+    index, files, runs = built(data_dir)
+    runs["w96"] = area_of(files)
+    shared = rv.read_js(data_dir / "model" / "resorts" / "as_if.js")
+    table = mc.read_table(data_dir / "model" / tm.DATA_NAME)
+    assert shared == json.loads(json.dumps(wi.shared(trained(), table)))
+    assert (data_dir / "model" / "resorts" / "as_if.js").read_text().startswith("window.AS_IF=\n")
+    assert {key for key, run in runs.items() if run["wi"]} == set(runs) - {"w7", "w12"}         # all but the dropped ones
+    inputs = dict(zip(table["osm_key"], wi.run_inputs(table, trained(), (table["status"] != "dropped").to_numpy())))
+    assert all(run["wi"] == json.loads(json.dumps(inputs[key])) for key, run in runs.items() if run["wi"])
+    for key in ("w4", "w5", "w6", "w8", "w9", "w96"):           # these show the prediction of the finished models already
+        assert runs[key]["wi"]["here"]["c"] == runs[key]["c"] and runs[key]["wi"]["here"]["p"] == runs[key]["p"]
+    assert all(run["wi"]["here"]["p"] != run["p"] for run in runs.values() if run["kind"] == "dev_unseen")     # not those
+    assert [own["movable"] for own in index["models"]] == [True] * 3
+    assert [own["column"] for own in index["group_figures"]] == mc.BLOCKS["G"]
+    assert {entry["group"] for entry in index["resorts"]} == {"g0", "g1", "g2"} == set(shared["groups"])
+    assert all(entry["comparable"] for entry in index["resorts"])
+
+
+def test_a_resort_whose_runs_were_all_left_out_cannot_be_compared_with(tmp_path):
+    index, _, _ = built(make_viewer_dir(tmp_path, rows={"w10": DROPPED}))
+    assert {entry["group"]: entry["comparable"] for entry in index["resorts"]} == {"g0": True, "g1": True, "g2": False}
+
+
+def test_a_model_without_an_export_is_named(tmp_path):
+    data_dir = make_viewer_dir(tmp_path)
+    folder = data_dir / "model"
+    joblib.dump(trained()[1] | {"family": "F4"}, folder / tm.model_file("candidate_2"))
+    change_json(folder / "development.json", model_md5=tm.model_md5(folder))
+    index, _, runs = built(data_dir)
+    assert [own["movable"] for own in index["models"]] == [True, False, True]
+    assert runs["w1"]["wi"]["here"]["c"][1] is None and runs["w1"]["c"][1] is not None
+
+
+@pytest.mark.parametrize("key", ["w8", "w5", "w96"])
+def test_a_finished_model_that_predicts_something_else_stops_the_build(tmp_path, key):
+    data_dir = make_viewer_dir(tmp_path, "open")
+    change_table(data_dir / "model" / "predictions_all_runs.csv", candidate_3_p0=lambda t: t["candidate_3_p0"].mask(
+        t["osm_key"] == key, t["candidate_3_p0"] + 1e-5))
+    words = f"the finished model gives another prediction than predictions_all_runs.csv for {key}"
+    with pytest.raises(SystemExit, match=words):
+        rv.main(["--data-dir", str(data_dir)])
+    assert not list((data_dir / "model").glob("*resorts*"))
+
+
+def test_a_build_of_some_resorts_holds_every_group(tmp_path):
+    data_dir = make_viewer_dir(tmp_path)
+    rv.main(["--data-dir", str(data_dir), "--resorts", "beta"])
+    part = data_dir / "model" / "resorts_part"
+    assert set(rv.read_js(part / "as_if.js")["groups"]) == {"g0", "g1", "g2"}
+    assert [entry["group"] for entry in rv.read_js(part / "index.js")["resorts"]] == ["g1"]
 
 
 def test_geometry_is_right(tmp_path):
@@ -914,7 +997,12 @@ def test_the_readers_take_what_the_scripts_write(quick_model_dir):
     needed = df["kind"].isin(["dev_unseen", *rv.FINAL_KINDS]).to_numpy()
     assert np.isfinite(proba[:, needed]).all() and np.isnan(proba[:, ~needed]).all()
 
-    about, stand_ins = rv.run_facts(df, proba, pd.Series(False, index=df.index)), df["kind"] == "pretend_test"
+    models = rv.load_candidates(folder)
+    assert rv.finished_problems(df, proba, models) == []
+    inputs, moved = wi.run_inputs(df, models, needed), [wi.export_model(saved) is not None for saved in models]
+    assert any(moved) and all((own is not None) == has for own, has in zip(inputs, needed))
+    about = rv.run_facts(df, proba, pd.Series(False, index=df.index), inputs)
+    stand_ins = df["kind"] == "pretend_test"
     for is_area, mapped in enumerate(rv.MAPPED_AS):
         own = df["is_area"] == is_area
         counts = rv.share_counts([about[key] for key in df.loc[own, "osm_key"]])
@@ -1074,7 +1162,8 @@ def test_conventions(tmp_path, monkeypatch):
     times = {p.name: p.stat().st_mtime_ns for p in folder.iterdir()}
     run()
     assert {p.name: p.stat().st_mtime_ns for p in folder.iterdir()} == times
-    for gone in (next(folder.glob("w*.js")), folder / "index.js"):             # one at a time: each is built again
+    assert "as_if.js" in times and folder / "as_if.js" not in rv.resort_files(folder)
+    for gone in (next(folder.glob("w*.js")), folder / "index.js", folder / "as_if.js"):         # one at a time: each is built again
         gone.unlink()
         run()
         assert gone.exists() and set(times) == {p.name for p in folder.iterdir()}, gone.name
@@ -1093,4 +1182,4 @@ def test_conventions(tmp_path, monkeypatch):
         run("--force")
     assert set(times) == {p.name for p in folder.iterdir()} and not list(model.glob("tmp_*"))     # the old files are untouched
     source = Path(rv.__file__).read_text(encoding="utf-8")
-    assert "ordinal_models" not in source and "joblib" not in source
+    assert not re.search(r"fit_model|\.fit\(|open_test", source)               # it predicts, but never fits or opens the test sets
