@@ -422,7 +422,7 @@ Writes `difficulty_model_process.html`, which documents how the data and the res
 python difficulty_model/process_pages.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 ```
 
-There are twenty-seven pages:
+There are twenty-eight pages:
 
 - an overview and the steps of the OSM pipeline, from the download of the map to the database;
 - steps 1 to 3 above: the dataset with a definition of every predictor, its cleaning, the test runs, the choice of the predictors, their preparation, the models, the training, the candidates, and the correction of their probabilities;

@@ -14,6 +14,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
+import pandas as pd
+import pyogrio
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -215,6 +217,36 @@ def test_views_look_for_an_id_in_their_own_layer():
         assert "feature_id" not in found["run_routes"] + found["resorts"]
 
 
+# ---------------------------------------------------------------- resort names
+
+def test_run_views_have_the_resort_with_and_without_the_names_file():
+    with_names, without = ld.views(True, resorts=True), ld.views(True)
+    for view, layer in (("runs", "lines"), ("run_areas", "multipolygons"), ("run_routes", "multilinestrings")):
+        assert "rr.resort, rr.resort_source, rr.resort_closed" in with_names[view] and f"rr.layer = '{layer}'" in with_names[view]
+        assert "NULL::text AS resort, NULL::text AS resort_source, NULL::integer AS resort_closed" in without[view] and "rr." not in without[view]
+    assert "resort_source" not in with_names["lifts"] + with_names["resorts"]
+
+
+def test_the_columns_of_the_resort_names_are_read_from_the_file(tmp_path):
+    names = tmp_path / ld.RESORTS_NAME
+    pyogrio.write_dataframe(pd.DataFrame({"resort": ["Alta"], "resort_closed": [0]}), names, layer="run_resorts")
+    assert ld.resort_columns(names) == {"fid", "resort", "resort_closed"}
+
+
+def test_resort_names_of_another_map_are_left_out(tmp_path, caplog, monkeypatch):
+    gpkg, names = tmp_path / ld.INPUT_NAME, tmp_path / ld.RESORTS_NAME
+    gpkg.write_bytes(b"map")
+    assert ld.resort_input(gpkg) is None                        # not made yet
+    names.write_bytes(b"names")
+    monkeypatch.setattr(ld, "resort_columns", lambda path: ld.RESORT_COLUMNS)
+    names.with_suffix(".json").write_text(json.dumps({"input": file_signature(gpkg)}))
+    assert ld.resort_input(gpkg) == names
+    monkeypatch.setattr(ld, "resort_columns", lambda path: {"resort", "resort_source"})
+    assert ld.resort_input(gpkg) is None and "older" in caplog.text      # made before resorts could be closed
+    gpkg.write_bytes(b"a newer map")
+    assert ld.resort_input(gpkg) is None and "resort_names.py" in caplog.text
+
+
 # ---------------------------------------------------------------- whole loads
 
 def load(data: Path, dbname: str, monkeypatch) -> None:
@@ -322,3 +354,23 @@ def test_loader_from_before_run_areas_had_ids_fails_without_a_change(tmp_path, m
                 DROP SCHEMA osm; COMMIT;""")
         assert dbf.query(name, "SELECT count(*) FROM registry.feature_members WHERE last_seen_snapshot IS NULL") == [["6"]]
         assert dbf.query(name, IDS.format("run_areas")) == [["w10-2", "1", "Bowl"], ["r20", "2", ""]]
+
+
+@dbf.needs_database
+def test_resort_names_reach_the_run_views_and_go_when_the_file_goes(tmp_path, monkeypatch):
+    small_map(tmp_path)
+    gpkg = tmp_path / "out" / ld.INPUT_NAME
+    names = gpkg.with_name(ld.RESORTS_NAME)
+    table = pd.DataFrame({"layer": ["lines", "lines", "multipolygons"], "osm_key": ["w10", "w12", "w10"],
+                          "resort": ["Alta", None, "Bowl Resort"], "resort_source": ["near_outline", None, "group_site"],
+                          "resort_closed": [0, 0, 1]})
+    pyogrio.write_dataframe(table, names, layer="run_resorts")
+    names.with_suffix(".json").write_text(json.dumps({"input": file_signature(gpkg)}))
+    ask = "SELECT resort, resort_source, resort_closed FROM ski.{} ORDER BY fid"
+    with dbf.temp_database() as name:
+        load(tmp_path, name, monkeypatch)
+        assert dbf.query(name, ask.format("runs")) == [["Alta", "near_outline", "0"], ["", "", "0"]]
+        assert dbf.query(name, ask.format("run_areas")) == [["Bowl Resort", "group_site", "1"], ["", "", ""]]
+        names.unlink()
+        load(tmp_path, name, monkeypatch)
+        assert dbf.query(name, ask.format("runs")) == [["", "", ""], ["", "", ""]]

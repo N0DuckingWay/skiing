@@ -492,6 +492,61 @@ STEPS: tuple[Step, ...] = (
              "on such ground."),
         )),
     Step(
+        key="resorts", title="Name the resorts", scripts=("resort_names.py",),
+        what="Gives runs that touch no named resort outline the name of the resort they most likely belong to, and says how each "
+             "name was found. Names that are there already stay.",
+        why="The elevation step gives a run the name of the resort outline that it touches. But some runs are drawn past the edge "
+            "of the outline, and many resorts have no outline in OSM at all, only a point or a relation with their name.",
+        reads=(("out/ski_nature_merged.gpkg", "the runs, the resort outlines, and the points, areas and relations of ski areas"),
+               ("openskidata/runs.csv", "the runs of OpenSkiData, with their OSM ids and their ski areas"),
+               ("openskidata/ski_areas.csv", "the ski areas of OpenSkiData, with their names and whether they are in use")),
+        writes=(("out/run_resorts.gpkg", "a line per run: its resort, how the name was found, where it is from, and whether "
+                 "the resort is closed"),
+                ("out/run_resorts.json", "the record: rules and counts"),
+                ("out/run_resorts_review.html", "every name that was added or corrected, by resort, with links to OSM and OpenSkiMap"),
+                ("out/run_resorts_review.csv", "the same as a table, a line per run")),
+        manifest="out/run_resorts.json",
+        settings=(Setting("OUTLINE_REACH_M", "resort_names"), Setting("SITE_REACH_M", "resort_names"),
+                  Setting("MEMBER_M", "resort_names"), Setting("FAR_M", "resort_names"),
+                  Setting("SAME_NAME_SCORE", "resort_names")),
+        facts=(("The map as it was at", "input_snapshot"), ("Runs, run areas and run routes", "summary.runs"),
+               ("Without a resort before", "summary.runs_without_resort.before"),
+               ("Without a resort after", "summary.runs_without_resort.after"),
+               ("Named after an outline nearby", "summary.runs_by_source.near_outline"),
+               ("Named after a ski site of their group", "summary.runs_by_source.group_site"),
+               ("Named by OpenSkiData", "summary.runs_by_source.openskidata"),
+               ("Of these, names of an outline nearby that were corrected", "summary.review_flags.corrected"),
+               ("Groups of runs without a resort before", "summary.groups_without_resort.before"),
+               ("Groups of runs without a resort after", "summary.groups_without_resort.after"),
+               ("Runs that got the name of a closed resort", "summary.review_flags.closed")),
+        checks=("There must be one line for every run.",
+                "A name that was there already must not have changed.",
+                "No run may be named after an outline that is out of reach.",
+                "Every name must come with the OSM object or the ski area of OpenSkiData that it was taken from.",
+                "If any of this fails, nothing is written."),
+        review=("out/run_resorts_review.html", "out/run_resorts_review.csv"),
+        more=(
+            ("An outline nearby", "A run without a resort gets the name of the nearest named outline within "
+             "{resort_names.OUTLINE_REACH_M} m, which is half a mile."),
+            ("A ski site for a whole group", "A group is all runs that lie close together, as in the dataset. When none of them has "
+             "a resort after the first rule, the group takes the name of a ski site: a relation of pistes that holds runs of the "
+             "group, or else a point or area for a ski area within {resort_names.SITE_REACH_M} m of one of them. The site with the "
+             "most runs of the group counts."),
+            ("OpenSkiData", "OpenSkiData is a free list of ski areas and their runs, made from OSM and Skimap.org. Its runs carry "
+             "their OSM ids, so ours can be looked up in it. A run that has no resort after the rules above gets the name of its "
+             "ski area there."),
+            ("A name that was wrong", "An outline nearby can be that of the resort next door. When OpenSkiData has the runs inside "
+             "the outline in one ski area and this run in another, the run gets the name of its own. The name stays when one of the "
+             "two ski areas is not known, or when their names are alike."),
+            ("Closed resorts", "A run of a resort that is no longer in use keeps its resort and is marked as closed. That comes from "
+             "the name, from the tags of the ski site or from OpenSkiData. A resort without such a mark can still be closed."),
+            ("What is no resort", "Terrain parks, tubing hills, ski jumps, nordic centres, shops and the like never give a run "
+             "their name. They are recognised by their name or their tags, so one with an unusual name can slip through."),
+            ("The model does not use these names", "The groups of the difficulty model, and with them its test runs, were formed "
+             "with the outlines alone. Other names could move runs to other groups, and the test would have to be made again. So "
+             "the dataset keeps the names from the outlines, and the new ones are only in the database."),
+        )),
+    Step(
         key="database", title="Load the database", scripts=("load_database.py", "feature_ids.py"),
         what="Loads the map, the heights and the surroundings into a database on this computer and gives every run line, every "
              "run area and every lift an id that never changes. Run routes have none.",
@@ -500,7 +555,7 @@ STEPS: tuple[Step, ...] = (
             "have cut, joined or redrawn it.",
         reads=(("out/ski_nature_merged.gpkg", "the map after joining"), ("out/ski_elevation.gpkg", "heights and slopes"),
                ("dem/dem_index.gpkg", "the pieces of the elevation models"), ("out/run_features.gpkg", "the surroundings of the "
-                "runs")),
+                "runs"), ("out/run_resorts.gpkg", "the resort of each run")),
         writes=(("out/feature_ids_review.html", "the decisions about ids that were not plain, with links to OSM"),
                 ("out/feature_ids_review.csv", "the same as a table")),
         settings=(Setting("DEFAULT_DBNAME", "load_database"), Setting("LIFT_TYPES", "load_database"),
@@ -508,7 +563,8 @@ STEPS: tuple[Step, ...] = (
                   Setting("SHAPE_MATCH_M", "feature_ids")),
         checks=("Every table must hold as many rows as its file.",
                 "The heights must come from the same map file and hold every column that is needed, or the load stops. If the "
-                "file with the surroundings does not belong to these files, it is left out with a warning.",
+                "file with the surroundings does not belong to these files, it is left out with a warning. So is the file with "
+                "the resorts when it is about another map.",
                 "Everything is built beside the present database and takes its place in a single step. When a load fails, the "
                 "database stays as it was."),
         review=("out/feature_ids_review.html", "out/feature_ids_review.csv"),
@@ -1339,7 +1395,8 @@ STEPS: tuple[Step, ...] = (
              "when they name more. All runs count for this, also those without a rating. The map calls some resorts by several "
              "names, such as the two sides of a resort. They count as one here; the list is `SAME_RESORT` in `group_stats.py`. "
              "It changes no group and no figure of a run. Groups in which no run names a resort are drawn as a set of their own and "
-             "are in no measure."),
+             "are in no measure. The names are those of the dataset, which come from the outlines of the resorts. So such a group can "
+             "still have got a name in the database, in the step that names the resorts."),
             ("Which runs are compared", "All rated runs that were not dropped, the test runs included, but only once the final test "
              "of the candidates is finished. Before that, in a smoke test, and when the dataset is not the one that was tested, "
              "development runs only. Because the test runs are included, a change to the comparison within the group that this page "
@@ -2358,11 +2415,11 @@ WORDS: dict[str, str] = {
     "unmapped": "Ground that lies in no area of forest, scrub, grass, rock, ice, wetland, cliff or water: nobody has mapped what "
                 "covers it.",
     # the database
-    "schema:osm": "The map after joining, a table per layer, and a line on what was loaded.",
+    "schema:osm": "The map after joining, a table per layer, the resort of each run, and a line on what was loaded.",
     "schema:terrain": "The heights, profiles and slopes of the ski ways, the measured ground of the run areas and the ways down "
                       "them, the pieces of the elevation models, and the surroundings of the runs.",
-    "schema:ski": "Views that are ready to use: runs, run areas, run routes and lifts with their heights and steepness, resorts "
-                  "with their heights, and the surroundings of the runs.",
+    "schema:ski": "Views that are ready to use: runs, run areas, run routes and lifts with their heights and steepness, the runs "
+                  "also with their resort, resorts with their heights, and the surroundings of the runs.",
     "schema:registry": "The permanent ids and their history. A load adds to it and never replaces it.",
     "schema:ratings": "What the recommended model says about every run and run area. A step of its own fills it, and a load of "
                       "the map leaves it alone.",
@@ -2387,7 +2444,8 @@ CHECKED: dict[str, str] = {
     "download_dem.py": "9d2fbe105c32883a143cbaacc5bf39d6",
     "elevation.py": "6f6d81e217c5795e7d2193f3c2822bb6",
     "run_features.py": "f4734f6f96b9d6b78884834e40dcbb2f",
-    "load_database.py": "50bd61a13461f54015f3965ba9beda01",
+    "resort_names.py": "00314d779ecaad9eb332a8c18582529b",
+    "load_database.py": "9be9fa6bd932b479dab57c3bf17f9405",
     "feature_ids.py": "6c5139dc4a4a7f01971ab8b0243375bc",
     "build_dataset.py": "505e1676c05377c7957a793f92c8a9b8",
     "sample_features.py": "648e4ff5d60fb6e779b413cb74a4bb4e",
@@ -2407,5 +2465,5 @@ CHECKED: dict[str, str] = {
     "group_stats.py": "1ccad72d16cf997226dca4cf137a2ec4",
     "group_page.py": "c93b4b1426bb6c35b5cbeee10806608a",
     "load_ratings.py": "3afed497febeee305eb70d3eb08dcd68",
-    "process_pages.py": "0e816dc5863203115a1b13bce3be9de6",
+    "process_pages.py": "125459416cb765045ba1219144e88971",
 }

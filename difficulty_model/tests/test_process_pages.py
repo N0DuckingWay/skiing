@@ -38,6 +38,7 @@ import train_models as tm  # noqa: E402
 import download_dem  # noqa: E402
 import elevation  # noqa: E402
 import merge_features  # noqa: E402
+import resort_names  # noqa: E402
 import run_features  # noqa: E402
 
 STEP = {step.key: step for step in pt.STEPS}
@@ -201,7 +202,8 @@ def test_values_and_texts_are_escaped():
         "a &lt; b, <code>&lt;i&gt;</code>, &lt;b&gt;now&lt;/b&gt;")
 
 
-@pytest.mark.parametrize("key, module", [("merge", merge_features), ("elevation", elevation), ("surroundings", run_features)])
+@pytest.mark.parametrize("key, module", [("merge", merge_features), ("elevation", elevation), ("surroundings", run_features),
+                                         ("resorts", resort_names)])
 def test_values_that_did_not_change_raise_no_false_alarm(key, module):
     step = STEP[key]
     rows = pp.settings_rows(step, {step.manifest: {"rules": as_json(module.rules())}})      # tuples and sets came back as lists
@@ -346,6 +348,7 @@ def test_a_changed_script_is_named():
 
 @pytest.mark.parametrize("key, record", [
     ("elevation", {"rules_hash": elevation.rules_hash()}), ("surroundings", {"rules_hash": run_features.rules_hash()}),
+    ("resorts", {"rules_hash": resort_names.rules_hash()}),
     ("dem", {"settings": {"script_md5": hashlib.md5(Path(download_dem.__file__).read_bytes()).hexdigest()}})])
 def test_each_record_is_compared_with_todays_hash(key, record):
     step = STEP[key]
