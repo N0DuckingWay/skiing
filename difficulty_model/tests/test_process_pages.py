@@ -1572,7 +1572,7 @@ def test_provenance_lists_every_command_in_order_and_warns_of_the_test(quick_mod
     scripts = re.findall(r"python \S+/(\w+\.py)", listed)
     assert scripts == [re.search(r"\w+\.py", command)[0] for step in pt.STEPS for command in pp.commands_of(step)]
     order = ["download_osm.py", "merge_features.py", "elevation.py", "build_dataset.py", "clean_dataset.py", "train_models.py",
-             "evaluate_models.py", "resort_viewer.py", "model_dashboard.py", "process_pages.py"]
+             "evaluate_models.py", "resort_viewer.py", "model_dashboard.py", "group_page.py", "process_pages.py"]
     assert [script for script in scripts if script in order] == order       # the dashboard looks at the record of the 3D page
     assert "evaluate_models.py --data-dir \"<data folder>\" --final-test" in listed and listed.count("--final-test") == 1
     online = re.findall(r"PROJ_NETWORK=ON python \S+/(\w+\.py)", listed)
