@@ -84,7 +84,7 @@ TEST_NOTES = ("rps_skill", "mcnemar", "paired", "vs_baselines")     # the notes 
                                                                     # the others are on that of the analyses
 QUICK_SKIPS = {"spline/linear"}         # stages of the selection that a quick run leaves out, as "stage/list"
 GATE_FORMATS = {"better than the slope rule": "change", "no sign of leakage": "share"}      # gate -> how its figures are written
-RULES_MODULES = {"merge_features", "elevation", "run_features"}     # their rules() lists the settings as the record holds them
+RULES_MODULES = {"merge_features", "elevation", "run_features", "resort_names"}     # their rules() lists the settings as the record holds them
 PLACEHOLDER = re.compile(r"\{(len\()?([\w-]+(?:\.[\w-]+)*)(\))?\}")     # what fill can fill in
 LEFT_OVER = re.compile(r"\{[^{}<]*\}?|\}")     # any brace on a finished page: a placeholder that fill left, or half of one
 MISSING = object()                      # returned by look_up for a place that a record does not have
@@ -532,6 +532,7 @@ COMPARISONS: dict[str, tuple[str, Callable[[dict], str]]] = {  # record -> (wher
     "out/ski_nature_merged.json": ("rules_hash", lambda record: md5_of(module_of("merge_features").rules())),
     "out/ski_elevation.json": ("rules_hash", lambda record: md5_of(module_of("elevation").rules())),
     "out/run_features.json": ("rules_hash", lambda record: md5_of(module_of("run_features").rules())),
+    "out/run_resorts.json": ("rules_hash", lambda record: md5_of(module_of("resort_names").rules())),
     DATASET: ("rules_hash", lambda record: md5_of(module_of("build_dataset").rules())),
     CLEANING: ("rules_hash", lambda record: md5_of(module_of("clean_dataset").rules())),
     TRAINING: ("rules_hash", lambda record: module_of("train_models").rules_hash()),

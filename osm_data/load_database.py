@@ -3,14 +3,16 @@
 
 Reads <data-dir>/out/ski_nature_merged.gpkg (the output of merge_features.py) and, when
 they exist, <data-dir>/out/ski_elevation.gpkg (elevation.py), <data-dir>/dem/
-dem_index.gpkg (download_dem.py) and <data-dir>/out/run_features.gpkg (run_features.py);
-none are changed. Writes a PostgreSQL database, by
+dem_index.gpkg (download_dem.py), <data-dir>/out/run_features.gpkg (run_features.py) and
+<data-dir>/out/run_resorts.gpkg (resort_names.py); none are changed. Writes a PostgreSQL database, by
 default one named "skiing":
 
     osm schema      one table per GeoPackage layer (points, lines, multilinestrings,
                     multipolygons, other_relations) with the same fids and columns, plus
                     load_info, one row describing what was loaded. other_tags and
-                    merge_conflicts are jsonb and merged_ids is a text array.
+                    merge_conflicts are jsonb and merged_ids is a text array. With
+                    run_resorts.gpkg also run_resorts, the resort of each run and how it
+                    was found.
     terrain schema  way_elevation (one row per ski way, keyed by layer + osm_key),
                     way_profiles (3D lines), way_samples (one point per profile sample
                     of runs, run routes and lifts, with slope, aspect and downhill
@@ -27,7 +29,11 @@ default one named "skiing":
                     with feature_id; only when run features were loaded). The views of
                     runs say in mapped_as whether a run is mapped as a line or an area.
                     runs, run_areas, lifts and run_features carry feature_id, the permanent
-                    id from the registry (NULL for run routes, which have none).
+                    id from the registry (NULL for run routes, which have none). runs,
+                    run_areas and run_routes have resort, resort_source and
+                    resort_closed (1 = no longer in use) from
+                    osm.run_resorts (NULL without that file). The resort in run_features is
+                    the older one, only from outlines that a run touches.
     registry        permanent ids for runs, lifts and run areas (see feature_ids.py). Created
                     once and updated by every load, never replaced.
 
@@ -38,7 +44,8 @@ If ski_elevation.gpkg is missing the load goes ahead without terrain data, with 
 If it was built from a different ski_nature_merged.gpkg, or by an older elevation.py that
 didn't write every column the views need, the load stops: run elevation.py first.
 run_features.gpkg is loaded only if it was built from the same merged GeoPackage
-and elevation file; otherwise the load goes ahead without it, with a warning.
+and elevation file; otherwise the load goes ahead without it, with a warning. The same holds
+for run_resorts.gpkg and the merged GeoPackage.
 
 The load builds everything in staging schemas (osm_new, terrain_new), then swaps them in
 for osm and terrain in one transaction, so a failed or interrupted load leaves the
@@ -81,6 +88,8 @@ from elevation import BAND_COLUMNS
 INPUT_NAME = "ski_nature_merged.gpkg"
 ELEVATION_NAME = "ski_elevation.gpkg"
 RUN_FEATURES_NAME = "run_features.gpkg"
+RESORTS_NAME = "run_resorts.gpkg"
+RESORT_COLUMNS = {"resort": "text", "resort_source": "text", "resort_closed": "integer"}     # what the views take from it
 DEFAULT_DBNAME = "skiing"
 # Where a load is built before it replaces the live "osm" and "terrain" schemas.
 STAGING = "osm_new"
@@ -145,6 +154,8 @@ AREA_ELEVATION = {"ele_min": "float8", "ele_max": "float8", "ele_mean": "float8"
 
 # Views whose rows have a permanent id (osm.permanent_ids, joined as "ids").
 FEATURE_ID_VIEWS = ("runs", "run_areas", "lifts")
+# Views whose rows have a resort (osm.run_resorts, joined as "rr").
+RESORT_VIEWS = ("runs", "run_areas", "run_routes")
 
 # Views over the loaded tables: name -> (layer, elevation columns, select list, WHERE).
 # Lengths and areas are measured on the WGS84 ellipsoid.
@@ -179,12 +190,13 @@ VIEW_PARTS = {
 }
 
 
-def views(terrain: bool) -> dict[str, str]:
+def views(terrain: bool, resorts: bool = False) -> dict[str, str]:
     """The ski views: name -> SELECT.
 
     Args:
         terrain: Join the elevation columns from terrain.way_elevation. Without terrain
             data the same columns are there, all NULL, so the views keep one shape.
+        resorts: Join the resort of each run from osm.run_resorts; likewise NULL without.
 
     Returns:
         The view queries.
@@ -198,6 +210,9 @@ def views(terrain: bool) -> dict[str, str]:
         else:
             extra = [f"NULL::{typ} AS {c if c != 'flags' else 'elevation_flags'}" for c, typ in elevation.items()]
             join = ""
+        if name in RESORT_VIEWS:
+            columns += "".join(f", rr.{c}" if resorts else f", NULL::{typ} AS {c}" for c, typ in RESORT_COLUMNS.items())
+            join += f" LEFT JOIN osm.run_resorts rr ON rr.layer = '{layer}' AND rr.osm_key = {OSM_KEY[layer]}" if resorts else ""
         if name in FEATURE_ID_VIEWS:
             join = f"LEFT JOIN osm.permanent_ids ids ON ids.layer = '{layer}' AND ids.fid = t.fid {join}"
         out[name] = f"""
@@ -216,9 +231,9 @@ RUN_FEATURES_VIEW = """
         LEFT JOIN osm.permanent_ids ids ON ids.layer = rf.layer AND ids.osm_key = rf.osm_key"""
 
 
-def all_views(terrain: bool, run_features: bool) -> dict[str, str]:
+def all_views(terrain: bool, run_features: bool, resorts: bool = False) -> dict[str, str]:
     """Every ski view for one load: views() plus run_features when it was loaded."""
-    return views(terrain) | ({"run_features": RUN_FEATURES_VIEW} if run_features else {})
+    return views(terrain, resorts) | ({"run_features": RUN_FEATURES_VIEW} if run_features else {})
 
 
 # View names (for dropping); main() builds the queries for the load at hand.
@@ -410,6 +425,36 @@ def terrain_inputs(data_dir: Path, gpkg: Path) -> dict[str, Path] | None:
     return found | {"run_features": run_features}
 
 
+def resort_input(gpkg: Path) -> Path | None:
+    """Find the resort names to load, and check they match the merged GeoPackage.
+
+    Args:
+        gpkg: The merged GeoPackage being loaded.
+
+    Returns:
+        run_resorts.gpkg, or None (with a warning) if it is missing, was built from another map or
+        by an older resort_names.py that did not write all of RESORT_COLUMNS.
+    """
+    names = gpkg.with_name(RESORTS_NAME)
+    built_from = (read_json(names.with_suffix(".json")) or {}).get("input") or {}
+    if not names.exists():
+        problem = "not found"
+    elif not same_file(built_from, gpkg):
+        problem = f"was built from a different {gpkg.name}"
+    elif not set(RESORT_COLUMNS) <= set(resort_columns(names)):
+        problem = "was made by an older resort_names.py"
+    else:
+        return names
+    log.warning("%s %s: loading runs without resort names (run resort_names.py to add them)", names.name, problem)
+    return None
+
+
+def resort_columns(names: Path) -> set[str]:
+    """The columns of the table run_resorts in run_resorts.gpkg."""
+    with connect_ro(names) as con:
+        return {row[1] for row in con.execute("PRAGMA table_info(run_resorts)")}
+
+
 def same_file(signature: dict, path: Path) -> bool:
     """Whether a recorded file signature (path, size, mtime_ns) still describes a file."""
     stat = path.stat()
@@ -552,6 +597,32 @@ def finish_staging(psql: str, dbname: str, gpkg: Path) -> dict[str, int]:
     return counts
 
 
+def load_resorts(psql: str, dbname: str, names: Path) -> int:
+    """Load the resort of each run into the osm staging schema, check and index it.
+
+    Args:
+        psql: Path to psql.
+        dbname: Name of the database.
+        names: run_resorts.gpkg.
+
+    Returns:
+        The number of rows.
+
+    Raises:
+        SystemExit: If the row count differs from the GeoPackage.
+    """
+    load_layer(psql, dbname, names, "run_resorts", geometry_type=None, osm=False)
+    with connect_ro(names) as con:
+        expected = con.execute("SELECT count(*) FROM run_resorts").fetchone()[0]
+    loaded = int(sql(psql, dbname, f"SELECT count(*) FROM {STAGING}.run_resorts;"))
+    if loaded != expected:
+        sys.exit(f"run_resorts: loaded {loaded:,} rows but the input has {expected:,}. The live database is unchanged.")
+    sql(psql, dbname, f"CREATE UNIQUE INDEX run_resorts_key ON {STAGING}.run_resorts (layer, osm_key);"
+                      f"CREATE INDEX run_resorts_resort ON {STAGING}.run_resorts (resort) WHERE resort IS NOT NULL;"
+                      f"ANALYZE {STAGING}.run_resorts;")
+    return loaded
+
+
 def load_terrain(psql: str, dbname: str, terrain: dict[str, Path]) -> dict[str, int]:
     """Load the elevation tables into the terrain staging schema, check and index them.
 
@@ -605,7 +676,7 @@ def load_terrain(psql: str, dbname: str, terrain: dict[str, Path]) -> dict[str, 
 
 
 def swap_in(psql: str, dbname: str, signature: dict, counts: dict, merge_info: dict,
-            terrain: bool, run_features: bool = False) -> None:
+            terrain: bool, run_features: bool = False, resorts: bool = False) -> None:
     """Replace the live osm schema and ski views with the staged load.
 
     Runs as one transaction, so readers see either the old data or the new. The permanent
@@ -620,10 +691,11 @@ def swap_in(psql: str, dbname: str, signature: dict, counts: dict, merge_info: d
         terrain: Whether terrain_new was loaded. Either way the old terrain schema goes,
             so it can never be left over from a different load.
         run_features: Whether terrain_new holds the run features (adds ski.run_features).
+        resorts: Whether osm_new holds run_resorts, the resort of each run.
     """
     snapshot = merge_info.get("input_snapshot")
     # feature_ids is what permanent_ids was called before run areas had ids.
-    old_tables = ", ".join(f"osm.{t}" for t in [*LAYERS, "load_info", "permanent_ids", "feature_ids"])
+    old_tables = ", ".join(f"osm.{t}" for t in [*LAYERS, "load_info", "permanent_ids", "feature_ids", "run_resorts"])
     old_terrain = ", ".join(f"terrain.{t}" for t in TERRAIN_TABLES)
     statements = [
         # Hides the "already exists, skipping" notices from the IF EXISTS statements.
@@ -644,7 +716,7 @@ def swap_in(psql: str, dbname: str, signature: dict, counts: dict, merge_info: d
         f"DROP TABLE IF EXISTS {old_terrain};",
         "DROP SCHEMA IF EXISTS terrain;",
         *([f"ALTER SCHEMA {TERRAIN_STAGING} RENAME TO terrain;"] if terrain else []),
-        *[f"CREATE VIEW ski.{name} AS {query};" for name, query in all_views(terrain, run_features).items()],
+        *[f"CREATE VIEW ski.{name} AS {query};" for name, query in all_views(terrain, run_features, resorts).items()],
         "COMMIT;",
     ]
     sql(psql, dbname, "\n".join(statements))
@@ -674,7 +746,8 @@ def main() -> None:
 
     terrain = terrain_inputs(args.data_dir, gpkg)
     ensure_database(psql, args.dbname)
-    signature = input_signature(gpkg, terrain)
+    resorts = resort_input(gpkg)
+    signature = input_signature(gpkg, (terrain or {}) | ({"resorts": resorts} if resorts else {}))
     if not args.force and loaded_signature(psql, args.dbname) == signature:
         log.info("database %s is already up to date", args.dbname)
         return
@@ -686,13 +759,16 @@ def main() -> None:
     for layer in LAYERS:
         load_layer(psql, args.dbname, gpkg, layer)
     counts = finish_staging(psql, args.dbname, gpkg)
+    if resorts:
+        counts["run_resorts"] = load_resorts(psql, args.dbname, resorts)
     if terrain:
         counts |= {f"terrain.{k}": v for k, v in load_terrain(psql, args.dbname, terrain).items()}
     merge_info = read_json(gpkg.with_suffix(".json")) or {}
     ids = feature_ids.assign(gpkg, psql_cmd(psql, args.dbname), LIFT_TYPES)
     sql(psql, args.dbname, feature_ids.staging_copy_script(ids, STAGING))
     loaded_runs = bool(terrain) and "run_features" in terrain
-    swap_in(psql, args.dbname, signature, counts, merge_info, terrain=bool(terrain), run_features=loaded_runs)
+    swap_in(psql, args.dbname, signature, counts, merge_info, terrain=bool(terrain), run_features=loaded_runs,
+            resorts=bool(resorts))
     review = feature_ids.write_review(gpkg.parent, ids, merge_info.get("input_snapshot"))
     log.info(*(("wrote %s rows to %s", f"{review:,}", gpkg.parent / "feature_ids_review.csv") if review
                else ("every id was found again exactly; the review files stay as they are",)))
