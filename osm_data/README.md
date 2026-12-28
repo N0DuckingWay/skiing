@@ -345,6 +345,9 @@ python osm_data/resort_names.py --data-dir "/Users/zdhoffman/Coding Projects/Ski
 
 1. **`near_outline`:** a run without a resort takes the name of the nearest named outline within half a mile (804.672 m).
 2. **`group_site`:** when no run of a whole group (runs within 2 km of each other, see `difficulty_model/README.md`) has a resort after that, the group takes the name of a ski site in OSM. That is a `site=piste` relation that holds runs of the group, or else a named point or area for a ski area (`sport=skiing` with `leisure=sports_centre` or no other use, or a `landuse=winter_sports` point) within 1,500 m of one of the runs. The site with the most runs of the group wins and names all of them.
+3. **`openskidata`:** a run that still has no resort takes the name of the downhill ski area that [OpenSkiData](https://openskidata.org/) lists it under. Its runs come from OSM and carry their OSM ids, so they are matched by id (99% of our runs are in it), and a merged run goes by most of its pieces. This rule also **corrects `near_outline`**, which can pick the resort next door: when OpenSkiData has the runs *inside* the outline in one ski area and this run in another, the run gets the name of its own. The half-mile name stays when one of the two ski areas is unknown or their names are alike (rapidfuzz `token_set_ratio` of 80 or more).
+
+**OpenSkiData files:** `data/openskidata/runs.csv` (91 MB) and `ski_areas.csv` (3.4 MB) from `https://tiles.openskimap.org/csv/`. The script downloads them when they are missing, and again with `--refresh` (they are remade daily; at most one download a day is allowed). They are under the ODbL: credit "OpenSkiData / OpenSkiMap.org, © OpenStreetMap contributors, Skimap.org", and share a database made with them under the same licence.
 
 Terrain parks, tubing hills, ski jumps, nordic and cross-country centres, schools, rentals and the like are never used as a resort name (`NOT_A_RESORT`). Neither are single slopes (`leisure=pitch`), clubhouses, and relations called after their operator.
 
@@ -352,13 +355,13 @@ Terrain parks, tubing hills, ski jumps, nordic and cross-country centres, school
 
 | File | Contents |
 |---|---|
-| `run_resorts.gpkg` | `run_resorts`: one row per run, run area and run route, no geometry: `layer`, `osm_key`, `kind`, `resort`, `resort_source` (`outline` for a name that was there already, `near_outline`, `group_site`), `resort_osm_key` (the OSM object that has the name, `n…`, `w…` or `r…`), `resort_distance_m` (from the run to that object). |
-| `run_resorts.json` | Input, rules, and the runs and groups without a resort before and after. |
-| `run_resorts_review.csv`, `run_resorts_review.html` | Every name that was added, with links to the run and to the object the name comes from on openstreetmap.org. Flags: `closed` (the site is tagged or named as no longer in use) and `far` (over 5 km from the run). |
+| `run_resorts.gpkg` | `run_resorts`: one row per run, run area and run route, no geometry: `layer`, `osm_key`, `kind`, `resort`, `resort_source` (`outline` for a name that was there already, `near_outline`, `group_site`, `openskidata`), `resort_osm_key` (the OSM object that has the name, `n…`, `w…` or `r…`; empty for `openskidata`), `resort_distance_m` (from the run to that object), `resort_closed` (1 if the name, the tags of the ski site or OpenSkiData say that the resort is no longer in use, else 0, so 0 is no proof that it is open), `openskidata_id` (the ski area OpenSkiData lists the run under, whatever rule named it; page: `https://openskimap.org/?obj=<id>`). |
+| `run_resorts.json` | Inputs, rules, and the runs and groups without a resort before and after. |
+| `run_resorts_review.csv`, `run_resorts_review.html` | Every name that was added, with links to the run and to the object the name comes from on openstreetmap.org or openskimap.org. `instead_of` is the half-mile name that OpenSkiData corrected. Flags: `closed` (the resort is no longer in use), `corrected` and `far` (over 5 km from the run). |
 
-- **Result (2026-12-27):** 2,049 of the 5,958 runs without a resort gained a name, 267 by the first rule and 1,782 by the second; 98 of the 418 groups without a resort now have one. Of the 320 groups that are left (3,608 runs), 184 have no lift within 1 km and are mostly backcountry runs or closed areas. The other 136 (1,586 runs) have one, and many of them are resorts whose name OSM has nowhere near the runs in a form this step accepts. Another 301 runs without a resort are in groups that have one.
+- **Result (2026-12-28):** 3,738 of the 5,958 runs without a resort gained a name: 229 by the first rule, 1,782 by the second and 1,727 by the third, of which 38 correct the first (23 runs of Donner Ski Ranch had been named after Sugar Bowl, 15 of Sky Tavern after Mount Rose). 237 of the 418 groups without a resort now have one. Of the 181 that are left (1,945 runs), 172 have no lift within 1 km and are mostly backcountry runs; 9 (83 runs) have one. Another 275 runs without a resort are in groups that have one. 325 runs belong to resorts marked as closed.
 - **Not in the elevation or model files, on purpose:** `resort` in `way_elevation` and `run_features` (and so in `ski.run_features`) is still the outline alone. The difficulty model forms its groups with that column, and its test runs are whole groups, so other names could undo its test.
-- **Safe to rerun:** it rebuilds only if the input or the script changed; it takes a few seconds. `--force` rebuilds anyway, `--report` prints the counts and writes nothing.
+- **Safe to rerun:** it rebuilds only if the map, the OpenSkiData files or the script changed; it takes about 10 s. `--force` rebuilds anyway, `--refresh` downloads OpenSkiData again, `--report` prints the counts and writes nothing.
 
 ## Local database (PostGIS)
 `load_database.py` loads `ski_nature_merged.gpkg`, and the elevation data, run features and resort names when they exist (`ski_elevation.gpkg`, `dem/dem_index.gpkg`, `run_features.gpkg` and `run_resorts.gpkg`), into a local PostgreSQL database with the PostGIS extension, so the data can be queried with SQL. The GeoPackages aren't changed, and no features are changed, dropped or merged on the way in.
@@ -404,9 +407,9 @@ Differences from the GeoPackage:
 
 | View | Rows | Contents |
 |---|---|---|
-| `ski.runs` | lines whose `piste:type` includes `downhill` | `name`, `difficulty`, `grooming`, `oneway`, `gladed`, `length_m`, `resort`, `resort_source` |
-| `ski.run_areas` | downhill areas | `name`, `difficulty`, `grooming`, `gladed`, `area_m2`, `resort`, `resort_source` |
-| `ski.run_routes` | downhill route relations not merged into their ways; they can overlap `ski.runs` | `name`, `difficulty`, `resort`, `resort_source` |
+| `ski.runs` | lines whose `piste:type` includes `downhill` | `name`, `difficulty`, `grooming`, `oneway`, `gladed`, `length_m`, `resort`, `resort_source`, `resort_closed` |
+| `ski.run_areas` | downhill areas | `name`, `difficulty`, `grooming`, `gladed`, `area_m2`, `resort`, `resort_source`, `resort_closed` |
+| `ski.run_routes` | downhill route relations not merged into their ways; they can overlap `ski.runs` | `name`, `difficulty`, `resort`, `resort_source`, `resort_closed` |
 | `ski.lifts` | `aerialway` lines that carry skiers: cable car, gondola, mixed, chair, drag, T-bar, J-bar, platter, rope tow, magic carpet. Not stations, zip lines, goods lifts, proposed or abandoned lifts, `yes`/`unknown`, or funiculars. | `name`, `lift_type`, `length_m` |
 | `ski.resorts` | `landuse=winter_sports` areas. Some real resorts have no such outline in OSM. | `name`, `area_m2` |
 | `ski.run_features` | one per downhill run line, run route and run area (`terrain.run_features`); only when run features were loaded | every `run_features` column (`mapped_as`, shares inside and near each feature type, `unmapped_pct`, the run's elevation and steepness bands) plus `feature_id` (NULL for run routes, which have no permanent id yet); no geometry: join to `ski.runs` on `feature_id`, or to the `osm` tables on `layer` + `osm_key` |
@@ -423,7 +426,7 @@ WHERE resort.name = 'Jackson Hole Mountain Resort' AND run.difficulty = 'advance
 ORDER BY run.max_grade_pct DESC LIMIT 10;
 ```
 
-**The runs of a resort** (`resort_source` says how a run got its resort; see "Resort names"). `resort` is NULL for runs of which no resort is known, and for all runs when `run_resorts.gpkg` was not loaded. Two resorts can have the same name, so look at the place too. The `resort` of `ski.run_features` is the older one, only from outlines:
+**The runs of a resort** (`resort_source` says how a run got its resort, and `resort_closed = 1` that the resort is no longer in use; see "Resort names"). `resort` is NULL for runs of which no resort is known, and for all runs when `run_resorts.gpkg` was not loaded. Two resorts can have the same name, so look at the place too. The `resort` of `ski.run_features` is the older one, only from outlines:
 
 ```sql
 SELECT difficulty, count(*), round(sum(length_m) / 1000) AS km
@@ -474,7 +477,7 @@ ORDER BY similarity(name, 'Riva Ridg') DESC;
 - **All or nothing:** the new data is built in staging schemas (`osm_new`, `terrain_new`), checked against the GeoPackage row counts, then swapped in at once. If anything fails, the old data stays. A failed load can leave the staging schemas taking up disk space; the next load removes them.
 - **Elevation must match:** without `ski_elevation.gpkg` the load goes ahead without terrain data (a warning; the elevation columns are NULL). If `ski_elevation.gpkg` was built from a different `ski_nature_merged.gpkg`, or by an older `elevation.py` that didn't write every column the views need (such as the steepness bands or `path_length_m`), the load stops before it touches the database tables: run `elevation.py` first.
 - **Run features must match too:** `run_features.gpkg` is loaded only if `run_features.json` says it was built from this `ski_nature_merged.gpkg` and this `ski_elevation.gpkg`. Otherwise (or if it is missing) the load goes ahead without `terrain.run_features`, `terrain.run_feature_links` and `ski.run_features`, with a warning: run `run_features.py` and reload.
-- **Resort names too:** `run_resorts.gpkg` is loaded only if `run_resorts.json` says it was built from this `ski_nature_merged.gpkg`. Otherwise `resort` and `resort_source` are NULL, with a warning: run `resort_names.py` and reload.
+- **Resort names too:** `run_resorts.gpkg` is loaded only if `run_resorts.json` says it was built from this `ski_nature_merged.gpkg`. It must also have `resort_closed`, which older versions of `resort_names.py` did not write. Otherwise `resort`, `resort_source` and `resort_closed` are NULL, with a warning: run `resort_names.py` and reload.
 - **Versions from before the resort names** can't reload a database that holds `osm.run_resorts`: they don't know this table, so the swap stops and the data stays as it is. Drop that table and the views `ski.runs`, `ski.run_areas` and `ski.run_routes` first.
 - **Your own tables belong in another schema.** A reload replaces the `osm` and `terrain` schemas and the views above. If something of yours depends on them (a view or a foreign key), the reload stops with an error naming it rather than deleting it; drop it, reload, then recreate it. Don't add your own objects inside `osm`.
 - **Older versions of this script** (from before the run areas were measured) can't reload a database that holds `terrain.area_samples`, `terrain.area_path_samples` and `terrain.area_paths`: they don't know these tables, so the swap stops and the data stays as it is. Drop the three tables first.

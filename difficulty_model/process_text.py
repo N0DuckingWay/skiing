@@ -497,26 +497,32 @@ STEPS: tuple[Step, ...] = (
              "name was found. Names that are there already stay.",
         why="The elevation step gives a run the name of the resort outline that it touches. But some runs are drawn past the edge "
             "of the outline, and many resorts have no outline in OSM at all, only a point or a relation with their name.",
-        reads=(("out/ski_nature_merged.gpkg", "the runs, the resort outlines, and the points, areas and relations of ski areas"),),
-        writes=(("out/run_resorts.gpkg", "a line per run: its resort, how the name was found, and the OSM object that has it"),
+        reads=(("out/ski_nature_merged.gpkg", "the runs, the resort outlines, and the points, areas and relations of ski areas"),
+               ("openskidata/runs.csv", "the runs of OpenSkiData, with their OSM ids and their ski areas"),
+               ("openskidata/ski_areas.csv", "the ski areas of OpenSkiData, with their names and whether they are in use")),
+        writes=(("out/run_resorts.gpkg", "a line per run: its resort, how the name was found, where it is from, and whether "
+                 "the resort is closed"),
                 ("out/run_resorts.json", "the record: rules and counts"),
-                ("out/run_resorts_review.html", "every name that was added, by resort, with links to OSM"),
+                ("out/run_resorts_review.html", "every name that was added or corrected, by resort, with links to OSM and OpenSkiMap"),
                 ("out/run_resorts_review.csv", "the same as a table, a line per run")),
         manifest="out/run_resorts.json",
         settings=(Setting("OUTLINE_REACH_M", "resort_names"), Setting("SITE_REACH_M", "resort_names"),
-                  Setting("MEMBER_M", "resort_names"), Setting("FAR_M", "resort_names")),
+                  Setting("MEMBER_M", "resort_names"), Setting("FAR_M", "resort_names"),
+                  Setting("SAME_NAME_SCORE", "resort_names")),
         facts=(("The map as it was at", "input_snapshot"), ("Runs, run areas and run routes", "summary.runs"),
                ("Without a resort before", "summary.runs_without_resort.before"),
                ("Without a resort after", "summary.runs_without_resort.after"),
                ("Named after an outline nearby", "summary.runs_by_source.near_outline"),
                ("Named after a ski site of their group", "summary.runs_by_source.group_site"),
+               ("Named by OpenSkiData", "summary.runs_by_source.openskidata"),
+               ("Of these, names of an outline nearby that were corrected", "summary.review_flags.corrected"),
                ("Groups of runs without a resort before", "summary.groups_without_resort.before"),
                ("Groups of runs without a resort after", "summary.groups_without_resort.after"),
-               ("Runs named after a place that is closed", "summary.review_flags.closed")),
+               ("Runs that got the name of a closed resort", "summary.review_flags.closed")),
         checks=("There must be one line for every run.",
                 "A name that was there already must not have changed.",
                 "No run may be named after an outline that is out of reach.",
-                "Every name must come with the OSM object that it was taken from.",
+                "Every name must come with the OSM object or the ski area of OpenSkiData that it was taken from.",
                 "If any of this fails, nothing is written."),
         review=("out/run_resorts_review.html", "out/run_resorts_review.csv"),
         more=(
@@ -526,6 +532,14 @@ STEPS: tuple[Step, ...] = (
              "a resort after the first rule, the group takes the name of a ski site: a relation of pistes that holds runs of the "
              "group, or else a point or area for a ski area within {resort_names.SITE_REACH_M} m of one of them. The site with the "
              "most runs of the group counts."),
+            ("OpenSkiData", "OpenSkiData is a free list of ski areas and their runs, made from OSM and Skimap.org. Its runs carry "
+             "their OSM ids, so ours can be looked up in it. A run that has no resort after the rules above gets the name of its "
+             "ski area there."),
+            ("A name that was wrong", "An outline nearby can be that of the resort next door. When OpenSkiData has the runs inside "
+             "the outline in one ski area and this run in another, the run gets the name of its own. The name stays when one of the "
+             "two ski areas is not known, or when their names are alike."),
+            ("Closed resorts", "A run of a resort that is no longer in use keeps its resort and is marked as closed. That comes from "
+             "the name, from the tags of the ski site or from OpenSkiData. A resort without such a mark can still be closed."),
             ("What is no resort", "Terrain parks, tubing hills, ski jumps, nordic centres, shops and the like never give a run "
              "their name. They are recognised by their name or their tags, so one with an unusual name can slip through."),
             ("The model does not use these names", "The groups of the difficulty model, and with them its test runs, were formed "
@@ -2354,8 +2368,8 @@ CHECKED: dict[str, str] = {
     "download_dem.py": "9d2fbe105c32883a143cbaacc5bf39d6",
     "elevation.py": "6f6d81e217c5795e7d2193f3c2822bb6",
     "run_features.py": "f4734f6f96b9d6b78884834e40dcbb2f",
-    "resort_names.py": "c78600952b2336088d3accad48593052",
-    "load_database.py": "543275ef674a0da509a5efa3ebfa6fe4",
+    "resort_names.py": "00314d779ecaad9eb332a8c18582529b",
+    "load_database.py": "9be9fa6bd932b479dab57c3bf17f9405",
     "feature_ids.py": "6c5139dc4a4a7f01971ab8b0243375bc",
     "build_dataset.py": "505e1676c05377c7957a793f92c8a9b8",
     "sample_features.py": "648e4ff5d60fb6e779b413cb74a4bb4e",

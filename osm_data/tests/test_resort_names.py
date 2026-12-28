@@ -172,16 +172,134 @@ def test_the_site_with_the_most_runs_wins_and_groups_are_told_apart():
     assert list(rn.add_names(runs, NO_OUTLINES, sites)["resort"]) == ["Two runs"] * 3 + [None]
 
 
+# ---------------------------------------------------------------- rule 3: OpenSkiData
+
+def ski_areas(**names: str) -> pd.DataFrame:
+    """Ski areas as read_openskidata returns them, all open: id=name."""
+    return pd.DataFrame({"name": pd.Series(names, dtype=object), "closed": False})
+
+
+ALTA = named(outline("Alta", 40))
+BESIDE_ALTA, IN_ALTA = (-106, 40 - 300 * M), (-106, 40.002)
+
+
+def beside_alta(area_in: str | None, area_beside: str | None) -> gpd.GeoDataFrame:
+    """A run inside the outline of Alta and one 100 m south of it, each with its OpenSkiData area."""
+    return runs_at(IN_ALTA, BESIDE_ALTA, resorts=["Alta", None]).assign(
+        outline_key=["w900", None], area=pd.Series([area_in, area_beside], dtype=object))
+
+
+def test_openskidata_names_a_run_that_nothing_else_names():
+    runs = runs_at((-106, 40), (-106, 40.01)).assign(area=["a", None])
+    found = rn.add_names(runs, NO_OUTLINES, NO_SITES, ski_areas(a="Boreal"))
+    assert list(found["resort"]) == ["Boreal", None] and list(found["resort_source"]) == ["openskidata", None]
+    assert list(found["openskidata_id"]) == ["a", None] and found["resort_osm_key"].isna().all()
+
+
+def test_openskidata_replaces_the_name_of_the_resort_next_door():
+    found = rn.add_names(beside_alta("a", "b"), ALTA, NO_SITES, ski_areas(a="Alta Ski Area", b="Donner Ski Ranch"))
+    assert list(found["resort"]) == ["Alta", "Donner Ski Ranch"] and list(found["resort_source"]) == ["outline", "openskidata"]
+    assert list(found["instead_of"]) == [None, "Alta"]
+    assert found["resort_osm_key"].iloc[1] is None and pd.isna(found["resort_distance_m"].iloc[1])
+
+
+@pytest.mark.parametrize("area_in, area_beside, other", [
+    ("a", "a", "Alta Ski Area"),            # the same resort, by another spelling
+    (None, "b", "Three Summits"),           # nobody knows which resort the outline is in OpenSkiData
+    ("a", None, "Three Summits"),           # nor the run
+    ("a", "b", "Ski de fond Alta"),         # a part of the same resort
+    ("a", "b", "Tubing Hill"),              # no resort
+    ("a", "b", None)])                      # an area without a name
+def test_the_half_mile_name_stays_unless_openskidata_contradicts_it(area_in, area_beside, other):
+    found = rn.add_names(beside_alta(area_in, area_beside), ALTA, NO_SITES, ski_areas(a="Alta Ski Area", b=other))
+    assert (found["resort"].iloc[1], found["resort_source"].iloc[1], found["instead_of"].iloc[1]) == ("Alta", "near_outline", None)
+
+
+def test_openskidata_never_changes_the_name_of_an_outline_or_a_site():
+    runs = runs_at((-106, 40), (-105, 40), groups=[0, 1], resorts=["Snowbird", None]).assign(outline_key=["w1", None], area=["a", "a"])
+    sites = named(site("Ski Apache", shapely.Point(-105, 40), "n5"), columns=SITE_COLUMNS)
+    found = rn.add_names(runs, NO_OUTLINES, sites, ski_areas(a="Alta"))
+    assert list(found["resort"]) == ["Snowbird", "Ski Apache"]
+
+
+def test_names_of_other_things_in_openskidata_name_no_run():
+    runs = runs_at((-106, 40), (-106, 40.01)).assign(area=["a", "b"])
+    assert rn.add_names(runs, NO_OUTLINES, NO_SITES, ski_areas(a="Terrain Park", b=None))["resort"].isna().all()
+
+
+def test_closed_comes_from_the_site_the_name_or_openskidata():
+    runs = runs_at(*[(-106 + i, 40) for i in range(5)], groups=list(range(5))).assign(area=["a", "b", None, None, None])
+    sites = named(site("Old Hill", shapely.Point(-104, 40), "n5", closed=True), site("New Hill", shapely.Point(-103, 40), "n6"),
+                  columns=SITE_COLUMNS)
+    areas = ski_areas(a="Brodie", b="Mont X (fermé)").assign(closed=[True, False])
+    assert list(rn.add_names(runs, NO_OUTLINES, sites, areas)["resort_closed"]) == [1, 1, 1, 0, 0]
+
+
+def write_openskidata(folder: Path, runs: list[dict], areas: list[dict]) -> None:
+    """Write the two OpenSkiData files with the columns this step reads."""
+    folder.mkdir(exist_ok=True)
+    pd.DataFrame(runs, columns=["id", "ski_area_ids", "sources"]).to_csv(folder / "runs.csv", index=False)
+    pd.DataFrame(areas, columns=["id", "name", "status", "has_downhill"]).to_csv(folder / "ski_areas.csv", index=False)
+
+
+WAY = "https://www.openstreetmap.org/way/"
+
+
+def test_read_openskidata_finds_the_area_of_every_osm_object(tmp_path):
+    write_openskidata(tmp_path, [
+        {"id": "1", "ski_area_ids": "a;b", "sources": f"{WAY}10 {WAY}11"},
+        {"id": "2", "ski_area_ids": "b", "sources": "https://www.openstreetmap.org/relation/10"},
+        {"id": "3", "ski_area_ids": "", "sources": f"{WAY}12"},
+        {"id": "4", "ski_area_ids": "n", "sources": f"{WAY}13"},
+        {"id": "5", "ski_area_ids": "a", "sources": "https://www.skimap.org/SkiAreas/view/5"}], [
+        {"id": "a", "name": "Alta", "status": "operating", "has_downhill": "yes"},
+        {"id": "b", "name": "", "status": "abandoned", "has_downhill": "yes"},
+        {"id": "n", "name": "Trails", "status": "operating", "has_downhill": "no"}])
+    area_of, areas = rn.read_openskidata(tmp_path)
+    assert area_of == {"w10": ["a", "b"], "w11": ["a", "b"], "r10": ["b"]}       # nordic areas are left out
+    assert areas["name"].to_dict() == {"a": "Alta", "b": None} and areas["closed"].to_dict() == {"a": False, "b": True}
+
+
+def test_files_of_another_form_stop_the_step(tmp_path):
+    (tmp_path / "runs.csv").write_text("name\nAlta\n")
+    (tmp_path / "ski_areas.csv").write_text("name\nAlta\n")
+    with pytest.raises(SystemExit, match="OpenSkiData"):
+        rn.read_openskidata(tmp_path)
+
+
+def test_a_merged_run_belongs_to_the_area_of_most_of_its_pieces():
+    area_of = {"w1": ["b"], "w2": ["a"], "w3": ["a"], "w4": ["b"], "w5": ["a"]}
+    areas = ski_areas(a="Alta", b="Brighton")
+    assert rn.area_of_run(["w1", "w2", "w3", "w9"], area_of, areas) == "a"
+    assert rn.area_of_run(["w4", "w5"], area_of, areas) == "a"      # a tie: the smaller id, so that a new run gives the same
+    assert rn.area_of_run(["w9"], area_of, areas) is None
+
+
+def test_of_two_areas_with_the_same_run_the_open_one_counts_and_then_one_with_a_name():
+    area_of = {"w1": ["a", "b"]}
+    assert rn.area_of_run(["w1"], area_of, ski_areas(a="Fortress", b="Fortress").assign(closed=[True, False])) == "b"
+    assert rn.area_of_run(["w1"], area_of, ski_areas(a=None, b="Fortress")) == "b"
+
+
 # ---------------------------------------------------------------- review file and a whole run
 
 def test_review_lists_only_runs_that_gained_a_name_with_links():
     runs = runs_at((-106, 40), (-105, 40), (-104, 40), groups=[0, 1, 2], resorts=["Alta", None, None]).assign(name=None)
     sites = named(site("Old Hill", shapely.Point(-105, 40), "n5", closed=True), columns=SITE_COLUMNS)
-    rows = rn.review_rows(runs, rn.add_names(runs, NO_OUTLINES, sites), sites)
+    rows = rn.review_rows(runs, rn.add_names(runs, NO_OUTLINES, sites))
     assert [r["osm_key"] for r in rows] == ["w1"]
     assert rows[0]["osm_link"] == "https://www.openstreetmap.org/way/1"
     assert rows[0]["source_link"] == "https://www.openstreetmap.org/node/5"
     assert rows[0]["resort_before"] == "" and rows[0]["resort_after"] == "Old Hill" and "closed" in rows[0]["flags"]
+
+
+def test_review_shows_the_name_that_openskidata_replaced():
+    runs = beside_alta("a", "b").assign(name=None)
+    found = rn.add_names(runs, ALTA, NO_SITES, ski_areas(a="Alta", b="Brodie").assign(closed=[False, True]))
+    row, = rn.review_rows(runs, found)
+    assert (row["rule"], row["instead_of"], row["resort_after"]) == ("openskidata", "Alta", "Brodie")
+    assert row["source_link"] == "https://openskimap.org/?obj=b" and row["distance_m"] == ""
+    assert row["flags"] == "closed;corrected"
 
 
 def test_whole_step_writes_the_table_and_is_up_to_date_afterwards(tmp_path, monkeypatch, caplog):
@@ -193,12 +311,35 @@ def test_whole_step_writes_the_table_and_is_up_to_date_afterwards(tmp_path, monk
         {"osm_id": "11", "geometry": line, "aerialway": "gondola", "name": "Lift"}], areas=[
         {"osm_way_id": "20", "geometry": dbf.square(-105.9, 39.6), "piste_type": "downhill"},
         {"osm_way_id": "30", "geometry": dbf.square(-106.001, 39.612), "landuse": "winter_sports", "name": "Alta"}])
+    write_openskidata(tmp_path / "openskidata", [{"id": "1", "ski_area_ids": "b", "sources": f"{WAY}20"}],
+                      [{"id": "b", "name": "Brodie", "status": "abandoned", "has_downhill": "yes"}])
     monkeypatch.setattr(sys, "argv", ["resort_names.py", "--data-dir", str(tmp_path)])
     rn.main()
     table = rn.pyogrio.read_dataframe(out / "run_resorts.gpkg", layer="run_resorts")
     assert table[["layer", "osm_key", "resort", "resort_source"]].fillna("").to_numpy().tolist() == [
-        ["lines", "w10", "Alta", "near_outline"], ["multipolygons", "w20", "", ""]]
+        ["lines", "w10", "Alta", "near_outline"], ["multipolygons", "w20", "Brodie", "openskidata"]]
+    assert table["resort_closed"].tolist() == [0, 1] and "instead_of" not in table
     assert "Alta" in (out / "run_resorts_review.csv").read_text() and "Alta" in (out / "run_resorts_review.html").read_text()
     before = (out / "run_resorts.gpkg").stat().st_mtime_ns
     rn.main()
     assert (out / "run_resorts.gpkg").stat().st_mtime_ns == before
+    write_openskidata(tmp_path / "openskidata", [], [])
+    rn.main()                                                   # other names there: made again
+    assert (out / "run_resorts.gpkg").stat().st_mtime_ns != before
+
+
+def test_the_files_are_downloaded_only_when_missing_or_asked_for(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_curl(cmd, **_):
+        calls.append(cmd[-1])
+        Path(cmd[cmd.index("-o") + 1]).write_text("new")
+
+    monkeypatch.setattr(rn, "run_command", fake_curl)
+    rn.fetch_openskidata(tmp_path / "openskidata", refresh=False)
+    assert calls == [rn.OPENSKIDATA_URL + "runs.csv", rn.OPENSKIDATA_URL + "ski_areas.csv"]
+    assert (tmp_path / "openskidata" / "runs.csv").read_text() == "new"
+    rn.fetch_openskidata(tmp_path / "openskidata", refresh=False)
+    assert len(calls) == 2
+    rn.fetch_openskidata(tmp_path / "openskidata", refresh=True)
+    assert len(calls) == 4

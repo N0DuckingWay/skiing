@@ -30,7 +30,8 @@ default one named "skiing":
                     runs say in mapped_as whether a run is mapped as a line or an area.
                     runs, run_areas, lifts and run_features carry feature_id, the permanent
                     id from the registry (NULL for run routes, which have none). runs,
-                    run_areas and run_routes have resort and resort_source from
+                    run_areas and run_routes have resort, resort_source and
+                    resort_closed (1 = no longer in use) from
                     osm.run_resorts (NULL without that file). The resort in run_features is
                     the older one, only from outlines that a run touches.
     registry        permanent ids for runs, lifts and run areas (see feature_ids.py). Created
@@ -88,6 +89,7 @@ INPUT_NAME = "ski_nature_merged.gpkg"
 ELEVATION_NAME = "ski_elevation.gpkg"
 RUN_FEATURES_NAME = "run_features.gpkg"
 RESORTS_NAME = "run_resorts.gpkg"
+RESORT_COLUMNS = {"resort": "text", "resort_source": "text", "resort_closed": "integer"}     # what the views take from it
 DEFAULT_DBNAME = "skiing"
 # Where a load is built before it replaces the live "osm" and "terrain" schemas.
 STAGING = "osm_new"
@@ -209,7 +211,7 @@ def views(terrain: bool, resorts: bool = False) -> dict[str, str]:
             extra = [f"NULL::{typ} AS {c if c != 'flags' else 'elevation_flags'}" for c, typ in elevation.items()]
             join = ""
         if name in RESORT_VIEWS:
-            columns += ", rr.resort, rr.resort_source" if resorts else ", NULL::text AS resort, NULL::text AS resort_source"
+            columns += "".join(f", rr.{c}" if resorts else f", NULL::{typ} AS {c}" for c, typ in RESORT_COLUMNS.items())
             join += f" LEFT JOIN osm.run_resorts rr ON rr.layer = '{layer}' AND rr.osm_key = {OSM_KEY[layer]}" if resorts else ""
         if name in FEATURE_ID_VIEWS:
             join = f"LEFT JOIN osm.permanent_ids ids ON ids.layer = '{layer}' AND ids.fid = t.fid {join}"
@@ -430,15 +432,27 @@ def resort_input(gpkg: Path) -> Path | None:
         gpkg: The merged GeoPackage being loaded.
 
     Returns:
-        run_resorts.gpkg, or None (with a warning) if it is missing or was built from another map.
+        run_resorts.gpkg, or None (with a warning) if it is missing, was built from another map or
+        by an older resort_names.py that did not write all of RESORT_COLUMNS.
     """
     names = gpkg.with_name(RESORTS_NAME)
     built_from = (read_json(names.with_suffix(".json")) or {}).get("input") or {}
-    if names.exists() and same_file(built_from, gpkg):
+    if not names.exists():
+        problem = "not found"
+    elif not same_file(built_from, gpkg):
+        problem = f"was built from a different {gpkg.name}"
+    elif not set(RESORT_COLUMNS) <= set(resort_columns(names)):
+        problem = "was made by an older resort_names.py"
+    else:
         return names
-    log.warning("%s %s: loading runs without resort names (run resort_names.py to add them)", names.name,
-                f"was built from a different {gpkg.name}" if names.exists() else "not found")
+    log.warning("%s %s: loading runs without resort names (run resort_names.py to add them)", names.name, problem)
     return None
+
+
+def resort_columns(names: Path) -> set[str]:
+    """The columns of the table run_resorts in run_resorts.gpkg."""
+    with connect_ro(names) as con:
+        return {row[1] for row in con.execute("PRAGMA table_info(run_resorts)")}
 
 
 def same_file(signature: dict, path: Path) -> bool:
