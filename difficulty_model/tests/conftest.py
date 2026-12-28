@@ -5,6 +5,7 @@ difficulty_model_data.csv, so that training, evaluation and dashboard tests need
 quick_model_dir is a data folder with that dataset and everything a --quick run makes of it, up to the
 dashboard and the process pages.
 SPEC and CANDS stand for the predictor lists and the three candidates where any will do.
+GROUP_SPEC and small_models are predictor lists with resort-related predictors (block G), and three candidates that use them.
 """
 
 import json
@@ -28,6 +29,7 @@ import clean_dataset as cd  # noqa: E402
 import evaluate_models as ev  # noqa: E402
 import model_config as mc  # noqa: E402
 import model_dashboard as md  # noqa: E402
+import ordinal_models as om  # noqa: E402
 import process_pages as pp  # noqa: E402
 import run_groups as rg  # noqa: E402
 import train_models as tm  # noqa: E402
@@ -50,6 +52,18 @@ SPEC = {"linear": BASE | {"columns": ["a", "b", "gappy", "cat"], "categorical": 
                         "monotone": ["a"]}}             # a feature_spec.json for made-up columns
 CANDS = [{"slot": slot, "family": family, "params": {}, "n_trees": None, "temperature": None, "reason": "test"}
          for slot, family in enumerate(("F1", "F4", "F5"), start=1)]    # the candidates of a candidates.json
+
+GROUP_SPEC = {  # real predictors, some of block G among them, prepared in every way the page can repeat for block G
+    "linear": BASE | {"columns": ["slope_p90_deg", "length_m", "forest_total_pct", "grooming_cat", "slope_p90_grp_rank",
+                                  "ctx_missing"],
+                      "log": ["length_m", "ctx_missing"], "share": ["forest_total_pct"], "indicator": ["ctx_missing"],
+                      "categorical": ["grooming_cat"]},     # with a category the preparation lists unused columns by name
+    "tree": BASE | {"columns": ["slope_p90_deg", "steepest_100m_deg", "length_m", "vertical_m", "forest_total_pct", "grooming_cat",
+                                *mc.BLOCKS["G"]],
+                    "log": ["length_m", "grp_n_runs", "ctx_missing"], "share": ["forest_total_pct"],
+                    "categorical": ["grooming_cat"], "monotone": ["slope_p90_deg", "slope_p90_grp_rank"]}}
+SMALL_FAMILIES = {"F1": ({}, None), "F6": ({"hidden_layer_sizes": [8], "max_iter": 30}, None),
+                  "F5": ({"max_depth": 3}, [12, 15, 9])}    # family of candidates 1 to 3 -> settings, number of trees
 
 
 def make_model_frame(n: int = 600, groups: int = 30, seed: int = 0, areas: bool = True) -> pd.DataFrame:
@@ -279,6 +293,30 @@ def make_manifests(frame: pd.DataFrame) -> dict[str, dict]:
             "feature_ids_attached": True},
         "difficulty_cleaning.json": made_up | {"rules_hash": cd.rules_hash()} | cd.summarize(frame, []) | {
             "same_ground": ground, "splits": splits}}
+
+
+def fit_small(frame: pd.DataFrame, family: str, params: dict, n_trees: list[int] | None) -> dict:
+    """Fit a model on the development runs, with the lists of GROUP_SPEC.
+
+    Args:
+        frame: A frame of make_model_frame.
+        family: "F1", "F5" or "F6".
+        params: The settings of the family.
+        n_trees: F5: the number of trees per threshold, or None to stop early.
+
+    Returns:
+        What a file of train_models.py holds: model, temperature, family and columns.
+    """
+    dev = frame[frame["split"] == "dev"]
+    model = om.build_model(family, params, GROUP_SPEC, n_trees)
+    om.fit_model(model, dev, dev["y"].to_numpy(int), dev["group_id"].to_numpy())
+    return {"model": model, "temperature": None, "family": family, "columns": GROUP_SPEC[mc.FAMILY_LISTS[family]]["columns"]}
+
+
+@pytest.fixture(scope="session")
+def small_models(model_frame) -> list[dict]:
+    """Three fitted candidates, F1, F6 and F5, as the real ones are. Shared by all tests, so change only a copy."""
+    return [fit_small(model_frame, family, *settings) for family, settings in SMALL_FAMILIES.items()]
 
 
 @pytest.fixture(scope="session")

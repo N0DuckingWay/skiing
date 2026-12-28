@@ -64,7 +64,7 @@ def test_the_legend_counts_development_and_test_runs_apart(tmp_path):
             .map(countWords),
           legendCounts([...R,...["unrated","held_back","dropped"].map(kind=>({kind,area:true,evidence:"",y:null,c:null}))],
             "diff",0).none]))""")
-    nothing = {"dev": 0, "test": 0, "dev_area": 0, "test_area": 0, "other": 0, "other_area": 0}
+    nothing = dict.fromkeys(("dev", "test", "dev_area", "test_area", "moved", "moved_area", "other", "other_area"), 0)
     assert got[3] == nothing | {"other": 3, "other_area": 3}    # without a comparison they are counted apart as well
     assert got[0]["harder1"] == nothing | {"dev": 1, "test": 1} and got[0]["none"] == nothing | {"other": 3}
     assert got[1] == nothing | {"dev": 1, "other": 1}
@@ -297,6 +297,84 @@ def test_the_notes_of_a_resort(tmp_path):
         "5 runs are mapped only as areas. They are drawn as outlines and counted apart from the lines.",
         "1 run area has no resort name in OpenStreetMap and is shown here because this is the nearest resort."]
     assert got[10] == [f"! 1 run area here belongs to the final test. {look}", ground, held, one]
+
+
+# ---------------------------------------------------------------- runs as if they lay at another resort
+
+MOVED_JS = PANEL_JS + """const T="Killington, VT", M="Candidate 3 (F5)";
+const away=(k,kind,y,here,c,p,more)=>({...r(kind,y,[c],[p],more),k,n:k,here:{c:[here],p:[[0,0,0,0]]},
+  evidence:more&&more.area?"moved_area":"moved"});
+const R=[away("w1","dev_unseen",0,1,2,[100,300,590,10]),away("w2","test_out",3,2,2,[0,100,800,100]),
+  away("w3","unrated",null,3,1,[0,600,300,100]),away("w4","freeride",null,3,2,[0,0,700,300],{raw:"freeride"}),
+  away("w5","dev_unseen",0,1,0,[900,100,0,0],{area:true}),{...r("dropped",2,null,null),k:"w6",evidence:""}];
+"""
+
+
+@needs_jsc
+def test_moved_runs_are_compared_with_their_rating_here(tmp_path):
+    got = run_js(tmp_path, MOVED_JS + """
+        print(JSON.stringify([R.map(run=>difference(run,0)),counts(R,0,"moved"),counts(R,0,"moved_area"),
+          crossTable(R,0,"moved"),averageDifference(R,0,"moved"),disagreements(R,0,"moved"),listRows(R,0,"moved",[]),
+          legendCounts(R,"diff",0),R.map(run=>groupOf(run,"official",0)),countWords(evidenceCounts(R)),
+          R.filter(run=>isKept(run,1,null,0)).map(run=>run.k)]))""")
+    assert got[0] == [1, 0, -2, -1, -1, None]
+    assert got[1] == {"n": 4, "same": 1, "harder": 1, "easier": 2, "within_one": 3, "within_two": 4} and got[2]["easier"] == 1
+    assert got[3] == [[0, 0, 0, 0], [0, 0, 1, 0], [0, 0, 1, 0], [0, 1, 1, 0]] and got[4] == -0.5       # a row per class here
+    assert got[5] == ["w3", "w1", "w4"]                         # both by one class: here got 30% each there, so in their order
+    assert got[6][0] == {"key": "w3", "name": "w3", "official": 3, "model": 1, "by": -2, "given": 100, "steepest": None}
+    assert got[7]["harder1"]["moved"] == 1 and got[7]["easier1"] == got[7]["easier1"] | {"moved": 1, "moved_area": 1}
+    assert got[8] == ["c0", "c3", "none", "none", "c0", "none"]         # the official rating stays what it is
+    assert got[9] == "4 rated there, 1 rated there (areas), 1 without a comparison" and got[10] == ["w1", "w3", "w4", "w5"]
+
+
+@needs_jsc
+def test_the_texts_of_a_moved_run(tmp_path):
+    kinds = {code: {"text": text} for code, (_, _, text) in rs.KINDS.items()}
+    got = run_js(tmp_path, MOVED_JS + f"""const K={json.dumps(kinds)}, W={json.dumps(rs.WARNINGS)}, D={{R05:"not in use"}};
+        const trust={{line:[[]],area:[[]]}};
+        R[5].drop="R05"; R[0].w=["tiny_group"];
+        print(JSON.stringify([R.map(run=>verdict(run,C,0,T,M)),R.map(run=>kindText(run,K,D)),R.map(run=>aboutRun(run,C,0,M,T)),
+          R.map(run=>trustText(trust,0,run,T)),warningTexts(R[0],W),warningTexts({{...R[0],here:undefined}},W),
+          verdict({{...r("held_back",null,null,null)}},C,0,T,M)]))""")
+    verdicts, kind, about, trust, small, tiny, held = got
+    assert verdicts == [
+        "Official: Easy. Candidate 3 (F5) at Killington, VT: Advanced, one class harder than here (Intermediate).",
+        "Official: Expert. Candidate 3 (F5) at Killington, VT: Advanced, the same rating as here.",
+        "Official: none. Candidate 3 (F5) at Killington, VT: Intermediate, two classes easier than here (Expert).",
+        "Official: freeride. Candidate 3 (F5) at Killington, VT: Advanced, one class easier than here (Expert).",
+        "Official: Easy. Candidate 3 (F5) at Killington, VT: Easy, one class easier than here (Intermediate).",
+        "Official: Advanced. No prediction."]
+    both = "Rated by the finished model, here and there, so that the two can be compared."
+    assert kind[1] == kind[2] == f"{both} It was not trained on this run."
+    assert kind[0] == (f"{both} It was trained on this run, so the rating here can differ from the one shown while the field is "
+                       "empty: that one is by a copy of the model that never saw this resort.")
+    assert kind[5] == "Left out of the modeling: not in use."
+    assert about[0] == ["w1", "Official rating: easy", "Candidate 3 (F5) at Killington, VT: advanced", "Here: intermediate"]
+    assert about[2][1:] == ["Official rating: none", "Candidate 3 (F5) at Killington, VT: intermediate", "Here: expert"]
+    assert about[4][1] == "Mapped as an area" and about[5][1:] == ["Left out of the modeling"]
+    assert trust == ["Nobody rated this run at Killington, VT, so this cannot be checked."] * 5 + [""]
+    assert small == ["No comparison with other runs: too few runs there."] and tiny == [rs.WARNINGS["tiny_group"]] and held == ""
+
+
+@needs_jsc
+def test_only_the_models_with_a_rating_are_compared_with_each_other(tmp_path):
+    got = run_js(tmp_path, MOVED_JS + """
+        print(JSON.stringify([[2,2,null],[null,1,0],[null,1,null],[null,null,null]]
+          .map(c=>betweenModels({...R[0],c},C))))""")
+    assert got == ["Both models say Advanced.", "The models disagree with each other: one says Easy, one says Intermediate.", "", ""]
+
+
+@needs_jsc
+def test_the_notes_name_the_resorts_the_runs_are_compared_with(tmp_path):
+    got = run_js(tmp_path, """const F=[], E={named:true,nearby:0,others:["Brighton, UT"],label:"Alta, UT"};
+        const say=(other,few)=>notesOf(E,[],F,other,few).map(note=>note.text), P={label:"Killington, VT",others:["Pico, VT"]};
+        print(JSON.stringify([say(),say(P),say({label:"Stowe, VT",others:[]}),say({label:"Stowe, VT",others:[]},true),
+          say(P,true)]))""")
+    words = "The model compares a run with all runs and run areas of these resorts together: "
+    assert words + "this resort; Brighton, UT." in got[0] and words + "Killington, VT; Pico, VT." in got[1]
+    assert "The model compares a run with all runs and run areas of Stowe, VT." in got[2]
+    assert not any("this resort" in text or "Brighton" in text for text in got[1] + got[2])
+    assert not any("compares" in text for text in got[3] + got[4])          # with too few runs there it compares with none
 
 
 # ---------------------------------------------------------------- the height profile
@@ -652,11 +730,11 @@ def test_what_moving_over_a_run_shows(tmp_path):
 
 @needs_jsc
 def test_address(tmp_path):
-    got = run_js(tmp_path, """const s={resort:"w1",run:"w9",model:3,mode:"diff",only:1,cls:2,x:1.5};
+    got = run_js(tmp_path, """const s={resort:"w1",run:"w9",model:3,mode:"diff",only:1,cls:2,x:1.5,as:"w5"};
         print(JSON.stringify([readHash(writeHash(s)),readHash("#run=w9").run,readHash("#mode=nonsense").mode,readHash("#x=7").x,
           readHash("#run=w9").model,readHash("#model=9").model]))""")
-    assert got == [{"resort": "w1", "run": "w9", "model": 3, "mode": "diff", "only": 1, "cls": 2, "x": 1.5}, "w9", "diff", 1,
-                   None, None]
+    assert got == [{"resort": "w1", "run": "w9", "model": 3, "mode": "diff", "only": 1, "cls": 2, "x": 1.5, "as": "w5"},
+                   "w9", "diff", 1, None, None]
 
 
 @needs_jsc
@@ -664,7 +742,7 @@ def test_the_address_leaves_out_what_is_not_set(tmp_path):
     got = run_js(tmp_path, """
         print(JSON.stringify([readHash(""),writeHash(readHash("")),writeHash({...readHash(""),run:"w9",model:2,cls:0}),
           readHash("#cls=0&only=0").cls,readHash("#run=%E0%A4%A&resort=a%20b"),readHash("#run=").run]))""")
-    empty = {"resort": None, "run": None, "model": None, "mode": "diff", "only": 0, "cls": None, "x": 1}
+    empty = {"resort": None, "run": None, "model": None, "mode": "diff", "only": 0, "cls": None, "x": 1, "as": None}
     assert got == [empty, "#", "#run=w9&model=2&cls=0", 0, {**empty, "run": "%E0%A4%A", "resort": "a b"}, None]
 
 
@@ -697,7 +775,7 @@ def test_no_name_is_used_twice():
 COLORS = {"classes": md.GROUND_CLASS_COLORS, "differences": md.DIFFERENCE_COLORS, "bands": md.BAND_COLORS,
           "signs": md.CLASS_SIGNS}
 FREEZE = "Models frozen 2026-12-23, 1a2b3c4d. The test sets have not been opened yet."
-CONTROLS = ("resort", "resort-list", "run", "run-list", "mode", "model", "only", "official-class", "exaggeration",
+CONTROLS = ("resort", "resort-list", "as", "as-list", "as-note", "run", "run-list", "mode", "model", "only", "official-class", "exaggeration",
             "exaggeration-note", "reset", "plot", "legend", "message")
 
 
@@ -709,7 +787,7 @@ def test_the_page_has_every_control_and_loads_nothing_from_the_network():
     html = html_of(quick=True)
     for name in CONTROLS:
         assert f'id="{name}"' in html
-    assert "<datalist" not in html and html.count('role="combobox"') == html.count('role="listbox"') == 2
+    assert "<datalist" not in html and html.count('role="combobox"') == html.count('role="listbox"') == 3
     assert re.findall(r'<script[^>]+src="([^"]+)"', html) == ["resorts/index.js"] and FREEZE in html
     assert md.THEME_JS in html[:html.index("</head>")]
     assert "smoke test, not results" in html and "smoke test, not results" not in html_of()
@@ -828,6 +906,7 @@ function load(tag) {                    // what a browser does with a new script
   LOADED.push(tag.src);
   const key = tag.src.split("/")[1].split(".")[0], file = FILES[key];
   Promise.resolve().then(() => { if (!file) return tag.onerror();
+    if (key === "as_if") { window.AS_IF = file; return tag.onload(); }
     (window.RESORTS = window.RESORTS || {})[key] = JSON.parse(JSON.stringify(file)); tag.onload(); });
 }
 const ONE = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
@@ -864,18 +943,20 @@ const come = async hash => { location.hash = hash; page.fire("popstate"); page.f
 def entry(key, label, runs, dev):
     return {"key": key, "label": label, "name": label, "region": "UT", "named": True, "lat": 40, "lon": -111, "step": 25,
             "n": len(runs.split()), "nearby": 0, "areas": 0, "dev": dev, "test": 0, "same": {"dev": [0] * 3, "test": [0] * 3},
-            "others": [], "runs": runs}
+            "others": [], "runs": runs, "group": f"g-{key}", "comparable": True}
 
 
 INDEX = {"built": "2026-12-24T10:00:00+00:00", "snapshot": "2026-11-08T21:21:00Z", "quick": False, "opened": True, "part": False,
          "credits": ["Map data: OpenStreetMap contributors (ODbL)", "U.S. Geological Survey"],
          "classes": ["easy", "intermediate", "advanced", "expert"],
-         "models": [{"name": f"candidate_{i}", "title": f"Candidate {i} (F{i})", "recommended": i == 2} for i in (1, 2, 3)],
+         "models": [{"name": f"candidate_{i}", "title": f"Candidate {i} (F{i})", "recommended": i == 2, "movable": True}
+                    for i in (1, 2, 3)],
          "kinds": {kind: {"evidence": evidence, "badge": badge, "text": text}
                    for kind, (evidence, badge, text) in rs.KINDS.items()},
          "warnings": rs.WARNINGS, "drops": {"R05": "not in use"},
-         "figures": [{"column": column, "label": label, "unit": unit, "digits": digits}
-                     for column, (label, unit, digits) in rs.FIGURES.items()],
+         **{name: [{"column": column, "label": label, "unit": unit, "digits": digits}
+                   for column, (label, unit, digits) in own.items()]
+            for name, own in (("figures", rs.FIGURES), ("group_figures", rs.GROUP_FIGURES))},
          "ranges": {"line": {"p90_grade_pct": [[10, 29], [18, 44], [29, 65], [39, 90]]},
                     "area": {"p90_grade_pct": [[5, 15], [20, 50], [30, 70], [40, 80]]}},
          "trust": {"line": [[{"from": 0.25, "to": 0.6, "n": 5, "same": 2}, {"from": 0.6, "to": 1, "n": 3410, "same": 2114}]] * 3,
@@ -897,7 +978,7 @@ def made_up_resort(key, runs, areas=()):
     def facts(k, n, kind, y, c):
         return {"k": k, "n": n, "at": [40, -111], "kind": kind, "y": y, "raw": None if y is None else INDEX["classes"][y], "c": c,
                 "p": c and [[700 if level == given else 100 for level in range(4)] for given in c], "f": figures, "w": [],
-                "seen": True, "drop": "R05" if kind == "dropped" else None, "also": None, "m": None}
+                "seen": True, "drop": "R05" if kind == "dropped" else None, "also": None, "m": None, "wi": None}
 
     return {"key": key, "epsg": 32612, "x0": 0, "y0": 0, "base": 2000, "terrain": {"step": 25, "z": ground},
             "runs": [facts(*own) | {"l": [[10 * x, 2900, 580, 10 * x, 100, 20]]} for *own, x in runs],
@@ -1545,3 +1626,244 @@ def test_a_profile_that_cannot_be_drawn_is_said(tmp_path):
           return react(box, ...more); };
         await type("run", "shaft"); tell({ note: TAGS["profile-note"].text, bands: TAGS["profile-bands"].children.length });""")
     assert "could not be drawn: no room" in seen["note"] and seen["bands"] == 7 and "Shaft" in seen["message"]
+
+
+# ---------------------------------------------------------------- the field "Rate as if at"
+
+def as_model(weight):
+    """A logit that goes by the rank of the slope alone: with weight 4 the class is 4 x rank, rounded down, and at most 3."""
+    step = {"clip": None, "fill": 0.4, "log": False, "share": False, "indicator": False, "mean": 0, "scale": 1}
+    return {"kind": "logit", "temperature": None, "floor": 0.001, "cuts": [1, 2, 3],
+            "inputs": {"slope_p90_grp_rank": step | {"weights": [weight]}}}
+
+
+def as_group(n, slope):
+    """The terrain of a group of n runs that are all this steep."""
+    return {"n": n, "high": 500, "s": [slope] * n, "t": [slope] * n, "l": [300] * n, "v": [100] * n}
+
+
+AS_IF = {"models": [as_model(4), as_model(4), as_model(0)], "columns": ["slope_p90_deg"], "min_runs": 8, "iqr_per_sd": 1.349,
+         "z_limit": 4, "logit_clip": 1e-6,
+         "groups": {"gA": as_group(20, 25), "gK": as_group(1255, 10), "gS": as_group(30, 40), "gT": as_group(3, 10),
+                    "g-w8": as_group(12, 15)}}
+HERE = {"w1": [1, 1, 1], "w2": [2, 3, 0], "w3": [0, 2, 0], "w6": [3, 0, 0], "w7": [2, 2, 0]}    # by the finished models
+
+
+def with_inputs(run):
+    """A made-up run with what the page needs to rate it elsewhere. Every run is 20 degrees steep."""
+    if run["k"] not in HERE:
+        return run
+    here = {"c": HERE[run["k"]], "p": [[600 if level == own else 100 for level in range(4)] for own in HERE[run["k"]]],
+            "g": [21, 500, 25, 0, 0.05, -4, None, 0.5, 0.5, 0.8, 0]}
+    return run | {"wi": {"x": [20], "fixed": [[0]] * 3, "own": [20, None, 280, 100, 400], "here": here}}
+
+
+AS_FILES = FILES | {"as_if": AS_IF, "w1": FILES["w1"] | {
+    what: [with_inputs(run) for run in FILES["w1"][what]] for what in ("runs", "areas")}}
+AS_INDEX = INDEX | {"resorts": [
+    *(own | {"group": "gA"} if own["key"] == "w1" else own for own in INDEX["resorts"]),
+    entry("w20", "Killington, VT", "w20", 1) | {"group": "gK", "others": ["Pico, VT"]},
+    entry("w21", "Stowe, VT", "w21", 1) | {"group": "gS"}, entry("w22", "Tiny, VT", "w22", 1) | {"group": "gT"},
+    entry("w23", "Closed Hill, VT", "w23", 0) | {"group": "gX", "comparable": False},
+    entry("w24", "Alpha East, UT", "w24", 1) | {"group": "gA"}]}
+LOOK = """
+  const texts = () => ["message", "as-note", "legend", "panel-run", "panel-warnings", "note", "tiles-head", "tiles-title", "tiles",
+    "judgement", "cross-title", "cross", "tiles-note", "counted-note", "list-title", "list-head", "list-note", "list", "mode-diff",
+    "mode-model", "only-text"].map(id => [id, TAGS[id].text]);
+  const look = () => tell({ as: TAGS.as.value, texts: Object.fromEntries(texts()), hidden: TAGS["as-note"].hidden,
+    list: TAGS.list.children.map(tag => tag.children[0].text), saved: SAVED.map(([how]) => how), box: TAGS.evidence.value,
+    options: TAGS.evidence.children.map(tag => [tag.text, tag.disabled]), model: TAGS.model.value,
+    models: TAGS.model.children.map(tag => tag.disabled), loaded: LOADED.map(src => src.split("/")[1]) });
+"""
+
+
+SAME_MODEL = ("Both ratings, there and here, are by the finished model, so the rating here can differ from the one shown while the "
+              "field is empty. Clear the field to go back.")
+
+
+def visit_as(tmp_path, story, start="#resort=w1", index=AS_INDEX, files=AS_FILES):
+    return visit(tmp_path, LOOK + story, start, index, files)
+
+
+@needs_jsc
+def test_the_field_rates_every_run_as_if_at_another_resort(tmp_path):
+    before, there, back = visit_as(tmp_path, """
+        look(); await type("as", "killing"); look(); TAGS.as.fire("focus"); TAGS.as.value = ""; TAGS.as.fire("input");
+        await wait(); TAGS.as.fire("blur"); look();""")
+    assert before["hidden"] and before["as"] == "" and before["hash"] == "#resort=w1&model=2"
+    assert there["hash"] == "#resort=w1&model=2&as=w20" and there["as"] == "Killington, VT" and not there["hidden"]
+    assert there["loaded"] == ["w1.js", "as_if.js"] and there["camera"] == before["camera"]
+    assert there["texts"]["as-note"] == (
+        "Every run with a prediction is rated as if it lay at Killington, VT (with its neighbours: 1,255 runs and run areas). Only "
+        "what it is compared with changes, not the run and not how strict that resort is. " + SAME_MODEL)
+    assert set(there["names"]) & {"Rated harder by one", "Rated harder by two or more", "Same rating"} == {
+        "Rated harder by one", "Rated harder by two or more", "Same rating"}          # 2 to 3, 1 to 3, 3 to 3 by candidate 2
+    for name in ("texts", "names", "hash", "camera", "box", "options"):               # as if it had never been chosen
+        assert back[name] == before[name], name
+    assert back["loaded"] == there["loaded"] and back["saved"] == ["replace", "push", "push"]
+
+
+@needs_jsc
+def test_every_heading_says_there_and_here(tmp_path):
+    [seen] = visit_as(tmp_path, "look();", "#resort=w1&as=w20&model=2")
+    said = seen["texts"]
+    assert said["legend"].startswith("Candidate 2 (F2) at Killington, VT beside its rating here")
+    assert said["tiles-head"] == "The rating there beside the rating here" and said["judgement"] == ""
+    assert said["tiles-title"] == ("Candidate 2 (F2): the runs of Alpha, UT as if at Killington, VT. Counted: runs mapped as "
+                                   "lines.")
+    assert "Same rating 1 of 4 runs" in said["tiles"] and "Rated harder 3 of 4 runs" in said["tiles"]
+    assert said["cross"].startswith("Rating here There: easy There: intermediate There: advanced There: expert easy 0 0 0 1")
+    assert said["cross-title"] == "Every rating here against every rating there"
+    assert said["list-title"] == "Runs rated differently there"
+    assert said["list-head"] == "Run Here There Difference Given there to the rating here Steepest tenth (grade)"
+    assert seen["options"] == [["Runs mapped as lines: 4", False], ["Runs mapped only as areas: 1", False]]
+    assert said["mode-diff"] == "rating there beside rating here" and said["mode-model"] == "rating by the model there"
+    assert said["only-text"] == "Only runs rated differently there"
+    keys = "The keys n and p step through the runs rated differently there, Esc clears the choice."
+    assert keys in said["list-note"] and keys in said["panel-run"]
+    assert "nobody rated these runs there" in said["counted-note"]
+    assert "compares a run with all runs and run areas of these resorts together: Killington, VT; Pico, VT." in said["note"]
+    for name, text in said.items():
+        assert name in ("panel-run", "note") or "official" not in text.lower(), name
+        assert "NaN" not in text and "undefined" not in text and "null" not in text, name
+
+
+@needs_jsc
+def test_from_one_resort_to_another_everything_follows_and_the_camera_stays(tmp_path):
+    seen = visit_as(tmp_path, """
+        await type("as", "killing"); await set("evidence", { value: "moved_area" }); look(); await type("as", "stowe"); look();
+        await press("n"); look(); await press("n"); look(); await set("mode", { value: "model" }); look();""")
+    steep, gentle, first, second, model = seen
+    assert steep["list"] == ["Bowl"] and gentle["box"] == "moved"
+    assert gentle["list"] == ["Shaft", "Mine", "Mine"]          # 3 to 0, 2 to 0 and 1 to 0; w6 stays easy
+    assert gentle["camera"] == steep["camera"] and gentle["revision"] == steep["revision"]
+    assert first["hash"] == "#resort=w1&run=w2&model=2&as=w21" and "run=w3" in second["hash"]
+    assert "Stowe, VT" in gentle["texts"]["as-note"] and "neighbours" not in gentle["texts"]["as-note"]
+    assert "easy" in model["names"] and not {"intermediate", "advanced", "expert"} & set(model["names"])
+    assert model["texts"]["legend"].startswith("Rating by Candidate 2 (F2) at Stowe, VT")
+
+
+@needs_jsc
+def test_the_panel_of_a_moved_run(tmp_path):
+    [seen, unrated, area, dropped] = visit_as(tmp_path, """
+        look(); for (const run of ["w6", "w7", "w5"]) { await come("#as=w20&model=2&run=" + run); look(); }""",
+                                              "#run=w1&as=w20&model=2")
+    said = seen["texts"]["panel-run"]
+    assert "Official: Intermediate. Candidate 2 (F2) at Killington, VT: Expert, two classes harder than here (Intermediate)." in said
+    assert "Candidate 1 (F1) at Killington, VT: Expert . Here: Intermediate" in said and "Outlined: the official rating" in said
+    assert "Candidate 3 (F3) at Killington, VT: Easy . Here: Intermediate" in said
+    assert "As if at another resort Rated by the finished model, here and there" in said and "Resort not seen" not in said
+    assert "Nobody rated this run at Killington, VT, so this cannot be checked." in said
+    assert "steeper than" not in said and "What changes Compared with other runs Here There" in said
+    assert "Runs and run areas it is compared with, itself included 21 1,256" in said
+    assert "Share of them that are less steep (steepest tenth) 0% 100%" in said     # of the others: 1 of 21 is the run itself
+    assert "Too few runs to compare with no no" in said
+    assert "Share of them that are less steep (steepest 100 m) not available not available" in said
+    assert "Share of them that are shorter 45%" in said and "Usual steepness of these runs (steepest tenth) 25.0° 10.0°" in said
+    assert seen["message"].endswith("Candidate 2 (F2) at Killington, VT: expert. Here: intermediate.")
+    assert "Official: none. Candidate 2 (F2) at Killington, VT: Expert, three classes harder than here (Easy)." in (
+        unrated["texts"]["panel-run"])
+    assert "Mapped only as an area" in area["texts"]["panel-run"] and "What changes" in area["texts"]["panel-run"]
+    assert "Official: Advanced. No prediction." in dropped["texts"]["panel-run"]
+    assert "What changes" not in dropped["texts"]["panel-run"]
+    assert not any("NaN" in text or "undefined" in text for view in seen_all(seen, unrated, area, dropped) for text in view)
+
+
+def seen_all(*views):
+    return [view["texts"].values() for view in views]
+
+
+@needs_jsc
+def test_the_other_resort_stays_until_it_is_the_one_that_is_shown(tmp_path):
+    kept, itself = visit_as(tmp_path, """
+        await type("as", "beta"); await type("resort", "alpha"); look(); await type("resort", "beta"); look();""",
+                            "#resort=w1")
+    assert kept["as"] == "Beta, CO" and "&as=w8" in kept["hash"]
+    assert itself["resort"] == "Beta, CO" and itself["as"] == "" and itself["hash"] == "#resort=w8&model=2"
+    assert itself["message"] == "This is the resort itself, so nothing is compared."
+
+
+@needs_jsc
+@pytest.mark.parametrize("key, words", [("x", "There is no resort x."), ("w23", "All runs of Closed Hill, VT were left "
+                                         "out of the modeling, so there is nothing to compare with."),
+                                        ("w1", "This is the resort itself, so nothing is compared.")])
+def test_an_address_with_a_resort_that_cannot_be_chosen(tmp_path, key, words):
+    [seen] = visit_as(tmp_path, "look();", f"#resort=w1&as={key}")
+    assert seen["message"] == words and seen["as"] == "" and seen["hash"] == "#resort=w1&model=2" and seen["hidden"]
+    assert seen["loaded"] == ["w1.js"] and "Same rating" in seen["names"]
+
+
+@needs_jsc
+def test_only_resorts_with_runs_to_compare_with_are_in_the_list(tmp_path):
+    [seen] = visit_as(tmp_path, """TAGS.as.fire("focus"); TAGS.as.value = "vt"; TAGS.as.fire("input");
+        tell({ items: TAGS["as-list"].children.map(tag => tag.text) });""")
+    assert seen["items"] == ["Killington, VT", "Stowe, VT", "Tiny, VT"]
+
+
+@needs_jsc
+def test_two_resorts_of_one_group_and_a_resort_with_too_few_runs(tmp_path):
+    same, tiny, run = visit_as(tmp_path, """look(); await type("as", "tiny"); look(); await type("run", "shaft"); look();""",
+                               "#resort=w1&as=w24")
+    assert same["texts"]["as-note"] == (
+        "Every run with a prediction is rated as if it lay at Alpha East, UT. The models compare the runs of both resorts with the "
+        "same runs, so none is rated differently there than here. " + SAME_MODEL)
+    assert same["list"] == [] and "Same rating 4 of 4 runs" in same["texts"]["tiles"]
+    assert ("There are too few runs there to compare with; the model then rates without a comparison."
+            in tiny["texts"]["as-note"])
+    assert "The model compares" not in tiny["texts"]["note"] and "The model compares" in same["texts"]["note"]
+    assert tiny["list"] and "Too few runs to compare with no yes" in run["texts"]["panel-run"]
+    assert "No comparison with other runs: too few runs there." in run["texts"]["panel-warnings"]
+    assert "NaN" not in run["texts"]["panel-run"]
+
+
+@needs_jsc
+def test_without_the_file_the_page_stays_as_it_was(tmp_path):
+    files = {key: own for key, own in AS_FILES.items() if key != "as_if"}
+    before, after = visit_as(tmp_path, """look(); await type("as", "stowe"); look();""", files=files)
+    assert after["message"].startswith("resorts/as_if.js could not be loaded.") and after["as"] == ""
+    assert after["hash"] == before["hash"] and after["names"] == before["names"]
+    [opened] = visit_as(tmp_path, "look();", "#resort=w1&run=w2&as=w21", files=files)
+    assert opened["message"].startswith("resorts/as_if.js could not be loaded.") and opened["as"] == ""
+    assert opened["hash"] == "#resort=w1&run=w2&model=2" and "Rated easier by two or more" in opened["names"]
+
+
+@needs_jsc
+def test_of_two_quick_choices_the_last_one_wins(tmp_path):
+    [seen] = visit_as(tmp_path, """type("as", "killing"); type("as", "stowe"); await wait(); look();""")
+    assert seen["as"] == "Stowe, VT" and seen["hash"].endswith("&as=w21") and "Stowe" in seen["texts"]["as-note"]
+    assert seen["loaded"] == ["w1.js", "as_if.js"]
+    [seen] = visit_as(tmp_path, """type("as", "killing"); type("resort", "beta"); await wait(); look();""")
+    assert seen["resort"] == "Beta, CO" and seen["as"] == "Killington, VT"
+
+
+@needs_jsc
+def test_a_change_of_the_field_is_a_step_for_back(tmp_path):
+    seen = visit_as(tmp_path, """await type("as", "killing"); const first = location.hash; await type("as", "stowe"); look();
+        await come(first); look(); await come("#resort=w1&model=2"); look();""")
+    assert seen[0]["saved"] == ["replace", "push", "push"] == seen[2]["saved"][:3] and "push" not in seen[2]["saved"][3:]
+    assert [view["as"] for view in seen] == ["Stowe, VT", "Killington, VT", ""]
+
+
+@needs_jsc
+def test_a_model_that_cannot_move_a_run_gives_way_to_one_that_can(tmp_path):
+    index = AS_INDEX | {"models": [own | {"movable": own["name"] != "candidate_2"} for own in INDEX["models"]]}
+    files = AS_FILES | {"as_if": AS_IF | {"models": [AS_IF["models"][0], None, AS_IF["models"][2]]}}
+    before, after, back = visit_as(tmp_path, """look(); await type("as", "killing"); look(); await type("run", "shaft"); look();""",
+                                   index=index, files=files)
+    assert before["models"] == [False] * 3 and before["model"] == "2"
+    assert after["models"] == [False, True, False] and after["model"] == "1"
+    assert after["message"] == "Candidate 2 (F2) can't rate runs at another resort, so Candidate 1 (F1) is shown."
+    assert "Candidate 2" not in back["texts"]["panel-run"] and "Candidate 3 (F3) at Killington" in back["texts"]["panel-run"]
+    none = AS_INDEX | {"models": [own | {"movable": False} for own in INDEX["models"]]}
+    [seen] = visit_as(tmp_path, "look(); told[0].off = TAGS.as.disabled;", "#resort=w1&as=w20", none)
+    assert seen["off"] is True and seen["as"] == "" and seen["message"] == "None of these models can rate runs at another resort."
+
+
+@needs_jsc
+def test_a_resort_without_any_prediction_says_so(tmp_path):
+    """Its runs were all left out of the modeling, or are all held back."""
+    bare = [with_inputs(run) for run in FILES["w1"]["runs"] if run["c"] is None]
+    files = AS_FILES | {"w1": AS_FILES["w1"] | {"runs": bare, "areas": []}}
+    seen, usual = visit_as(tmp_path, """look(); await come("#resort=w1"); look();""", "#resort=w1&as=w20", files=files)
+    assert seen["texts"]["judgement"] == "No run here has a prediction, so none can be rated there." and not seen["texts"]["tiles"]
+    assert usual["texts"]["judgement"].startswith("There is nothing to compare here")

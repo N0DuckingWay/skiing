@@ -13,11 +13,14 @@ about areas and the figures of an area are measured another way. For areas the r
 those that share no ground with a run line (area_on_line = 0), like nearly all that are shown. Only two figures
 come from all runs, lines and areas: the rank of a run in its group and the size of the group (clean_dataset.py).
 
-This script only reads predictions that train_models.py and evaluate_models.py stored. It never fits a
-model and never predicts.
+Every prediction the page shows by itself is one that train_models.py or evaluate_models.py stored. For the field
+"Rate as if at" the page works out ratings of its own, and needs the finished models, the terrain of every group
+(as_if.js) and some figures of each run (field wi). what_if.py makes these, with predictions by the finished
+models that this script loads. It never fits a model.
 
 The test lock: until the final test of the frozen candidates is finished (tests_open), no file holds the
-rating of a run of the test sets, a prediction for it or anything that gives them away. They are taken out
+rating of a run of the test sets, a prediction for it, what is needed to work one out, or anything that gives
+them away. They are taken out
 as soon as the dataset is read (hide_ratings), because a value in a file can be read whatever the page
 shows. Every dropped run whose group holds such runs, lines or areas, loses its rating too, whatever rule
 dropped it: it may be a test run mapped a second time (drawn_twice). In a quick run the real test sets stay
@@ -26,6 +29,7 @@ closed for good.
 Output (in <data-dir>/model/):
     resorts/index.js          every resort, and what all resorts share: the kinds of run, the figures, what
                               is usual for a class, how often predictions of some certainty are right
+    resorts/as_if.js          the finished models and the terrain of every group (what_if.shared)
     resorts/<key>.js          one resort, called after its longest run
     resorts/manifest.json     inputs, code hashes, counts, times; written last
     difficulty_model_resorts.html     the page; it needs the folder resorts/ beside it
@@ -55,6 +59,7 @@ from contextlib import closing
 from pathlib import Path
 
 import geopandas as gpd
+import joblib
 import numpy as np
 import pandas as pd
 import plotly
@@ -72,9 +77,12 @@ import evaluate_models as ev  # noqa: E402
 import model_config as mc  # noqa: E402
 import model_dashboard as md  # noqa: E402
 import model_metrics as mm  # noqa: E402
+import ordinal_models  # noqa: E402
 import resort_page  # noqa: E402
 import resort_shapes as rs  # noqa: E402
+import run_groups  # noqa: E402
 import train_models as tm  # noqa: E402
+import what_if as wi  # noqa: E402
 from build_dataset import code_md5  # noqa: E402
 from common import (  # noqa: E402
     DEFAULT_DATA_DIR,
@@ -94,6 +102,7 @@ from load_database import ELEVATION_NAME, INPUT_NAME, LIFT_TYPES  # noqa: E402
 
 FOLDER_NAME = "resorts"                         # folder of the data files; with --resorts "_part" is added
 INDEX_NAME = "index.js"                         # the file about all resorts
+AS_IF_NAME = "as_if.js"                         # what the page needs to rate runs as if at another resort (what_if.shared)
 MANIFEST_NAME = "manifest.json"                 # the record of the build
 DATASET_NAME = "difficulty_dataset.csv"         # the dataset before the cleaning; only its size and time are looked at
 DATASET_RECORD = "difficulty_dataset.json"      # the record of build_dataset.py: its map and its number of runs
@@ -102,7 +111,7 @@ STATES_NAME = "features_near_runs.gpkg"         # the only file with the outline
 OSM_CREDIT = "Map data: OpenStreetMap contributors (ODbL)"      # first line of the credits
 RATING_COLUMNS = ("y", "y6", "difficulty_raw", "label_conflict_values", "label_conflict")   # all that tells the rating of a run
 MAPPED_AS = ("line", "area")                    # runs are counted apart by how they are mapped; the value of is_area is the place
-SECRET_FIELDS = ("y", "raw", "also", "c", "p")  # fields of a run in a file that must be empty when it is held back
+SECRET_FIELDS = ("y", "raw", "also", "c", "p", "wi")        # fields of a run in a file that must be empty when it is held back
 FINAL_KINDS = ("test_out", "test_in", "pretend_test", "unrated", "freeride")    # kinds of run predicted by the final models
 TEXT_FIGURES = tuple(column for column, (_, _, digits) in rs.FIGURES.items() if digits is None)     # figures that are words
 RANGE_FIGURES = tuple(column for column in rs.FIGURES if column not in (*TEXT_FIGURES, "gladed"))   # figures with a usual range
@@ -128,7 +137,7 @@ def rules(quick: bool) -> dict:
         lift_types, and the md5 of each code file by its name. The page is not among them: its own hash
         lets it be written again without the data.
     """
-    modules = (rs, mc, mm, elevation, clean_dataset, ev, *([tm] if quick else []))
+    modules = (rs, mc, mm, elevation, clean_dataset, ev, wi, ordinal_models, run_groups, *([tm] if quick else []))
     return {"lift_types": LIFT_TYPES, "code_md5": code_md5(__file__, *(module.__file__ for module in modules))}
 
 
@@ -226,8 +235,8 @@ def read_js(path: Path) -> dict:
 
 
 def resort_files(folder: Path) -> list[Path]:
-    """The files of the resorts in a folder, without the index."""
-    return sorted(path for path in folder.glob("*.js") if path.name != INDEX_NAME)
+    """The files of the resorts in a folder, without the two that are about all resorts."""
+    return sorted(path for path in folder.glob("*.js") if path.name not in (INDEX_NAME, AS_IF_NAME))
 
 
 def is_current(folder: Path, facts: dict) -> bool:
@@ -241,7 +250,8 @@ def is_current(folder: Path, facts: dict) -> bool:
         True if nothing has to be built.
     """
     manifest = read_json(folder / MANIFEST_NAME) or {}
-    return ({name: manifest.get(name) for name in facts} == facts and (folder / INDEX_NAME).exists()
+    return ({name: manifest.get(name) for name in facts} == facts
+            and all((folder / name).exists() for name in (INDEX_NAME, AS_IF_NAME))
             and len(resort_files(folder)) == manifest["entries"])
 
 
@@ -403,6 +413,38 @@ def run_predictions(df: pd.DataFrame, oof: pd.DataFrame, all_runs: pd.DataFrame 
         checks += [(dev & ((made_by != "oof") | differs), f"{ALL_RUNS_NAME} holds a prediction that is not out-of-fold"),
                    (final & (made_by != "final"), f"{ALL_RUNS_NAME} holds a prediction that is not by the final model")]
     return proba, [f"{words} for {example(df.loc[wrong, 'osm_key'])}" for wrong, words in checks if wrong.any()]
+
+
+def load_candidates(folder: Path) -> list[dict]:
+    """Load the finished candidates.
+
+    Args:
+        folder: The model folder. Look for an ev.training_problem first: it compares the files with their md5.
+
+    Returns:
+        What the file of each of ev.CANDIDATES holds: model, temperature, family and columns.
+    """
+    return [joblib.load(folder / tm.model_file(name)) for name in ev.CANDIDATES]
+
+
+def finished_problems(df: pd.DataFrame, proba: np.ndarray, models: list[dict]) -> list[str]:
+    """Check that the finished models still predict what is stored: the page compares its own ratings with theirs.
+
+    Args:
+        df: The runs (read_runs).
+        proba: Their stored probabilities (run_predictions).
+        models: What load_candidates returned.
+
+    Returns:
+        A message if a run of FINAL_KINDS has a stored prediction that a finished model does not give it now, else none.
+    """
+    final = df["kind"].isin(FINAL_KINDS).to_numpy() & np.isfinite(proba).all(axis=(0, 2))
+    if not final.any():
+        return []                               # before the final test: all stored predictions are out-of-fold
+    now = np.stack([wi.finished_probabilities(saved, df[final]) for saved in models])
+    differs = ~np.isclose(now, proba[:, final], rtol=0, atol=SAME_PROBA).all(axis=(0, 2))
+    return [f"the finished model gives another prediction than {ALL_RUNS_NAME} for "
+            f"{example(df.loc[final, 'osm_key'][differs])}"] if differs.any() else []
 
 
 def usual_ranges(df: pd.DataFrame) -> dict[str, list[list[float | None]]]:
@@ -809,17 +851,18 @@ def short(value: object) -> object:
     return int(number) if number.is_integer() else number
 
 
-def run_facts(df: pd.DataFrame, proba: np.ndarray, nearby: pd.Series) -> dict[str, dict]:
+def run_facts(df: pd.DataFrame, proba: np.ndarray, nearby: pd.Series, inputs: list[dict | None]) -> dict[str, dict]:
     """Say everything about each run but where its line goes.
 
     Args:
         df: The runs (read_runs).
         proba: Their probabilities (run_predictions).
         nearby: Whether a run is in its resort only because that is the nearest (read_scenes).
+        inputs: What the page needs to rate each run elsewhere (what_if.run_inputs), None for a run without a prediction.
 
     Returns:
-        osm_key -> the fields of the run in its file, all but l and path. c and p are None for a run that some candidate has
-        no prediction for. seen and twin are the columns of read_runs.
+        osm_key -> the fields of the run in its file, all but l and path. c and p are None for a run that some
+        candidate has no prediction for. wi is that of inputs. seen and twin are the columns of read_runs.
     """
     predicted = np.isfinite(proba).all(axis=(0, 2))
     given, chances = [None] * len(df), [None] * len(df)
@@ -827,7 +870,8 @@ def run_facts(df: pd.DataFrame, proba: np.ndarray, nearby: pd.Series) -> dict[st
     for i, own, thousandths in zip(np.flatnonzero(predicted), classes, np.rint(1000 * proba[:, predicted]).swapaxes(0, 1)):
         given[i], chances[i] = own.tolist(), thousandths.astype(int).tolist()
     facts = {}
-    for row, own, thousandths, codes in zip(df.to_dict("records"), given, chances, rs.run_warnings(df, nearby, df["kind"])):
+    warnings = rs.run_warnings(df, nearby, df["kind"])
+    for row, own, thousandths, codes, needed in zip(df.to_dict("records"), given, chances, warnings, inputs, strict=True):
         pieces = (text(row["merged_ids"]) or "").split(";")
         facts[row["osm_key"]] = {
             "k": row["osm_key"], "n": text(row["name"]),
@@ -835,7 +879,7 @@ def run_facts(df: pd.DataFrame, proba: np.ndarray, nearby: pd.Series) -> dict[st
             "y": None if pd.isna(row["y"]) else int(row["y"]), "raw": text(row["difficulty_raw"]), "c": own, "p": thousandths,
             "f": [short(row[column]) for column in rs.FIGURES], "w": codes, "seen": row["seen"],
             "drop": text(row["drop_rule"]), "twin": row["twin"], "also": text(row["label_conflict_values"]),
-            "m": pieces if len(pieces) > 1 else None}
+            "m": pieces if len(pieces) > 1 else None, "wi": needed}
     return facts
 
 
@@ -853,16 +897,18 @@ def compared(runs: Iterable[dict], evidence: str) -> list[dict]:
     return [run for run in runs if rs.KINDS[run["kind"]][0] == evidence and run["y"] is not None and run["c"] is not None]
 
 
-def index_entry(row: dict, content: dict, others: list[str]) -> dict:
+def index_entry(row: dict, content: dict, others: list[str], groups: Iterable[str]) -> dict:
     """Say what the index says about one resort.
 
     Args:
         row: Its row of resort_table.
         content: Its file.
         others: The labels of the other resorts of its group.
+        groups: The groups that have runs to compare with (those of what_if.group_terrain).
 
     Returns:
-        Its entry in the list "resorts" of index.js. n, nearby, dev, test and same are about its run lines only.
+        Its entry in the list "resorts" of index.js. comparable: whether runs can be rated as if they lay there. n, nearby,
+        dev, test and same are about its run lines only.
     """
     runs, areas = content["runs"], content["areas"]
     own = {evidence: compared(runs, evidence) for evidence in ("dev", "test")}
@@ -874,22 +920,24 @@ def index_entry(row: dict, content: dict, others: list[str]) -> dict:
         **{evidence: len(rated) for evidence, rated in own.items()},
         "same": {evidence: [sum(run["c"][m] == run["y"] for run in rated) for m in range(len(ev.CANDIDATES))]
                  for evidence, rated in own.items()},
-        "others": others, "runs": " ".join(shape["k"] for shape in (*runs, *areas))}
+        "others": others, "group": row["group_id"], "comparable": row["group_id"] in groups,
+        "runs": " ".join(shape["k"] for shape in (*runs, *areas))}
 
 
-def shared_facts(frozen: dict, df: pd.DataFrame, proba: np.ndarray) -> dict:
+def shared_facts(frozen: dict, df: pd.DataFrame, proba: np.ndarray, as_if: dict) -> dict:
     """Collect what all resorts of the page share.
 
     Args:
         frozen: The content of candidates.json.
         df: All runs (read_runs), also those of resorts that are not built.
         proba: Their probabilities (run_predictions).
+        as_if: The content of as_if.js (what_if.shared).
 
     Returns:
-        A part of index.js: candidates_md5, frozen_at, classes, models, kinds, warnings, drops, figures, ranges and
-        trust. The last two have an entry per way of mapping (MAPPED_AS), worked out from the development runs that are
-        mapped in this way; for areas from those that share no ground with a run line, because nearly all areas
-        shown are of that kind and the models do worse on them.
+        A part of index.js: candidates_md5, frozen_at, classes, models (movable: whether the page can rate runs with it),
+        kinds, warnings, drops, figures, group_figures, ranges and trust. The last two have an entry per way of mapping
+        (MAPPED_AS), worked out from the development runs that are mapped in this way; for areas from those that share no
+        ground with a run line, because nearly all areas shown are of that kind and the models do worse on them.
     """
     dev, rated = (df["kind"] == "dev_unseen").to_numpy(), np.isfinite(proba).all(axis=(0, 2))
     groups = {"line": dev & (df["is_area"] == 0).to_numpy(),
@@ -897,13 +945,15 @@ def shared_facts(frozen: dict, df: pd.DataFrame, proba: np.ndarray) -> dict:
     return {
         "candidates_md5": frozen["candidates_md5"], "frozen_at": frozen["frozen_at"], "classes": list(mc.CLASS_NAMES),
         "models": [{"name": f"candidate_{own['slot']}", "title": f"Candidate {own['slot']} ({own['family']})",
-                    "recommended": own["slot"] == frozen["recommended"]}
-                   for own in sorted(frozen["candidates"], key=lambda own: own["slot"])],       # in the order of c and p
+                    "recommended": own["slot"] == frozen["recommended"], "movable": exported is not None}
+                   for own, exported in zip(sorted(frozen["candidates"], key=lambda own: own["slot"]), as_if["models"],
+                                            strict=True)],      # in the order of c and p
         "kinds": {code: dict(zip(("evidence", "badge", "text"), words)) for code, words in rs.KINDS.items()},
         "warnings": rs.WARNINGS,
         "drops": {rule: words for rule, (action, words) in clean_dataset.RULES.items() if action == "drop"},
-        "figures": [{"column": column, "label": label, "unit": unit, "digits": digits}
-                    for column, (label, unit, digits) in rs.FIGURES.items()],
+        **{name: [{"column": column, "label": label, "unit": unit, "digits": digits}
+                  for column, (label, unit, digits) in figures.items()]
+           for name, figures in (("figures", rs.FIGURES), ("group_figures", rs.GROUP_FIGURES))},
         "ranges": {mapped: usual_ranges(df[own]) for mapped, own in groups.items()},
         "trust": {mapped: [trust_bands(df.loc[own & rated, "y"].to_numpy(), one[own & rated]) for one in proba]
                   for mapped, own in groups.items()}}
@@ -1185,7 +1235,7 @@ def lay_out_entry(scenes: dict, entry: str, heights: Callable) -> dict:
     return lay_out(*([scenes["shapes"][key] for key in scenes[what][entry]] for what in ("runs", "lifts")), heights)
 
 
-def write_resorts(folder: Path, scenes: dict, about: dict[str, dict], heights: Callable) -> list[dict]:
+def write_resorts(folder: Path, scenes: dict, about: dict[str, dict], heights: Callable, groups: Iterable[str]) -> list[dict]:
     """Write the file of every resort.
 
     Args:
@@ -1193,6 +1243,7 @@ def write_resorts(folder: Path, scenes: dict, about: dict[str, dict], heights: C
         scenes: What read_scenes returned.
         about: What run_facts says about each run.
         heights: Ground.heights.
+        groups: The groups that have runs to compare with, for index_entry.
 
     Returns:
         The entries of the index, sorted by label.
@@ -1205,7 +1256,7 @@ def write_resorts(folder: Path, scenes: dict, about: dict[str, dict], heights: C
                               scenes["lift_facts"].loc[scenes["lifts"][entry]], own, [about[key] for key in own["osm_key"]],
                               heights)
         write_js(folder / f"{row['key']}.js", f"(window.RESORTS=window.RESORTS||{{}})[{json.dumps(row['key'])}]=", content)
-        entries.append(index_entry(row.to_dict(), content, scenes["others"][entry]))
+        entries.append(index_entry(row.to_dict(), content, scenes["others"][entry], groups))
         if done % LOG_EVERY == 0:
             log.info("%d of %d resorts", done, len(resorts))
     return sorted(entries, key=lambda own: own["label"].lower())
@@ -1240,7 +1291,8 @@ def print_report(scenes: dict, kinds: pd.Series, target: Path, part: bool) -> No
     print(f"Ground coarser than {rs.FINE_STEP_M} m: {len(coarse):,} resorts")
     for label, step in coarse.items():
         print(f"  {label}: {round(step, 1):g} m")
-    print(f"Files in {target}: {INDEX_NAME}, {MANIFEST_NAME} and {len(resorts):,} files such as {resorts['key'].iloc[0]}.js")
+    print(f"Files in {target}: {INDEX_NAME}, {AS_IF_NAME}, {MANIFEST_NAME} and {len(resorts):,} files "
+          f"such as {resorts['key'].iloc[0]}.js")
     for label, key in zip(resorts["label"], resorts["key"]) if part else ():
         print(f"  {key}.js: {label}")
     print(f"Page: {page_path(target)}")
@@ -1296,21 +1348,26 @@ def main(argv: list[str] | None = None) -> None:
     has_all = metrics is not None and all(path.exists() for path in results)
     all_runs, tested = (mc.read_table(path) if has_all else None for path in results)
     proba, failures = run_predictions(df, oof, all_runs)
-    stop_on_failures(failures)
+    models = load_candidates(folder)
+    stop_on_failures(failures or finished_problems(df, proba, models))
     scenes = read_scenes(out, df, args.resorts)
     if args.report:
         print_report(scenes, df.set_index("osm_key")["kind"], target, part)
         return
 
+    as_if = wi.shared(models, df)
+    about = run_facts(df, proba, scenes["nearby"], wi.run_inputs(df, models, np.isfinite(proba).all(axis=(0, 2))))
     ground, tmp = Ground(dem), tmp_path(target)
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir()
     try:
-        entries = write_resorts(tmp, scenes, run_facts(df, proba, scenes["nearby"]), ground.heights)
+        entries = write_resorts(tmp, scenes, about, ground.heights, as_if["groups"])
+        write_js(tmp / AS_IF_NAME, "window.AS_IF=", as_if)
         snapshot = (read_json((out / INPUT_NAME).with_suffix(".json")) or {}).get("input_snapshot")
         write_js(tmp / INDEX_NAME, "window.RESORT_INDEX=", {
             "built": now_iso(), "snapshot": snapshot, "quick": quick, "opened": opened, "part": part,
-            "credits": read_credits(dem / MANIFEST_NAME, ground.sources), **shared_facts(frozen, df, proba), "resorts": entries})
+            "credits": read_credits(dem / MANIFEST_NAME, ground.sources), **shared_facts(frozen, df, proba, as_if),
+            "resorts": entries})
         shapes, sizes = file_shapes(tmp), {path.name: path.stat().st_size for path in sorted(tmp.glob("*.js"))}
         runs, areas = ([shape for shape in shapes if shape["what"] == what] for what in ("runs", "areas"))
         counts = {"line": share_counts(runs), "area": share_counts(areas)}
