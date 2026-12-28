@@ -1298,6 +1298,65 @@ STEPS: tuple[Step, ...] = (
              "nothing."),
         )),
     Step(
+        key="groups", title="Compare groups with one and with several resorts", scripts=("group_stats.py", "group_page.py"),
+        what="Compares the runs of groups that join several resorts with the runs of groups with one resort. For every variable, and "
+             "at every official rating, the page Resort groups shows how the values are spread in both and measures how alike they "
+             "are.",
+        why="The models compare a run with the other runs of its group, a resort with its neighbours. Some groups join several "
+            "resorts. If the runs in such groups were different ones at the same rating, to be steep for its group would mean "
+            "something else there.",
+        reads=(("model/difficulty_model_data.csv", "the runs with their variables, official ratings, groups and resort names"),
+               ("model/candidates.json", "whether the final test is finished"),
+               ("model/metrics.json", "which variables matter most to the candidates"),
+               ("model/variable_analysis.csv", "which variables say most about the rating, while there are no results of the test"),
+               ("model/development.json", "from which training the results are, for a warning")),
+        writes=(("model/difficulty_model_groups.html", "the page Resort groups"),),
+        settings=(Setting("SIZE_LIMITS", "group_stats"), Setting("DRAWS", "group_stats"), Setting("DRAW_SEED", "group_stats"),
+                  Setting("ALPHA", "group_stats"), Setting("MIN_RUNS", "group_stats"), Setting("MIN_GROUPS", "group_stats"),
+                  Setting("CHI2_BINS", "group_stats"), Setting("KS_BINS", "group_stats")),
+        checks=("Every variable must be there for all runs and for each rating, and the runs of the ratings must add up to all runs.",
+                "The shares of a histogram and of a pie must add up to all runs that are drawn.",
+                "A value of a categorical variable that has no name on the page stops the build.",
+                "The page is not written when it would have more than {group_page.MAX_PAGE_MB} MB."),
+        more=(
+            ("The sets of groups", "A group has one resort when all its runs that name a resort name the same one, and several "
+             "when they name more. All runs count for this, also those without a rating. The map calls some resorts by several "
+             "names, such as the two sides of a resort. They count as one here; the list is `SAME_RESORT` in `group_stats.py`. "
+             "It changes no group and no figure of a run. Groups in which no run names a resort are drawn as a set of their own and "
+             "are in no measure."),
+            ("Which runs are compared", "All rated runs that were not dropped, the test runs included, but only once the final test "
+             "of the candidates is finished. Before that, in a smoke test, and when the dataset is not the one that was tested, "
+             "development runs only. Because the test runs are included, a change to the comparison within the group that this page "
+             "suggests cannot be confirmed on the test sets any more."),
+            ("The measures", "For numbers the Kolmogorov-Smirnov distance: the largest gap between the two sets in the share of runs "
+             "below any one value. For all variables Pearson's chi-squared, Cramér's V and the population stability index. They "
+             "compare shares: of the categories, or of up to {group_stats.CHI2_BINS} bins. The bins are as equal in size as runs with "
+             "the same value allow, which stay in one bin. All are worked out by scipy, but for the last one, which is that of the "
+             "dashboard: its bins are made from the groups with one resort alone."),
+            ("Why there are two p values", "The usual one treats every run as a separate observation. The runs of a resort are "
+             "alike, so it is far too small and calls most variables different. The other one asks how often a difference at least "
+             "as large comes about when the labels \"one resort\" and \"several resorts\" are dealt to whole groups at random, "
+             "{group_stats.DRAWS} times. Groups with several resorts are larger, and larger resorts are steeper. So the labels are "
+             "only exchanged within classes of size, counted in rated runs of all ratings together. A new class starts at each of these "
+             "numbers of runs: {group_stats.SIZE_LIMITS}. The verdict goes by "
+             "this second one: by the distance for numbers and by Cramér's V for categories."),
+            ("What a verdict can say", "\"Different\" means that chance alone gives a difference this large less often than "
+             "{group_stats.ALPHA} of the time, as a share. \"No clear difference\" does not mean that the sets are the same: few groups "
+             "have several resorts, so a small difference cannot be told from chance. Many variables and ratings are compared, so "
+             "a few of them look different by chance."),
+            ("Where there is no verdict", "Some variables describe the group itself, such as its number of runs: {group_stats.GROUP_FIGURES}. "
+             "They differ by what the sets are. Others compare a run with its group: {group_stats.WITHIN_GROUP_FIGURES}. How these are "
+             "spread over all ratings together comes from the way they are worked out, so they get a verdict for one rating at a time "
+             "only."),
+            ("The charts", "The bars of a histogram lie between the percentiles {group_stats.SHOWN_RANGE} of all runs that are drawn, and "
+             "the first and the last bar take the rest. When more than half of the runs are at zero, both charts leave these runs out, "
+             "and the page says what share they are. The measures always count all runs with a value. The Q-Q plot "
+             "needs {group_stats.MIN_RUNS} runs to draw of both sets that are compared."),
+            ("Which variables are at the top", "The official rating, and then the {group_page.TOP_PREDICTORS} predictors of each candidate "
+             "whose shuffling made its test results worse by the most. Without results of the test for the present candidates these are "
+             "the {group_page.TOP_STRONGEST} variables with the highest information value on the development runs."),
+        )),
+    Step(
         key="ratings", title="Put the ratings into the database", scripts=("load_ratings.py",),
         what="Copies what the recommended candidate predicts for every run and run area into the database of the map, each under "
              "the permanent id of its run. It works out nothing new.",
@@ -2323,11 +2382,13 @@ CHECKED: dict[str, str] = {
     "train_models.py": "82d705f3b448680a85fab832b2247ed3",
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
     "evaluate_models.py": "f5a756bc172c676d5620fd89c65b1b93",
-    "model_dashboard.py": "e72f440c7372605b870101b1970e429e",
+    "model_dashboard.py": "bc0651a42a185e4949c2f86f8f5ee389",
     "resort_viewer.py": "decb7f182c1d36061bc5c138fbd9bc7c",
     "resort_shapes.py": "ec69d2646497fb2d8b8ee4dc57cfb563",
     "resort_page.py": "ad0cd4562c46d52b0107a775a80db316",
     "model_config.py": "9dc7fe20fbe500f26959c2c7deb8cc34",
+    "group_stats.py": "1ccad72d16cf997226dca4cf137a2ec4",
+    "group_page.py": "c93b4b1426bb6c35b5cbeee10806608a",
     "load_ratings.py": "3afed497febeee305eb70d3eb08dcd68",
     "process_pages.py": "0e816dc5863203115a1b13bce3be9de6",
 }

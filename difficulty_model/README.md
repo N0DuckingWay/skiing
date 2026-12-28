@@ -29,8 +29,9 @@ The scripts read the outputs of `osm_data/elevation.py` and `osm_data/run_featur
 | 4 | `evaluate_models.py` | Scores the candidates once on both sets of test runs |
 | 5 | `resort_viewer.py` | Draws every resort in 3D with its runs, each with its official rating beside what the models predict |
 | 6 | `model_dashboard.py` | Puts all results on one HTML page |
-| 7 | `load_ratings.py` | Copies the ratings of the recommended model into the database, by permanent id |
-| 8 | `process_pages.py` | Writes the pages that document every step |
+| 7 | `group_page.py` | Compares the runs of groups with one resort with those of groups with several, on a page of its own |
+| 8 | `load_ratings.py` | Copies the ratings of the recommended model into the database, by permanent id |
+| 9 | `process_pages.py` | Writes the pages that document every step |
 
 Run each from the repository root and always pass the data folder of the main checkout. Steps 1 to 3:
 
@@ -42,7 +43,7 @@ python difficulty_model/train_models.py --data-dir "/Users/zdhoffman/Coding Proj
 
 The command of step 4 is not in this block, because it opens the test runs. It is in the section on step 4, with what to know before you run it.
 
-Steps 5, 6 and 8 make the pages, in this order, and each step has its command in its own section. Step 7 only needs step 4 and the database. The pages of steps 6 and 8 check whether the 3D page of step 5 shows the same models as they do.
+Steps 5, 6, 7 and 9 make the pages, in this order, and each step has its command in its own section. Step 8 only needs step 4 and the database. The pages of steps 6 and 9 check whether the 3D page of step 5 shows the same models as they do.
 
 All results go to `<data-dir>/model/`, which git ignores. A script does nothing when its inputs, the settings and its code are the same as last time. `--force` runs it anyway, and `--report` prints the summary without writing anything.
 
@@ -54,8 +55,9 @@ Run times on the full data:
 - Step 4: 2 min 33 s with `--jobs 6` and 1.0 GB.
 - Step 5: 3 min 15 s and 2.1 GB. It writes 95 MB.
 - Step 6: 7 s. The page has 9 MB.
-- Step 7: 10 s.
-- Step 8: 3 s. The page has 0.5 MB.
+- Step 7: 20 s. The page has 7 MB.
+- Step 8: 10 s.
+- Step 9: 3 s. The page has 0.5 MB.
 
 ## Target
 The four classes the models predict, and the OSM ratings (`piste:difficulty`) each one holds:
@@ -275,7 +277,7 @@ PROJ_NETWORK=ON python difficulty_model/resort_viewer.py --data-dir "/Users/zdho
 | `resorts/<key>.js` | One resort: its ground, runs, run areas and lifts |
 | `resorts/manifest.json` | What it was built from, counts, times |
 
-The folder `resorts/` must stay beside the page, or the page has nothing to show. The links from and to the other two pages work as long as all three stay in one folder.
+The folder `resorts/` must stay beside the page, or the page has nothing to show. The links from and to the other three pages work as long as all four stay in one folder.
 
 **Test runs stay hidden until the final test.** Until the final test of the present candidates is finished, neither the page nor its files hold the rating of a test run or a prediction for it. A dropped run whose group holds such test runs, lines or areas, shows no rating either, because it may be one of them mapped a second time; its panel says so. This is stricter than the review files of step 2, which still say of a dropped run that it is rated freeride.
 
@@ -294,7 +296,7 @@ The script stops and leaves the old files as they are, among others:
 | `--report` | Prints what a build would hold: the run lines and the runs mapped only as areas by kind, and the resorts with coarse ground. Writes nothing |
 | `--force` | Builds everything again. Without it, files that are up to date are left alone, and when only the code of the page changed, only the page is written again |
 
-**In a full build, run steps 5, 6 and 7 in this order.** The dashboard and the process pages warn when the 3D page shows other models than the present candidates, or was built before their final test.
+**In a full build, run steps 5, 6, 7 and 9 in this order.** The dashboard and the process pages warn when the 3D page shows other models than the present candidates, or was built before their final test.
 
 What the fields of the page do:
 
@@ -323,7 +325,7 @@ Puts the saved results on one page, `difficulty_model_dashboard.html`. It fits a
 python difficulty_model/model_dashboard.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 ```
 
-The page is a single file that opens in any browser without a network, in a light or a dark theme (the button is in the bar at the top). The bar also links two more pages: "3D resorts", written by `resort_viewer.py` (step 5), and "How it was made", written by `process_pages.py` (step 7). The line under the title says which models the page is about and how far the final test is. "How this was made" beside the title of a section opens the page of step 7 on that subject. All these links work as long as the pages stay in one folder. Click a column heading to sort a table. A table that is wider than its box says so and scrolls sideways. Each section can be collapsed with the button beside its heading; the list at the side marks the section in view, and picking one there opens it again. Where results exist for both sets of test runs, a switch at the top of the section shows one or the other. Where there is a set of figures per candidate, metric or predictor, buttons or a list let you pick one.
+The page is a single file that opens in any browser without a network, in a light or a dark theme (the button is in the bar at the top). The bar also links three more pages: "3D resorts", written by `resort_viewer.py` (step 5), "How it was made", written by `process_pages.py` (step 9), and "Resort groups", written by `group_page.py` (step 7). The line under the title says which models the page is about and how far the final test is. "How this was made" beside the title of a section opens the page of step 9 on that subject. All these links work as long as the pages stay in one folder. Click a column heading to sort a table. A table that is wider than its box says so and scrolls sideways. Each section can be collapsed with the button beside its heading; the list at the side marks the section in view, and picking one there opens it again. Where results exist for both sets of test runs, a switch at the top of the section shows one or the other. Where there is a set of figures per candidate, metric or predictor, buttons or a list let you pick one.
 
 | Section | What it shows |
 |---|---|
@@ -346,7 +348,30 @@ The page is a single file that opens in any browser without a network, in a ligh
 
 Before step 4 has run, the page shows the development and says "not available" or "not evaluated yet" where the test results will be. The same happens to results of an older `evaluate_models.py` that lack something the page needs: it names what is missing and asks you to run that script again. Test results of other candidates than the present ones, and development figures of another training, are not shown either, nor are those of which nobody can tell whose they are: their places say so and name what to do. Runs without a resort name appear under the resort that most runs of their group carry ("Snow Valley, runs without a resort name"), or as "unnamed area near" their latitude and longitude when no run of the group has one, because the group ids are new with every build of the dataset. When the dataset is not the file that the results were made from, a warning says so and groups go by their id alone. It names what to do: running step 4 again is enough when the file was only written again, and nothing is opened a second time. The page never shows where the files lie on your computer; the review files are links that work as long as the page stays in its folder. It is built again when a file it reads, the settings, the code or the version of plotly changed. `--force` builds it anyway, `--report` prints the main results without writing, and `--quick` shows the smoke test of the other scripts (in `model/quick/`), whose results mean nothing. The quick page takes only the dataset files from `model/`; results that are missing in `model/quick/` are "not available", even when the full run has them. A page of more than 12 MB is not written.
 
-## Step 7: the ratings in the database (`load_ratings.py`)
+## Step 7: groups with one and with several resorts (`group_page.py`)
+The models compare a run with its group: a resort with its neighbours. Some groups join several resorts; the largest runs from Park City to Snowbird. This page shows whether the runs of such groups differ from the runs of groups with one resort, in steepness or in any other variable, at the same official rating. It writes `difficulty_model_groups.html`, the tab "Resort groups", and fits and scores nothing.
+
+```bash
+python difficulty_model/group_page.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
+```
+
+| Part of the page | What it shows |
+|---|---|
+| What is compared | The three sets of groups with their runs, what to keep in mind, the groups with several resorts, and the resorts that count as one although the map gives them several names |
+| Most important variables, across all difficulties | The official rating, and the ten variables of each candidate that make its ratings worse by the most when their values are shuffled among the test runs. A row per variable: how far the two sets lie apart over all runs, and at each rating. Choose a variable there to see its charts |
+| One variable at one difficulty | Two fields: the variable and the official rating. A number gets one histogram with all sets in it and a Q-Q plot; a variable without an order, such as grooming, a pie per set, all in the same colours. Below them stand the verdict, the measures and the charts in numbers |
+
+**The three sets.** One resort: all runs of the group that name a resort name the same one. Several resorts: they name more. No named resort: such groups are drawn but are in no measure. Nine groups in which the map calls one resort by several names count as one resort (`SAME_RESORT` in `group_stats.py`); that changes no group and no figure of a run.
+
+**Two p values.** The usual one treats every run as a separate observation. The runs of a resort are alike, so it is far too small: it calls about 7 of 10 comparisons on this page different, the other one 1 of 100. The other one asks how often a difference at least as large comes about when whole groups get the labels "one resort" and "several resorts" at random. Labels are exchanged only within classes of size (limits at 30, 75, 150 and 250 rated runs), because larger resorts are steeper and groups with several resorts are larger. The verdict goes by this second one.
+
+**What a verdict can say.** "Different", or "No clear difference". The second does not mean that the sets are the same: few groups have several resorts, so a small difference can't be told from chance. Variables that describe the group itself get no verdict, and those that compare a run with its group only get one for a single rating.
+
+**The test runs are included** once the final test of the candidates is finished; before that, with `--quick`, and when the dataset is not the one that was tested, the page uses development runs only and says why. So if the page leads to another way of comparing runs with their group, the two test sets can't confirm that it is better.
+
+Flags: `--data-dir`, `--force`, `--report` (prints the table at the top, writes nothing), `--quick` (the results of the smoke test in `model/quick/`). It takes about 20 s.
+
+## Step 8: the ratings in the database (`load_ratings.py`)
 Copies the predictions of the recommended candidate for every run and run area from `predictions_all_runs.csv` into the local PostGIS database (see `osm_data/README.md`). It fits and scores nothing and changes no file.
 
 ```bash
@@ -377,18 +402,18 @@ For run areas join `ski.run_areas`. `ski.runs` has a column `difficulty` too: th
 
 Flags: `--data-dir`, `--dbname` (default `skiing`), `--force`, `--report` (says what is loaded, writes nothing).
 
-## Step 8: how it was made (`process_pages.py`)
+## Step 9: how it was made (`process_pages.py`)
 Writes `difficulty_model_process.html`, which documents how the data and the results were made, one page per step. It reads what the other scripts recorded and changes nothing, so it can be run at any time.
 
 ```bash
 python difficulty_model/process_pages.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 ```
 
-There are twenty-six pages:
+There are twenty-seven pages:
 
 - an overview and the steps of the OSM pipeline, from the download of the map to the database;
 - steps 1 to 3 above: the dataset with a definition of every predictor, its cleaning, the test runs, the choice of the predictors, their preparation, the models, the training, the candidates, and the correction of their probabilities;
-- the results: the test, the further analyses, the 3D map, the agreement with the official rating with an example to count along, and the ratings in the database;
+- the results: the test, the further analyses, the 3D map, the agreement with the official rating with an example to count along, the comparison of groups with one and with several resorts, and the ratings in the database;
 - about everything: what the numbers do not show, where all of it comes from (state of the map, every setting, seeds, hashes, versions, run times, and all commands in order), and what each measure means and how it is worked out.
 
 The pages on the test, the further analyses and the agreement say how far the final test is. Until it is finished for the present candidates they explain the method and show no result.

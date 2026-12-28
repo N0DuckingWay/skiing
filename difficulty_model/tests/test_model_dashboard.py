@@ -185,10 +185,19 @@ def test_the_quick_page_has_no_gaps(quick_model_dir):
 def test_every_table_can_say_that_it_is_wider_than_its_box(art):
     """The script of the page shows the hint, and a shade at the edge, while columns are out of sight."""
     data = section(art, "data")
-    html = visible(md.render([data], md.page_meta(art)))
+    whole = md.render([data], md.page_meta(art))
+    html = visible(whole)
     assert len(data["tables"]) == html.count('<div class="frame"><div class="scroll">')
     assert len(re.findall(r'<p class="small wider" hidden>[^<]*sideways[^<]*</p>', html)) == len(data["tables"])
-    assert "scrollWidth" in md.PAGE and ".frame.more::after" in md.PAGE
+    assert "scrollWidth" in md.TABLE_JS and md.TABLE_JS in whole and ".frame.more::after" in md.TABLE_CSS and md.TABLE_CSS in whole
+
+
+def test_a_link_in_a_table_stays_on_the_page_when_it_leads_there():
+    table = md.make_table("T", "h", [("A", "a", "text")], [{"a": {"text": "here", "sort": "x", "href": "#v=lit"}},
+                                                           {"a": {"text": "away", "sort": "y", "href": "errors.html"}}])
+    html = md.Environment(autoescape=True).from_string(md.TABLE_MACROS + "{{ table_of(table) }}").render(table=table)
+    assert '<a href="#v=lit">here</a>' in html
+    assert re.search(r'<a href="errors.html"\s+target="_blank" rel="noopener">away</a>', html)
 
 
 def test_every_section_folds_and_starts_open(art):
@@ -304,7 +313,7 @@ def test_all_pages_share_one_look(quick_model_dir):
 
 def test_the_shared_style_is_ready_for_any_page(quick_model_dir):
     """The other pages use it without render, and with a list of their own beside the top bar."""
-    assert not re.search(r"{{|{%|}}|%}", md.PAGE_CSS + md.THEME_JS)
+    assert not re.search(r"{{|{%|}}|%}", md.PAGE_CSS + md.TABLE_CSS + md.THEME_JS + md.TABLE_JS)
     assert set(re.findall(r"\bnav\b[.\w]*", md.PAGE_CSS)) == {"nav.pages"}
     [style] = re.findall(r"<style>(.*?)</style>", page(quick_model_dir), re.S)
     assert set(re.findall(r"\bnav\b[.\w]*", style)) == {"nav.pages", "nav.sections"}      # none of these rules is for every nav
@@ -313,8 +322,8 @@ def test_the_shared_style_is_ready_for_any_page(quick_model_dir):
     assert all(f".chip.{name} {{" in md.PAGE_CSS for name in MODELS)
 
 
-@pytest.mark.parametrize("current", ["dashboard", "resorts", "process"])
-def test_top_bar_links_the_three_pages(current):
+@pytest.mark.parametrize("current", ["dashboard", "resorts", "process", "groups"])
+def test_top_bar_links_all_pages(current):
     bar = md.top_bar(current)
     assert re.findall(r'href="([^"]+)"', bar) == [file for file, _ in md.PAGES.values()]
     assert bar.count('aria-current="page"') == 1 and bar.count('id="theme"') == 1
@@ -421,7 +430,7 @@ def test_links_between_the_pages_lead_somewhere(quick_model_dir):
     files = {file for file, _ in md.PAGES.values()}
     steps = {step.key for step in process_text.STEPS}
     assert set(md.PROCESS_LINKS) <= set(md.SECTION_TITLES) and set(md.PROCESS_LINKS.values()) <= steps
-    for name in ("difficulty_model_dashboard.html", "difficulty_model_process.html"):
+    for name in (md.PAGES["dashboard"][0], md.PAGES["process"][0], md.PAGES["groups"][0]):
         html = visible((quick_model_dir / "model" / "quick" / name).read_text(encoding="utf-8"))
         for file, target in re.findall(r'href="(difficulty_model_\w+\.html)(#[^"]*)?"', html):
             assert file in files or file.startswith("difficulty_model_errors")
