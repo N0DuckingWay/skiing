@@ -10,3 +10,6 @@ __pycache__/
 
 # Credentials: never commit them
 proxyinfo.txt
+
+# Key that decrypts ROADMAP.md (git-crypt): never commit it
+git-crypt.key

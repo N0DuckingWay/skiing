@@ -1,0 +1,2 @@
+# Encrypted in git, plain text in a checkout that has the key (see "Encrypted roadmap" in CLAUDE.md)
+ROADMAP.md filter=git-crypt diff=git-crypt
