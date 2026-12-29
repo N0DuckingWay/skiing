@@ -338,6 +338,8 @@ Puts the saved results on one page, `difficulty_model_dashboard.html`. It fits a
 python difficulty_model/model_dashboard.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
 ```
 
+To open the built page in the browser (macOS), run `scripts/open_dashboard.sh`. It takes the data folder of the main checkout unless you give it another one as its argument, and it does not build the page.
+
 The page is a single file that opens in any browser without a network, in a light or a dark theme (the button is in the bar at the top). The bar also links three more pages: "3D resorts", written by `resort_viewer.py` (step 5), "How it was made", written by `process_pages.py` (step 9), and "Resort groups", written by `group_page.py` (step 7). The line under the title says which models the page is about and how far the final test is. "How this was made" beside the title of a section opens the page of step 9 on that subject. All these links work as long as the pages stay in one folder. Click a column heading to sort a table. A table that is wider than its box says so and scrolls sideways. Each section can be collapsed with the button beside its heading; the list at the side marks the section in view, and picking one there opens it again. Where results exist for both sets of test runs, a switch at the top of the section shows one or the other. Where there is a set of figures per candidate, metric or predictor, buttons or a list let you pick one.
 
 | Section | What it shows |
