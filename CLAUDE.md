@@ -76,6 +76,7 @@ difficulty_model/              run difficulty model (roadmap stage 2)
   tests/                       pytest suite (model_config, sample_features, run_groups, build_dataset, clean_dataset, model_metrics, ordinal_models, variable_analysis, train_models, evaluate_models, model_dashboard, resort_shapes, resort_viewer, resort_page, what_if, group_stats, group_page, load_ratings, process_pages); conftest.py holds the made-up dataset (an eighth of its runs are areas; `areas=False` leaves them out), predictor lists and candidates the tests share, `small_models` (three fitted candidates that use block G), and `quick_model_dir`, a data folder on which train_models.py, evaluate_models.py, model_dashboard.py, group_page.py and process_pages.py have run once with --quick
 docs/superpowers/plans/        six plans: the difficulty model, the steepness of run areas, run areas as training data, the ratings in the database, the field "Rate as if at" of the 3D page, and the tab Resort groups (all built; records only: the code and CLAUDE.md are what holds)
 scripts/check_claude_md.sh     Stop-hook helper (CLAUDE.md freshness reminder)
+scripts/open_dashboard.sh      opens the built model dashboard in the browser (macOS; main checkout's data unless given a data folder; builds nothing)
 .github/workflows/             ci.yml, claude.yml, claude-code-review.yml
 .claude/settings.json          project hooks (Stop hook for CLAUDE.md freshness)
 .claude/settings.local.json    local permissions (not shared)
