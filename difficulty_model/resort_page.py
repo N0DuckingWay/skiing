@@ -383,9 +383,8 @@ function linksOf(run) {                         // own: its page, its history an
 function kindText(run, kinds, drops) {          // what the prediction for a run is worth, or why it has none
   const { text } = kinds[run.kind];
   if (run.kind === "dropped") return `${text} ${drops[run.drop]}.`;
-  if (run.here) return "Rated by the finished model, here and there, so that the two can be compared. "
-    + (run.kind === "dev_unseen" ? "It was trained on this run, so the rating here can differ from the one shown while the field "
-      + "is empty: that one is by a copy of the model that never saw this resort." : "It was not trained on this run.");
+  if (run.here) return "Rated by the finished model, as while the field is empty. "
+    + (run.kind === "dev" ? "It was trained on this run." : "It was not trained on this run.");
   if (!EXTRAPOLATED.includes(run.kind)) return text;
   return `${text} ${run.seen ? "The model trained on other runs of this resort." : "The model never saw this resort."}`;
 }
@@ -452,8 +451,8 @@ function trustText(trust, m, run, there = null) {
   const { n, same } = bands.filter(band => band.from <= sure).pop() || bands[0];
   if (!n) return "";
   const share = n < FEW_FOR_SHARE ? `${same}` : `${Math.round(100 * same / n)}%`;
-  return `On development runs mapped ${run.area ? "only as areas" : "as lines"}, predictions this sure matched the official `
-    + `rating in ${share} of ${howMany(n)}.`;
+  return `At resorts a model had not learned from, predictions this sure matched the official rating in ${share} of `
+    + `${howMany(n)} mapped ${run.area ? "only as areas" : "as lines"}.`;
 }
 
 const TINY_THERE = "No comparison with other runs: too few runs there.";
@@ -1049,8 +1048,7 @@ const tooFew = other => rules.groups[other.group].n + 1 < rules.min_runs;       
 
 function placeText(other) {                     // what it means that the runs are rated as if at another resort
   const { n } = rules.groups[other.group], start = `Every run with a prediction is rated as if it lay at ${other.label}`;
-  const end = "Both ratings, there and here, are by the finished model, so the rating here can differ from the one shown while "
-    + "the field is empty. Clear the field to go back.";
+  const end = "The same finished model rates them as while the field is empty. Clear the field to go back.";
   if (other.group === view.entry.group) return `${start}. The models compare the runs of both resorts with the same runs, so `
     + `none is rated differently there than here. ${end}`;
   return `${start} (${other.others.length ? "with its neighbours: " : ""}${howMany(n)} and run areas). Only what it is compared `
@@ -1207,6 +1205,7 @@ function fillTiles() {                          // of the chosen model and one k
     const { n } = counts(view.all, m, which);
     return option(which, `${name}: ${thousands(n)}`, !n); }));
   byId("evidence").value = evidence;
+  byId("learned-note").hidden = !["dev", "dev_area"].includes(evidence);
   byId("tiles-title").textContent = `${INDEX.models[m].title}` + (placeOf()
     ? `: the runs of ${view.entry.label} as if at ${placeName()}. Counted: ` : ` at ${view.entry.label}, counted here: `)
     + `${names[evidence].toLowerCase()}.`;
@@ -1681,6 +1680,8 @@ footer { margin-top: 28px; padding-top: 12px; border-top: 1px solid var(--grid);
 <div class="field"><label for="evidence">Counted here</label><select id="evidence" autocomplete="off"></select></div>
 <p id="tiles-title" class="small"></p>
 <div id="tiles"></div>
+<p id="learned-note" class="small">The model learned the ratings of these runs, so these shares are higher than at a resort
+ it never saw. Only the final test shows how accurate it is.</p>
 <p id="judgement"></p>
 <details><summary id="cross-title">Every official rating against every rating by the model</summary>
 <div class="scroll"><table id="cross"></table></div></details>

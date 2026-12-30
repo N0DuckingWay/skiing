@@ -278,6 +278,8 @@ PROJ_NETWORK=ON python difficulty_model/resort_viewer.py --data-dir "/Users/zdho
 | `resorts/<key>.js` | One resort: its ground, runs, run areas and lifts |
 | `resorts/manifest.json` | What it was built from, counts, times |
 
+**Every rating on the page is by the finished model**, so a run has the same rating with the field "Rate as if at" empty or filled with its own resort. The finished models were trained on the development runs, so these agree with their official rating more often than a run at a new resort would (run lines, candidate 3: 72.8% instead of 66.5%). The page says so under its shares and in the panel of such a run; only the test runs show how accurate a model is. How sure a prediction is and how often such predictions were right is still counted from predictions by models that had not learned from the run. The dashboard and the database rate development runs that way too, so their rating of a development run can differ from the page's.
+
 The folder `resorts/` must stay beside the page, or the page has nothing to show. The links from and to the other three pages work as long as all four stay in one folder.
 
 **Test runs stay hidden until the final test.** Until the final test of the present candidates is finished, neither the page nor its files hold the rating of a test run or a prediction for it. A dropped run whose group holds such test runs, lines or areas, shows no rating either, because it may be one of them mapped a second time; its panel says so. This is stricter than the review files of step 2, which still say of a dropped run that it is rated freeride.
@@ -287,7 +289,7 @@ The script stops and leaves the old files as they are, among others:
 - when the map or the heights changed since step 1: run the steps again from step 1 first;
 - when step 1 ran again and step 2 did not, so that the runs are those of an older dataset: run `clean_dataset.py` first;
 - when a run line or a run area got lost: as many must be read as `difficulty_dataset.json` counts;
-- when the results of the final test are not complete (`metrics.json`, `predictions_all_runs.csv` and `test_predictions.csv`), or the shares counted on the page, for lines and for areas, are not those of the same runs in the stored predictions;
+- when the results of the final test are not complete (`metrics.json`, `predictions_all_runs.csv` and `test_predictions.csv`), or the shares counted on the page, for lines and for areas, are not those of the finished model (development runs) or of the stored test predictions (test runs);
 - when a finished model gives a run another prediction than `predictions_all_runs.csv` has;
 - when fewer than half of the points of a resort's runs have known ground below them. Then the heights could not be read, most likely because `cdn.proj.org` was out of reach.
 
@@ -327,7 +329,7 @@ In the view:
 - "Resort" means its group, as in the models: the resort and its neighbours. For two resorts of one group no run is rated differently there than here, and the page says so. A resort whose runs were all left out of the modeling can't be chosen.
 - A run keeps its height above the lowest point of its own group, not its height above sea level.
 - Everything else stays as it is: slope, length, surroundings and tags of the run.
-- The colours, the counts, the list and the filter then compare the rating there with the rating here, both by the same finished model. For a development run the rating here can differ from the one the page shows while the field is empty, which comes from a copy of the model that never saw its group. That is so for 12% of these runs with candidate 3, 7% with candidate 2 and 1% with candidate 1.
+- The colours, the counts, the list and the filter then compare the rating there with the rating here, both by the same finished model. It is the same rating as the one the page shows while the field is empty.
 - Runs of every kind are rated there: development, test, unrated and freeride. Runs that were dropped have no prediction from any model, so they stay as they are.
 - It does not show how strict the other resort is with its ratings, because the models don't know that. Nor does it show how often the models are right there, because nobody rated these runs there.
 

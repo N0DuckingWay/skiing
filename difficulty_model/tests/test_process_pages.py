@@ -1424,7 +1424,7 @@ def test_the_pages_say_that_run_areas_are_rated_too():
 def test_the_viewer_page_says_what_is_counted_and_what_the_shares_are_compared_with():
     words = words_of(pp.step_html(STEP["viewer"], {"model/resorts/manifest.json": SHOWN}))
     assert "model/test_predictions.csv" in dict(STEP["viewer"].reads)
-    assert "Run lines shown" in words and "of the same runs in the results of the training and of the test" in words
+    assert "Run lines shown" in words and "that the finished candidates give the development runs and that the test stored" in words
     assert "also when these are all run areas" in words
     assert "still say of a dropped run that it is freeride" in words           # and the page of the cleaning agrees
     assert "Only that a dropped run is freeride is still said" in words_of(pp.step_html(STEP["cleaning"], {}))
@@ -1465,8 +1465,8 @@ def test_match_page_without_results_still_defines_the_shares():
 
 SHOWN = {"quick": False, "data_rules_hash": "older", "entries": 812, "runs": 30_716, "runs_nearby": 1234, "areas_shown": 321,
          "areas_far": 17, "lines_without_heights": 3, "bytes": 96_000_000, "coarse_ground": {"Big Resort, UT": 37.5},
-         "runs_by_kind": {"dev_unseen": 18_745, "test_out": 5502, "dropped": 300, "brand_new": 2},
-         "areas_by_kind": {"dev_unseen": 199, "newer": 1}}
+         "runs_by_kind": {"dev": 18_745, "test_out": 5502, "dropped": 300, "brand_new": 2},
+         "areas_by_kind": {"dev": 199, "newer": 1}}
 
 
 def test_viewer_page_shows_the_kinds_of_run_and_what_was_left_out():
@@ -1479,7 +1479,7 @@ def test_viewer_page_shows_the_kinds_of_run_and_what_was_left_out():
     assert all(kinds[kind][0] == badge and (kind == "dropped" or kinds[kind][1] == words)
                for kind, (_, badge, words) in rs.KINDS.items())
     assert kinds["dropped"][1].endswith(".") and kinds["test_in"][-2:] == ["not recorded"] * 2
-    assert kinds["dev_unseen"][-2:] == ["18,745", "199"] and kinds["test_out"][-2:] == ["5,502", "not recorded"]    # lines, areas
+    assert kinds["dev"][-2:] == ["18,745", "199"] and kinds["test_out"][-2:] == ["5,502", "not recorded"]    # lines, areas
     assert kinds["brand_new"][-2:] == ["2", "0"] and kinds["newer"][-2:] == ["0", "1"]
     assert all(words in words_of(html) for words in rs.WARNINGS.values())
     assert ["Big Resort, UT", "37.5"] in rows

@@ -185,11 +185,11 @@ def test_kinds_of_runs():
     real, stand_ins = pd.Series(["", "", "out", "in", "", "", ""]), pd.Series(["", "out", "", "", "", "", ""])
     rest = ["unrated", "freeride", "dropped"]
     assert rs.run_kinds(df, real, quick=False, opened=True).tolist() == [
-        "dev_unseen", "dev_unseen", "test_out", "test_in", *rest]
+        "dev", "dev", "test_out", "test_in", *rest]
     assert rs.run_kinds(df, real, quick=False, opened=False).tolist() == [
-        "dev_unseen", "dev_unseen", "held_back", "held_back", *rest]
+        "dev", "dev", "held_back", "held_back", *rest]
     assert rs.run_kinds(df, stand_ins, quick=True, opened=True).tolist() == [
-        "dev_unseen", "pretend_test", "held_back", "held_back", *rest]
+        "dev", "pretend_test", "held_back", "held_back", *rest]
 
 
 @pytest.mark.parametrize("quick", [False, True])
@@ -203,13 +203,13 @@ def test_every_figure_is_in_the_dataset_and_every_code_has_a_text():
     assert set(rs.FIGURES) - {"dem_source"} <= set(make_model_frame().columns)      # the made-up frame has no dem_source
     assert all(len(v) == 3 and v[1] and v[2] for v in rs.KINDS.values()) and all(rs.WARNINGS.values())
     assert {kind for kind, (evidence, _, _) in rs.KINDS.items() if evidence} == {
-        "dev_unseen", "test_out", "test_in", "pretend_test"}
+        "dev", "test_out", "test_in", "pretend_test"}
     assert {column for column, (_, _, digits) in rs.FIGURES.items() if digits is None} == {"grooming_cat", "dem_source"}
 
 
 def test_a_run_that_is_held_back_gets_no_warning_about_its_rating():
     df = pd.DataFrame(1, index=[0, 1], columns=FLAGS)
-    held, shown = rs.run_warnings(df, nearby=pd.Series([True, True]), kind=pd.Series(["held_back", "dev_unseen"]))
+    held, shown = rs.run_warnings(df, nearby=pd.Series([True, True]), kind=pd.Series(["held_back", "dev"]))
     assert shown == list(rs.WARNINGS) and held == [code for code in rs.WARNINGS if code != "mixed_rating"]
 
 
@@ -223,7 +223,7 @@ def test_a_missing_flag_is_no_warning():
 def test_a_run_whose_heights_come_from_several_sources_is_said_to_have_steps():
     """Also one that is held back: it is about the heights and not about the rating."""
     df = pd.DataFrame([[0, 0, 1, 1, *[0] * 5], [0, 0, 0, 1, *[0] * 5], [0] * 9], columns=FLAGS)
-    got = rs.run_warnings(df, nearby=pd.Series([False] * 3), kind=pd.Series(["dev_unseen", "held_back", "dev_unseen"]))
+    got = rs.run_warnings(df, nearby=pd.Series([False] * 3), kind=pd.Series(["dev", "held_back", "dev"]))
     assert got.tolist() == [["coarse", "mixed_sources"], ["mixed_sources"], []]
     assert rs.WARNINGS["mixed_sources"] == ("Heights from more than one source: where they meet, the profile can step by several "
                                             "metres. Such a step is not real.")

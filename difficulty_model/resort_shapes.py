@@ -58,9 +58,9 @@ LABEL_DECIMALS = (2, 3, 4, 5)   # decimals of the coordinates that tell equal la
 COUNTRY_NAMES = {"US": "USA", "CA": "Canada"}   # country -> what stands for the region where no outline has the run
 
 KINDS = {   # kind of run -> (what a comparison with its rating is worth: "dev", "test" or "" = nothing; badge; sentence)
-    "dev_unseen": ("dev", "Resort not seen",
-                   "Predicted by a copy of this model that was trained without this resort and its neighbours. The model's "
-                   "inputs and settings were chosen using runs like this one, so results here are slightly optimistic."),
+    "dev": ("dev", "Used in training",
+            "The finished model was trained on this run and its rating, so it agrees with the official rating more often here "
+            "than at a resort it never saw."),
     "test_out": ("test", "Final test: resort not seen",
                  "Final test. The model never saw this resort, in training or while it was being designed."),
     "test_in": ("test", "Final test: run not seen, resort seen",
@@ -371,7 +371,7 @@ def run_kinds(df: pd.DataFrame, test_set: pd.Series, quick: bool, opened: bool) 
     scored, dev, show_test = df["status"] == "score_only", df["split"] == "dev", opened and not quick
     first_that_fits = {
         "dropped": df["status"] == "dropped", "freeride": scored & freeride, "unrated": scored,
-        "pretend_test": dev & (test_set != "") & quick, "dev_unseen": dev,
+        "pretend_test": dev & (test_set != "") & quick, "dev": dev,
         "test_out": (df["split"] == "test") & show_test, "test_in": (df["split"] == "test_in") & show_test}
     kinds = np.select(list(first_that_fits.values()), list(first_that_fits), default="held_back")
     return pd.Series(kinds, index=df.index)
