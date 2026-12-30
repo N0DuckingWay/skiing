@@ -263,6 +263,29 @@ def area_of(files):
     return area
 
 
+@pytest.mark.parametrize("state", ["closed", "open"])
+def test_the_ratings_of_the_page_are_also_listed_in_a_table(tmp_path, state):
+    """The dashboard reads this table, so it must say exactly what the page shows, and keep the test lock."""
+    data_dir = make_viewer_dir(tmp_path, state)
+    _, files, runs = built(data_dir)
+    stored = pd.read_csv(data_dir / "model" / "resorts" / rv.RATINGS_NAME, index_col="osm_key")
+    shown = runs | {area["k"]: area for file in files for area in file["areas"]}
+    rated = {key: run["c"] for key, run in shown.items() if run["c"] is not None}
+    assert list(stored.columns) == list(ev.CANDIDATES) and sorted(stored.index) == sorted(rated)
+    assert stored.to_dict("index") == {key: {name: mc.CLASS_NAMES[c] for name, c in zip(ev.CANDIDATES, classes)}
+                                       for key, classes in rated.items()}
+    assert ("w8" in stored.index) == (state == "open")                        # a test run, held back until the opening
+
+
+def test_a_missing_table_of_ratings_is_written_again(tmp_path):
+    data_dir = make_viewer_dir(tmp_path)
+    built(data_dir)
+    table = data_dir / "model" / "resorts" / rv.RATINGS_NAME
+    table.unlink()
+    built(data_dir)
+    assert table.exists()
+
+
 # ---------------------------------------------------------------- the test lock
 
 @pytest.mark.parametrize("state", ["closed", "crashed", "refrozen"])     # refrozen: the files of the earlier test are still there

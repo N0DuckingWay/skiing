@@ -33,6 +33,7 @@ Output (in <data-dir>/model/):
                               is usual for a class, how often predictions of some certainty are right
     resorts/as_if.js          the finished models and the terrain of every group (what_if.shared)
     resorts/<key>.js          one resort, called after its longest run
+    resorts/ratings.csv       osm_key and the class each candidate gives the run on the page, for the dashboard
     resorts/manifest.json     inputs, code hashes, counts, times; written last
     difficulty_model_resorts.html     the page; it needs the folder resorts/ beside it
 
@@ -106,6 +107,7 @@ FOLDER_NAME = "resorts"                         # folder of the data files; with
 INDEX_NAME = "index.js"                         # the file about all resorts
 AS_IF_NAME = "as_if.js"                         # what the page needs to rate runs as if at another resort (what_if.shared)
 MANIFEST_NAME = "manifest.json"                 # the record of the build
+RATINGS_NAME = "ratings.csv"                    # the class each run has on the page, for the dashboard (write_ratings)
 DATASET_NAME = "difficulty_dataset.csv"         # the dataset before the cleaning; only its size and time are looked at
 DATASET_RECORD = "difficulty_dataset.json"      # the record of build_dataset.py: its map and its number of runs
 ALL_RUNS_NAME = "predictions_all_runs.csv"      # the predictions evaluate_models.py stores for every run
@@ -253,7 +255,7 @@ def is_current(folder: Path, facts: dict) -> bool:
     """
     manifest = read_json(folder / MANIFEST_NAME) or {}
     return ({name: manifest.get(name) for name in facts} == facts
-            and all((folder / name).exists() for name in (INDEX_NAME, AS_IF_NAME))
+            and all((folder / name).exists() for name in (INDEX_NAME, AS_IF_NAME, RATINGS_NAME))
             and len(resort_files(folder)) == manifest["entries"])
 
 
@@ -1044,6 +1046,19 @@ def file_shapes(folder: Path) -> list[dict]:
     return rows
 
 
+def write_ratings(folder: Path, shapes: list[dict]) -> None:
+    """Write the class of every run that the page rates, so that another page can show the same one.
+
+    Args:
+        folder: Where to write RATINGS_NAME.
+        shapes: What file_shapes read back from the files of the page. Lifts, and runs without a prediction
+            (held-back and dropped ones), get no row, so the table tells no more than the page does.
+    """
+    rows = {shape["k"]: [mc.CLASS_NAMES[c] for c in shape["c"]] for shape in shapes if shape.get("c") is not None}
+    table = pd.DataFrame.from_dict(rows, orient="index", columns=list(ev.CANDIDATES))
+    table.rename_axis("osm_key").sort_index().to_csv(folder / RATINGS_NAME)
+
+
 def share_counts(runs: list[dict]) -> dict[str, dict[str, np.ndarray]]:
     """Count the runs by official and predicted class.
 
@@ -1422,6 +1437,7 @@ def main(argv: list[str] | None = None) -> None:
                 stored = stored_counts(development_table(df, shown), tested if opened or quick else None, own, stand_ins)
                 failures += share_problems(counts[mapped], stored, mapped)
         stop_on_failures(failures)
+        write_ratings(tmp, shapes)
         shutil.rmtree(target, ignore_errors=True)
         tmp.rename(target)
     finally:

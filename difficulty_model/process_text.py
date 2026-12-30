@@ -1238,6 +1238,7 @@ STEPS: tuple[Step, ...] = (
                 ("model/resorts/as_if.js", "the finished candidates and the terrain of every group, for the field \"Rate as if "
                  "at\""),
                 ("model/resorts/*.js", "a file per resort with its ground, runs, run areas and lifts"),
+                ("model/resorts/ratings.csv", "the class each candidate gives each run on the page, for the dashboard"),
                 ("model/resorts/manifest.json", "the record")),
         manifest="model/resorts/manifest.json",
         settings=(Setting("JOIN_REACH_M", "resort_shapes"), Setting("NAME_REACH_M", "resort_shapes"),
@@ -1345,7 +1346,9 @@ STEPS: tuple[Step, ...] = (
                ("model/*.json", "the records and lists of the training, for the dashboard"),
                ("model/*.csv", "the other tables of the training and the test, for the dashboard"),
                ("model/resorts/manifest.json", "the record of the 3D map, to see whether it shows the same models and their "
-                "test")),
+                "test"),
+               ("model/resorts/ratings.csv", "the class the 3D map shows, set beside the predicted one in the list of the "
+                "largest misses")),
         writes=(("model/difficulty_model_dashboard.html", "the dashboard: all results on one page"),),
         manifest="model/metrics.json", compared="model/metrics.json",
         checks=("The dashboard is not written when it would have more than {model_dashboard.MAX_PAGE_MB} MB, when a line of a "
@@ -2461,8 +2464,8 @@ CHECKED: dict[str, str] = {
     "train_models.py": "82d705f3b448680a85fab832b2247ed3",
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
     "evaluate_models.py": "f5a756bc172c676d5620fd89c65b1b93",
-    "model_dashboard.py": "bc0651a42a185e4949c2f86f8f5ee389",
-    "resort_viewer.py": "ee537bb8e6023a1234708d3968ca1af8",
+    "model_dashboard.py": "a9c2a6774a7373d96f9a74dc19286ead",
+    "resort_viewer.py": "c2d52991bb3bffe88bc170421ee31413",
     "resort_shapes.py": "4ad6a9d00ce1472a972c758d10704fbf",
     "resort_page.py": "66e370b98a7a271321b34131d610ce54",
     "what_if.py": "9ad2b6e2d560748d69031d00a8cd3ca8",

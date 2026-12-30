@@ -2497,6 +2497,51 @@ def test_largest_misses_link_to_the_map(art):
     assert "difficulty_model_errors.csv" in shown(art, "errors")
 
 
+def page_ratings(art, keys, classes):
+    """The artifacts with a 3D page of the frozen candidates that rates the runs `keys` as `classes`."""
+    name = md.recommended_model(art)
+    record = {"candidates_md5": art["candidates"]["candidates_md5"], "opened": True}
+    return art | {"viewer": record, "page_ratings": pd.DataFrame({"osm_key": keys, name: classes})}
+
+
+def test_largest_misses_show_the_rating_of_the_3d_page_beside_the_predicted_one(art):
+    stored = art["difficulty_model_errors"]
+    first, second = stored["osm_key"].iloc[0], stored["osm_key"].iloc[1]
+    misses = table(section(page_ratings(art, [second, first], ["expert", "easy"]), "errors"), "The 50 largest")
+    labels = [c["label"] for c in misses["columns"]]
+    assert labels[labels.index("Predicted class") + 1] == md.PAGE_RATING
+    assert texts(misses, md.PAGE_RATING) == ["easy", "expert"] + ["not on the 3D page"] * 48
+    assert texts(misses, "Predicted class") == stored["predicted"].head(50).tolist()      # the other rating is as it was
+    words = shown(page_ratings(art, [first], ["easy"]), "errors")
+    assert "the finished model, which the 3D page shows" in words and "not on the 3D page" in words
+
+
+@pytest.mark.parametrize("change", [{"viewer": None}, {"page_ratings": None},
+                                    {"viewer": {"candidates_md5": "of another training", "opened": True}}])
+def test_largest_misses_leave_the_3d_rating_out_when_the_3d_page_cannot_give_it(art, change):
+    key = art["difficulty_model_errors"]["osm_key"].iloc[0]
+    html_art = page_ratings(art, [key], ["easy"]) | change
+    misses = table(section(html_art, "errors"), "The 50 largest")
+    assert md.PAGE_RATING not in [c["label"] for c in misses["columns"]]
+    assert "resort_viewer.py" in shown(html_art, "errors")
+
+
+def test_the_table_of_3d_ratings_is_read_but_is_no_result(built):
+    data_dir, path = built
+    before, hashes = md.load_artifacts(path.parent), [stored_hash(path)]
+    assert before["page_ratings"] is None and md.PAGE_RATINGS == f"{resort_viewer.FOLDER_NAME}/{resort_viewer.RATINGS_NAME}"
+    table_path = path.parent / md.PAGE_RATINGS
+    table_path.parent.mkdir(exist_ok=True)
+    for classes in ("w1,easy,easy,easy", "w1,expert,expert,expert"):
+        table_path.write_text(f"osm_key,candidate_1,candidate_2,candidate_3\n{classes}\n")
+        build(data_dir)
+        hashes.append(stored_hash(path))
+    assert len(set(hashes)) == 3                                  # a new table builds the page again
+    after = md.load_artifacts(path.parent)
+    assert after["page_ratings"]["candidate_1"].tolist() == ["expert"]
+    assert (after["found"], after["signatures"]) == (before["found"], before["signatures"])
+
+
 def test_bias_of_resorts_is_the_rating_less_the_score(art):
     errors, name = section(art, "errors"), md.model_name(art, f"candidate_{art['candidates']['recommended']}")
     stored = art["metrics"]["group_bias"][f"candidate_{art['candidates']['recommended']}"]
