@@ -8,6 +8,7 @@ import json
 import sys
 from pathlib import Path
 
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
@@ -17,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "osm_data"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "osm_data" / "tests"))
 
+import build_dataset  # noqa: E402
 import db_fixtures as dbf  # noqa: E402
 import evaluate_models as ev  # noqa: E402
 import feature_ids  # noqa: E402
@@ -24,6 +26,7 @@ import load_database as ld  # noqa: E402
 import load_ratings as lr  # noqa: E402
 import model_config as mc  # noqa: E402
 import model_metrics as mm  # noqa: E402
+import train_models as tm  # noqa: E402
 from elevation import file_signature  # noqa: E402
 
 # Eight runs of the map: six lines (w1 .. w6) and two areas (w7, r8). w6 is dropped.
@@ -31,6 +34,18 @@ KEYS = [f"w{i}" for i in range(1, 8)] + ["r8"]
 MERGED = [None, "w2;w20;w21", *[None] * 5, "r8;w80"]        # w2 and r8 were joined from pieces
 SPLITS = ["dev", "test", "test_in", None, "dev", None, "test", "test_in"]
 Y = [0, 1, 2, None, 3, None, 3, 1]
+
+
+class SaysModel:
+    """A stand-in for a finished candidate: each run gets the class that its column "says" names."""
+
+    classes_ = np.arange(4)
+
+    def predict_proba(self, runs: pd.DataFrame) -> np.ndarray:
+        """0.7 for the class named in "says", 0.1 for each other one."""
+        proba = np.full((len(runs), 4), 0.1)
+        proba[np.arange(len(runs)), runs["says"].to_numpy(int)] = 0.7
+        return proba
 
 
 def make_results(data: Path, md5: str = "aaa", shift: int = 0) -> Path:
@@ -50,8 +65,15 @@ def make_results(data: Path, md5: str = "aaa", shift: int = 0) -> Path:
     status[5] = "dropped"
     runs = pd.DataFrame({"osm_key": KEYS, "status": status, "split": SPLITS, "y": Y, "is_area": [0] * 6 + [1, 1],
                          "merged_ids": MERGED})
-    runs.to_csv(folder / lr.DATA_NAME, index=False)
     kept = runs[runs["status"] != "dropped"]
+    runs["says"] = 0
+    runs.loc[kept.index, "says"] = (np.arange(len(kept)) + 3 + shift + (kept["split"] == "dev").to_numpy()) % 4
+    runs.to_csv(folder / lr.DATA_NAME, index=False)
+    (folder / "models").mkdir(exist_ok=True)
+    model = folder / tm.model_file("candidate_3")
+    joblib.dump({"model": SaysModel(), "temperature": None}, model)
+    (folder / "development.json").write_text(json.dumps(
+        {"candidates_md5": md5, "model_md5": build_dataset.code_md5(model)}))
     table = kept[["osm_key"]].assign(feature_id=None, status=kept["status"], split=kept["split"],
                                      prediction_type=np.where(kept["split"] == "dev", "oof", "final"))
     for number in (1, 2, 3):
@@ -198,6 +220,50 @@ def test_predictions_that_are_not_those_of_the_test_stop_it(data):
             lr.check_results(wrong, oof, runs, metrics, "candidate_2")
 
 
+def test_development_runs_get_the_rating_of_the_finished_model(data):
+    folder = mc.model_dir(data)
+    predictions, _, runs = tables(folder)
+    frozen = json.loads((folder / "candidates.json").read_text())
+    before = predictions.copy()
+    saved = lr.load_finished_model(folder, frozen, "candidate_3")
+    got = lr.with_finished_model(predictions, runs, saved, "candidate_3")
+    pd.testing.assert_frame_equal(predictions, before)                          # the file's table is left as it is
+    dev = got["split"] == "dev"
+    assert got.loc[dev, "osm_key"].tolist() == ["w1", "w5"]
+    assert got.loc[dev, "candidate_3_class"].tolist() == [0, 0]                 # out of fold they were 3 and 3
+    assert got.loc[dev, [f"candidate_3_p{k}" for k in range(4)]].to_numpy().tolist() == [[0.7, 0.1, 0.1, 0.1]] * 2
+    assert got.loc[dev, "candidate_3_score"].tolist() == pytest.approx([0.1 + 0.2 + 0.3] * 2)
+    assert set(got["prediction_type"]) == {"final"}
+    others = [column for column in got if not column.startswith("candidate_3_") and column != "prediction_type"]
+    pd.testing.assert_frame_equal(got[others], before[others])
+    pd.testing.assert_frame_equal(got[~dev].drop(columns="prediction_type"), before[~dev].drop(columns="prediction_type"),
+                                  check_dtype=False)
+
+
+def test_a_model_that_is_not_the_tested_one_stops_it(data):
+    folder = mc.model_dir(data)
+    predictions, _, runs = tables(folder)
+    frozen = json.loads((folder / "candidates.json").read_text())
+    saved = lr.load_finished_model(folder, frozen, "candidate_3")
+    other = runs.assign(says=(runs["says"] + 1) % 4)        # now the test runs get other ratings than the stored ones
+    with pytest.raises(SystemExit, match="not the model that was tested"):
+        lr.with_finished_model(predictions, other, saved, "candidate_3")
+
+
+def test_a_model_file_of_another_training_is_not_opened(data):
+    folder = mc.model_dir(data)
+    frozen = json.loads((folder / "candidates.json").read_text())
+    for name, change in (("development.json", {"model_md5": {}}), ("development.json", {"candidates_md5": "bbb"})):
+        before = (folder / name).read_text()
+        edit(folder / name, **change)
+        with pytest.raises(SystemExit, match="not that of this training"):
+            lr.load_finished_model(folder, frozen, "candidate_3")
+        (folder / name).write_text(before)
+    (folder / tm.model_file("candidate_3")).unlink()
+    with pytest.raises(SystemExit, match="candidate_3.joblib"):
+        lr.read_results(folder)
+
+
 # ---------------------------------------------------------------- with a database
 
 def load_map(data: Path, dbname: str, monkeypatch) -> None:
@@ -227,7 +293,7 @@ def test_whole_load(data, monkeypatch, capsys, caplog):
         rows = dbf.query(name, CURRENT)
         assert [row[0] for row in rows] == ["r8", "w1", "w2", "w3", "w4", "w5", "w7"]      # w6 was dropped
         assert rows[0] == ["r8", "run_area", "Run r8", "intermediate", "intermediate", "final"]
-        assert rows[1] == ["w1", "run", "Run w1", "easy", "expert", "oof"] and rows[4][3] == ""
+        assert rows[1] == ["w1", "run", "Run w1", "easy", "easy", "final"] and rows[4][3] == ""
         assert dbf.query(name, "SELECT candidate, family FROM ratings.models") == [["3", "F3"]]
         assert dbf.query(name, "SELECT count(*) FROM ski.run_areas JOIN ratings.current_ratings USING (feature_id)") == [["2"]]
 
@@ -243,7 +309,7 @@ def test_whole_load(data, monkeypatch, capsys, caplog):
 
         make_results(data, md5="bbb", shift=1)                      # another training: its ratings count now
         run(data, name)
-        assert {row[0]: row[4] for row in dbf.query(name, CURRENT)}["w1"] == "easy"
+        assert {row[0]: row[4] for row in dbf.query(name, CURRENT)}["w1"] == "intermediate"
         assert dbf.query(name, "SELECT candidates_md5, count(*) FROM ratings.run_ratings GROUP BY 1 ORDER BY 1") == [
             ["aaa", "7"], ["bbb", "7"]]
 

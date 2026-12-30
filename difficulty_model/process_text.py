@@ -1432,12 +1432,14 @@ STEPS: tuple[Step, ...] = (
         )),
     Step(
         key="ratings", title="Put the ratings into the database", scripts=("load_ratings.py",),
-        what="Copies what the recommended candidate predicts for every run and run area into the database of the map, each under "
-             "the permanent id of its run. It works out nothing new.",
+        what="Puts what the recommended candidate predicts for every run and run area into the database of the map, each under "
+             "the permanent id of its run.",
         why="The predictions are in a file that names a run by its OSM object, which can change with the next map. In the "
             "database one question gives a run with its place, its heights and its rating, and the rating stays with its run when "
             "the map is updated.",
         reads=(("model/candidates.json", "which candidate is recommended, and whether its test is finished"),
+               ("model/development.json", "the fingerprint of the model file"),
+               ("model/models/*.joblib", "the recommended candidate, which rates the development runs"),
                ("model/metrics.json", "the results of the test, to make sure that the predictions are those that were tested"),
                ("model/predictions_all_runs.csv", "the predictions"),
                ("model/oof_predictions.csv", "the predictions for the development runs, as the training left them"),
@@ -1448,8 +1450,9 @@ STEPS: tuple[Step, ...] = (
         writes=(),
         checks=("The final test of the candidates must be finished, and all files must be about the same candidates and runs.",
                 "The counts of the final test are worked out again from the predictions and must be the same.",
-                "Every prediction for a development run must be the one that the training left: by a model that never saw the "
-                "group of the run.",
+                "Every stored prediction for a development run must be the one that the training left.",
+                "The model file must be the one of this training, and must give every other run its stored prediction: then it is the "
+                "model that was tested.",
                 "Every run must have a permanent id from the map that the ratings are about. It is looked up by all OSM objects that "
                 "the run is made of, so a rating cannot land on another run that begins with the same one.",
                 "Everything is written in a single step. If any of this fails, the ratings in the database stay as they were."),
@@ -1458,9 +1461,10 @@ STEPS: tuple[Step, ...] = (
              "probability of every class, and the official rating on the same scale, which is empty for a run without one. "
              "`ratings.current_ratings` shows this for all runs that are on the map today. `ratings.models` says how good the "
              "model was in its test."),
-            ("How a prediction was made", "The column `prediction_type` tells the two kinds apart. For a development run it is "
-             "`oof`: by a model that was fitted without the group of the run. For all others it is `final`: by the finished "
-             "model, which never saw them. So no run is rated by a model that learned from its own rating."),
+            ("How a prediction was made", "Every rating is by the finished model, so it is the same as on the 3D map. A development "
+             "run is one that the model learned from, its official rating included, so such runs agree with their official rating "
+             "more often than runs at a resort the model never saw. The column `split` tells which runs these are. How often the "
+             "model is right is what the test says, never a count over this table."),
             ("When the map is updated", "The ratings stay as they are and are found by the permanent id. A run that is no longer "
              "on the map is not shown, and a new one has no rating until a model rates it. A run that was redrawn keeps the "
              "rating it got for its old shape; the column `osm_snapshot` says of which moment the map was."),
@@ -2465,6 +2469,6 @@ CHECKED: dict[str, str] = {
     "model_config.py": "9dc7fe20fbe500f26959c2c7deb8cc34",
     "group_stats.py": "1ccad72d16cf997226dca4cf137a2ec4",
     "group_page.py": "c93b4b1426bb6c35b5cbeee10806608a",
-    "load_ratings.py": "3afed497febeee305eb70d3eb08dcd68",
+    "load_ratings.py": "6c2865d906dc78bd2ce08eb140750993",
     "process_pages.py": "125459416cb765045ba1219144e88971",
 }
