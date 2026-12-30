@@ -278,6 +278,8 @@ PROJ_NETWORK=ON python difficulty_model/resort_viewer.py --data-dir "/Users/zdho
 | `resorts/<key>.js` | One resort: its ground, runs, run areas and lifts |
 | `resorts/manifest.json` | What it was built from, counts, times |
 
+**Every rating on the page is by the finished model**, so a run has the same rating with the field "Rate as if at" empty or filled with its own resort. The finished models were trained on the development runs, so these agree with their official rating more often than a run at a new resort would (run lines, candidate 3: 72.8% instead of 66.5%). The page says so under its shares and in the panel of such a run; only the test runs show how accurate a model is. How sure a prediction is and how often such predictions were right is still counted from predictions by models that had not learned from the run. The database (step 8) holds the finished model's ratings too. The dashboard rates development runs by models that had not learned from them, so its rating of a development run can differ from the page's.
+
 The folder `resorts/` must stay beside the page, or the page has nothing to show. The links from and to the other three pages work as long as all four stay in one folder.
 
 **Test runs stay hidden until the final test.** Until the final test of the present candidates is finished, neither the page nor its files hold the rating of a test run or a prediction for it. A dropped run whose group holds such test runs, lines or areas, shows no rating either, because it may be one of them mapped a second time; its panel says so. This is stricter than the review files of step 2, which still say of a dropped run that it is rated freeride.
@@ -287,7 +289,7 @@ The script stops and leaves the old files as they are, among others:
 - when the map or the heights changed since step 1: run the steps again from step 1 first;
 - when step 1 ran again and step 2 did not, so that the runs are those of an older dataset: run `clean_dataset.py` first;
 - when a run line or a run area got lost: as many must be read as `difficulty_dataset.json` counts;
-- when the results of the final test are not complete (`metrics.json`, `predictions_all_runs.csv` and `test_predictions.csv`), or the shares counted on the page, for lines and for areas, are not those of the same runs in the stored predictions;
+- when the results of the final test are not complete (`metrics.json`, `predictions_all_runs.csv` and `test_predictions.csv`), or the shares counted on the page, for lines and for areas, are not those of the finished model (development runs) or of the stored test predictions (test runs);
 - when a finished model gives a run another prediction than `predictions_all_runs.csv` has;
 - when fewer than half of the points of a resort's runs have known ground below them. Then the heights could not be read, most likely because `cdn.proj.org` was out of reach.
 
@@ -327,7 +329,7 @@ In the view:
 - "Resort" means its group, as in the models: the resort and its neighbours. For two resorts of one group no run is rated differently there than here, and the page says so. A resort whose runs were all left out of the modeling can't be chosen.
 - A run keeps its height above the lowest point of its own group, not its height above sea level.
 - Everything else stays as it is: slope, length, surroundings and tags of the run.
-- The colours, the counts, the list and the filter then compare the rating there with the rating here, both by the same finished model. For a development run the rating here can differ from the one the page shows while the field is empty, which comes from a copy of the model that never saw its group. That is so for 12% of these runs with candidate 3, 7% with candidate 2 and 1% with candidate 1.
+- The colours, the counts, the list and the filter then compare the rating there with the rating here, both by the same finished model. It is the same rating as the one the page shows while the field is empty.
 - Runs of every kind are rated there: development, test, unrated and freeride. Runs that were dropped have no prediction from any model, so they stay as they are.
 - It does not show how strict the other resort is with its ratings, because the models don't know that. Nor does it show how often the models are right there, because nobody rated these runs there.
 
@@ -387,7 +389,7 @@ python difficulty_model/group_page.py --data-dir "/Users/zdhoffman/Coding Projec
 Flags: `--data-dir`, `--force`, `--report` (prints the table at the top, writes nothing), `--quick` (the results of the smoke test in `model/quick/`). It takes about 20 s.
 
 ## Step 8: the ratings in the database (`load_ratings.py`)
-Copies the predictions of the recommended candidate for every run and run area from `predictions_all_runs.csv` into the local PostGIS database (see `osm_data/README.md`). It fits and scores nothing and changes no file.
+Puts the rating of the recommended candidate for every run and run area into the local PostGIS database (see `osm_data/README.md`): the finished model's, as on the 3D page. It fits nothing and changes no file.
 
 ```bash
 python difficulty_model/load_ratings.py --data-dir "/Users/zdhoffman/Coding Projects/Skiing App/osm_data/data"
@@ -399,7 +401,7 @@ python difficulty_model/load_ratings.py --data-dir "/Users/zdhoffman/Coding Proj
 | `run_ratings` | One row per training and run: `model_class` (0 to 3) and `model_difficulty` (its name), `model_score` (the expected class, such as 1.7), `p_easy` to `p_expert`, the official rating on the same scale (`official_class`, `official_difficulty`; empty for unrated and freeride runs), `prediction_type` and `split`. |
 | `current_ratings` | A view of the training that was loaded last, for all runs that are on the map now, with their kind and name. Use this one. |
 
-`prediction_type` is `oof` for development runs, whose prediction is by a model that never saw their group, and `final` for all others, which the finished model rates. So no run is rated by a model that learned from its rating.
+**Every rating is by the finished model**, so the database gives a run the same rating as the 3D page. The model learned from the official ratings of the development runs (`split` = `dev`), so these agree with their official rating more often than a run at a new resort would: for accuracy quote `models`, which holds the test, never a count over `run_ratings`. `prediction_type` is `final` for every run; only ratings loaded by an earlier version of the script can hold `oof` (by a model that never saw the run's group).
 
 The runs that the model rates harder than their official rating, the largest differences first:
 
@@ -413,7 +415,7 @@ For run areas join `ski.run_areas`. `ski.runs` has a column `difficulty` too: th
 
 - **After a map update** the ratings stay with their runs, because they are stored by permanent id. A run that is gone is not in `current_ratings`; a new one has no rating until a model rates it; one that was redrawn keeps the rating of its old shape.
 - **Loading again:** the script does nothing when these ratings are the last ones loaded. Another training is added beside the older ones, and `current_ratings` then shows it. The ids come from the log of the load of the ratings' own map, so this also works when the database holds a newer map by now.
-- **It stops** and changes nothing when the final test is not finished, when the files are not all about the same candidates and runs, when the counts of the test or the predictions of the development runs come out different, or when a run has no permanent id because its map was never loaded with this version of `load_database.py`, or only with the pieces of runs joined in another way. Never rebuild the dataset to get past such a stop: that would need a new training.
+- **It stops** and changes nothing when the final test is not finished, when the files are not all about the same candidates and runs, when the counts of the test or the predictions of the development runs come out different, when the model file is not that of the training or does not give the other runs their stored predictions, or when a run has no permanent id because its map was never loaded with this version of `load_database.py`, or only with the pieces of runs joined in another way. Never rebuild the dataset to get past such a stop: that would need a new training.
 
 Flags: `--data-dir`, `--dbname` (default `skiing`), `--force`, `--report` (says what is loaded, writes nothing).
 

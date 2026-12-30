@@ -1224,9 +1224,9 @@ STEPS: tuple[Step, ...] = (
                ("model/candidates.json", "the frozen candidates, and how far their test is"),
                ("model/feature_spec.json", "the predictors each candidate uses"),
                ("model/development.json", "the fingerprints of the model files and of the out-of-fold predictions"),
-               ("model/oof_predictions.csv", "the predictions for the development runs"),
+               ("model/oof_predictions.csv", "the predictions for the development runs, to say how often one that sure is right"),
                ("model/predictions_all_runs.csv", "the predictions for all other runs"),
-               ("model/models/*.joblib", "the finished candidates, to rate runs as if they lay at another resort"),
+               ("model/models/*.joblib", "the finished candidates, whose ratings the page shows"),
                ("model/test_predictions.csv", "the predictions of the test, to check the shares of agreement"),
                ("model/metrics.json", "the record of the test: whether it was a test of these candidates"),
                ("out/ski_nature_merged.gpkg", "the outlines of the run areas, the lifts, and names of ski areas and peaks"),
@@ -1264,10 +1264,10 @@ STEPS: tuple[Step, ...] = (
                 "As many run lines and run areas must be read as the record of the dataset counts, so that none gets lost.",
                 "Every run line that has heights and every run area that is to be shown must be in exactly one file, with a line "
                 "that can be drawn.",
-                "The shares of agreement counted from the files must be those of the same runs in the results of the training "
-                "and of the test, for the lines and for the areas.",
-                "The finished candidates must give the runs that they rated the stored predictions once more. Otherwise a rating "
-                "at another resort would be compared with that of another model.",
+                "The shares of agreement counted from the files must be those that the finished candidates give the development "
+                "runs and that the test stored for the test runs, for the lines and for the areas.",
+                "The finished candidates must give the runs that they rated the stored predictions once more. Otherwise the page "
+                "would show the ratings of another model than the one that was tested.",
                 "In every resort at least a share of {resort_viewer.MIN_GROUND} of the points of its runs must have known "
                 "ground below them. Otherwise the elevation models could not be read properly.",
                 "No two resorts may have the same name on the page, and no file may have more than {resort_viewer.MAX_FILE_MB} "
@@ -1275,9 +1275,11 @@ STEPS: tuple[Step, ...] = (
                 "The new files are built in a folder of their own. If a check fails, the old ones stay as they are."),
         more=(
             ("Where everything comes from", "The ground is measured on the elevation models. The lines of the runs and lifts, "
-             "with their heights, are those of the elevation step. The predictions were stored before: for a development run "
-             "by a model that was trained without its group, for all others by the final model. This script fits no model. It "
-             "predicts for one purpose only, the field \"Rate as if at\"."),
+             "with their heights, are those of the elevation step. Every rating on the page is by the finished candidates, "
+             "so that a run has one rating at its own resort. They were trained on the development runs, so these agree with "
+             "their official rating more often than runs that are new to a model, and the page says so. How often a "
+             "prediction of some sureness is right is counted from the stored predictions of models that were trained "
+             "without the run's group. This script fits no model."),
             ("Rating runs as if they lay at another resort", "Some predictors compare a run with the runs around it, such as "
              "its rank by steepness. The field \"Rate as if at\" works these out anew, as if the run lay at the chosen resort: "
              "among the runs of that resort and its neighbours, with this one run added. Each run is moved alone. All other "
@@ -1285,9 +1287,8 @@ STEPS: tuple[Step, ...] = (
              "own group. When there are fewer than {model_config.MIN_GROUP_RUNS} runs to compare with, itself included, the "
              "candidates rate it without a comparison, as they do for a small resort."),
             ("What that rating is compared with", "With the rating at the run's own resort by the same finished candidate, so "
-             "that the two differ only because of the resort. For a development run that can be another class than the page "
-             "shows otherwise, because its usual prediction is by a model that was trained without its group. Nobody rated "
-             "these runs at the other resort, so the page shows no share of right ratings then. The candidates know the "
+             "that the two differ only because of the resort. It is the rating that the page shows while the field is "
+             "empty. Nobody rated these runs at the other resort, so the page shows no share of right ratings then. The candidates know the "
              "terrain of a resort and not how strict it is with its ratings, so the field says nothing about that."),
             ("What a resort is", "All runs of one group that carry the same resort name. A run without one joins the resort of "
              "the nearest named run of its group, if that is within {resort_shapes.JOIN_REACH_M} m, and says so. What is left "
@@ -1431,12 +1432,14 @@ STEPS: tuple[Step, ...] = (
         )),
     Step(
         key="ratings", title="Put the ratings into the database", scripts=("load_ratings.py",),
-        what="Copies what the recommended candidate predicts for every run and run area into the database of the map, each under "
-             "the permanent id of its run. It works out nothing new.",
+        what="Puts what the recommended candidate predicts for every run and run area into the database of the map, each under "
+             "the permanent id of its run.",
         why="The predictions are in a file that names a run by its OSM object, which can change with the next map. In the "
             "database one question gives a run with its place, its heights and its rating, and the rating stays with its run when "
             "the map is updated.",
         reads=(("model/candidates.json", "which candidate is recommended, and whether its test is finished"),
+               ("model/development.json", "the fingerprint of the model file"),
+               ("model/models/*.joblib", "the recommended candidate, which rates the development runs"),
                ("model/metrics.json", "the results of the test, to make sure that the predictions are those that were tested"),
                ("model/predictions_all_runs.csv", "the predictions"),
                ("model/oof_predictions.csv", "the predictions for the development runs, as the training left them"),
@@ -1447,8 +1450,9 @@ STEPS: tuple[Step, ...] = (
         writes=(),
         checks=("The final test of the candidates must be finished, and all files must be about the same candidates and runs.",
                 "The counts of the final test are worked out again from the predictions and must be the same.",
-                "Every prediction for a development run must be the one that the training left: by a model that never saw the "
-                "group of the run.",
+                "Every stored prediction for a development run must be the one that the training left.",
+                "The model file must be the one of this training, and must give every other run its stored prediction: then it is the "
+                "model that was tested.",
                 "Every run must have a permanent id from the map that the ratings are about. It is looked up by all OSM objects that "
                 "the run is made of, so a rating cannot land on another run that begins with the same one.",
                 "Everything is written in a single step. If any of this fails, the ratings in the database stay as they were."),
@@ -1457,9 +1461,10 @@ STEPS: tuple[Step, ...] = (
              "probability of every class, and the official rating on the same scale, which is empty for a run without one. "
              "`ratings.current_ratings` shows this for all runs that are on the map today. `ratings.models` says how good the "
              "model was in its test."),
-            ("How a prediction was made", "The column `prediction_type` tells the two kinds apart. For a development run it is "
-             "`oof`: by a model that was fitted without the group of the run. For all others it is `final`: by the finished "
-             "model, which never saw them. So no run is rated by a model that learned from its own rating."),
+            ("How a prediction was made", "Every rating is by the finished model, so it is the same as on the 3D map. A development "
+             "run is one that the model learned from, its official rating included, so such runs agree with their official rating "
+             "more often than runs at a resort the model never saw. The column `split` tells which runs these are. How often the "
+             "model is right is what the test says, never a count over this table."),
             ("When the map is updated", "The ratings stay as they are and are found by the permanent id. A run that is no longer "
              "on the map is not shown, and a new one has no rating until a model rates it. A run that was redrawn keeps the "
              "rating it got for its old shape; the column `osm_snapshot` says of which moment the map was."),
@@ -2457,13 +2462,13 @@ CHECKED: dict[str, str] = {
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
     "evaluate_models.py": "f5a756bc172c676d5620fd89c65b1b93",
     "model_dashboard.py": "bc0651a42a185e4949c2f86f8f5ee389",
-    "resort_viewer.py": "387a89568b59309c48c49e759ee630a0",
-    "resort_shapes.py": "817c85731763c39f3f28ef97fdd7066a",
-    "resort_page.py": "e7a25908c102a0ba0e5b2528989d4423",
+    "resort_viewer.py": "ee537bb8e6023a1234708d3968ca1af8",
+    "resort_shapes.py": "4ad6a9d00ce1472a972c758d10704fbf",
+    "resort_page.py": "66e370b98a7a271321b34131d610ce54",
     "what_if.py": "9ad2b6e2d560748d69031d00a8cd3ca8",
     "model_config.py": "9dc7fe20fbe500f26959c2c7deb8cc34",
     "group_stats.py": "1ccad72d16cf997226dca4cf137a2ec4",
     "group_page.py": "c93b4b1426bb6c35b5cbeee10806608a",
-    "load_ratings.py": "3afed497febeee305eb70d3eb08dcd68",
+    "load_ratings.py": "6c2865d906dc78bd2ce08eb140750993",
     "process_pages.py": "125459416cb765045ba1219144e88971",
 }

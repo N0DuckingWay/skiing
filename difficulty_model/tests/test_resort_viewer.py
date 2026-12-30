@@ -277,7 +277,7 @@ def test_before_the_opening_no_test_run_shows_a_rating_or_a_prediction(tmp_path,
     beta = next(p for p in (tmp_path / "model" / "resorts").glob("w*.js") if '"w8"' in p.read_text())
     assert "advanced" not in beta.read_text() and "intermediate" not in beta.read_text()     # w12 is the same run mapped twice
     assert runs["w12"]["drop"] == "R11" and runs["w12"]["y"] is None and "mixed_rating" not in runs["w12"]["w"]
-    assert runs["w1"]["kind"] == "dev_unseen" and runs["w1"]["y"] == 1 and len(runs["w1"]["c"]) == 3
+    assert runs["w1"]["kind"] == "dev" and runs["w1"]["y"] == 1 and len(runs["w1"]["c"]) == 3
     assert runs["w5"]["c"] is runs["w5"]["p"] is runs["w6"]["c"] is runs["w6"]["p"] is None
     assert {key for key, run in runs.items() if run["wi"]} == {"w1", "w2", "w3", "w10", "w11"} == {        # where there is no
         key for key, run in runs.items() if run["c"]}           # prediction there is nothing to work one out from either
@@ -511,7 +511,7 @@ def test_a_run_area_without_an_outline_stops_the_build(tmp_path):
 
 def known_class(df, *_):
     """run_kinds with a mistake: the runs of the test sets pass for development runs."""
-    return pd.Series(np.where(df["status"] == "model", "dev_unseen", "dropped"), index=df.index)
+    return pd.Series(np.where(df["status"] == "model", "dev", "dropped"), index=df.index)
 
 
 @pytest.mark.parametrize("module, name, mistake, words", [
@@ -679,7 +679,7 @@ def test_shares_that_differ_from_the_stored_ones_are_named():
     wrong = right | {"candidate_2": {"dev": [[3, 0, 0, 1], [0, 2, 0, 0], [0, 0, 1, 0], [0, 0, 0, 0]]}}
     assert rv.share_problems(right, right, "line") == []
     [problem] = rv.share_problems(wrong, right, "area")
-    assert "candidate_2" in problem and "oof_predictions.csv" in problem and "mapped as areas" in problem
+    assert "candidate_2" in problem and "the finished model" in problem and "mapped as areas" in problem
     nothing = {"candidate_1": {"test": [[0] * 4] * 4}}
     assert rv.share_problems(nothing, nothing, "line") == []                 # without runs the shares are NaN on both sides
 
@@ -798,10 +798,10 @@ def test_the_files_hold_what_the_schema_says(tmp_path):
             assert value is None, column
         else:
             assert value == (pytest.approx(row[column]) if isinstance(value, float) else row[column]), column
-    oof = pd.read_csv(data_dir / "model" / "oof_predictions.csv").set_index(["osm_key", "model"])
-    for m, thousandths in enumerate(runs["w1"]["p"], start=1):
-        stored = oof.loc[("w1", f"candidate_{m}"), ["p0", "p1", "p2", "p3"]].to_numpy(float)
-        assert np.array(thousandths) == pytest.approx(1000 * stored, abs=0.51)
+    own = pd.DataFrame([row])
+    for saved, thousandths in zip(trained(), runs["w1"]["p"], strict=True):
+        finished = wi.finished_probabilities(saved, own)[0]     # a development run too: the finished model rates it
+        assert np.array(thousandths) == pytest.approx(1000 * finished, abs=0.51)
     names = {entry["name"]: entry for entry in index["resorts"]}
     far = next(entry for entry in index["resorts"] if entry["runs"] == "w11")
     assert names["Alpha"]["others"] == [far["label"]] and names["Beta"]["others"] == []
@@ -825,9 +825,9 @@ def test_every_run_with_a_prediction_can_be_rated_at_another_resort(tmp_path):
     assert {key for key, run in runs.items() if run["wi"]} == set(runs) - {"w7", "w12"}         # all but the dropped ones
     inputs = dict(zip(table["osm_key"], wi.run_inputs(table, trained(), (table["status"] != "dropped").to_numpy())))
     assert all(run["wi"] == json.loads(json.dumps(inputs[key])) for key, run in runs.items() if run["wi"])
-    for key in ("w4", "w5", "w6", "w8", "w9", "w96"):           # these show the prediction of the finished models already
-        assert runs[key]["wi"]["here"]["c"] == runs[key]["c"] and runs[key]["wi"]["here"]["p"] == runs[key]["p"]
-    assert all(run["wi"]["here"]["p"] != run["p"] for run in runs.values() if run["kind"] == "dev_unseen")     # not those
+    rated = [run for run in runs.values() if run["wi"]]     # what is shown is what the field "Rate as if at" calls "here"
+    assert {run["kind"] for run in rated} >= {"dev", "test_out"}
+    assert all(run["wi"]["here"]["c"] == run["c"] and run["wi"]["here"]["p"] == run["p"] for run in rated)
     assert [own["movable"] for own in index["models"]] == [True] * 3
     assert [own["column"] for own in index["group_figures"]] == mc.BLOCKS["G"]
     assert {entry["group"] for entry in index["resorts"]} == {"g0", "g1", "g2"} == set(shared["groups"])
@@ -956,12 +956,14 @@ def test_counts_in_the_index_equal_the_stored_results(tmp_path, monkeypatch, sta
     oof = pd.read_csv(folder / "oof_predictions.csv")
     own = oof[oof["osm_key"].isin(lines) & ~oof["osm_key"].isin(STAND_INS if quick else [])]
     assert "w95" in set(oof["osm_key"])
+    table = mc.read_table(mc.model_dir(data_dir) / tm.DATA_NAME).set_index("osm_key")
     for m, name in enumerate(ev.CANDIDATES):
         rows = own[own["model"] == name]
-        predicted = rows[["p0", "p1", "p2", "p3"]].to_numpy()
-        assert sum(e["same"]["dev"][m] for e in index["resorts"]) == (predicted.argmax(axis=1) == rows["y"]).sum()
+        learned = wi.finished_probabilities(trained()[m], table.loc[rows["osm_key"]].reset_index())
+        assert sum(e["same"]["dev"][m] for e in index["resorts"]) == (learned.argmax(axis=1) == rows["y"].to_numpy()).sum()
         assert sum(band["n"] for band in index["trust"]["line"][m]) == len(rows) == sum(e["dev"] for e in index["resorts"])
-        assert sum(band["same"] for band in index["trust"]["line"][m]) == sum(e["same"]["dev"][m] for e in index["resorts"])
+        unseen = rows[["p0", "p1", "p2", "p3"]].to_numpy()     # how sure and how right is asked of runs not learned from
+        assert sum(band["same"] for band in index["trust"]["line"][m]) == (unseen.argmax(axis=1) == rows["y"]).sum()
         if state == "open":
             tested = pd.read_csv(folder / "test_predictions.csv")
             rows = tested[(tested["model"] == name) & tested["osm_key"].isin(lines)]
@@ -993,8 +995,8 @@ def test_the_readers_take_what_the_scripts_write(quick_model_dir):
     oof, all_runs, tested = (mc.read_table(folder / name) for name in names)
     assert set(oof["osm_key"]) | set(tested["osm_key"]) <= set(df["osm_key"])
     proba, failures = rv.run_predictions(df, oof, all_runs)
-    assert failures == [] and {"dev_unseen", "pretend_test", "unrated", "freeride", "held_back"} == set(df["kind"])
-    needed = df["kind"].isin(["dev_unseen", *rv.FINAL_KINDS]).to_numpy()
+    assert failures == [] and {"dev", "pretend_test", "unrated", "freeride", "held_back"} == set(df["kind"])
+    needed = df["kind"].isin(["dev", *rv.FINAL_KINDS]).to_numpy()
     assert np.isfinite(proba[:, needed]).all() and np.isnan(proba[:, ~needed]).all()
 
     models = rv.load_candidates(folder)
@@ -1009,7 +1011,7 @@ def test_the_readers_take_what_the_scripts_write(quick_model_dir):
         stored = rv.stored_counts(oof, tested, set(df.loc[own, "osm_key"]), set(df.loc[stand_ins, "osm_key"]))
         assert rv.share_problems(counts, stored, mapped) == []
         for name in ev.CANDIDATES:                                             # and nothing is compared with nothing
-            right = {"dev": (own & (df["kind"] == "dev_unseen")).sum(), "test": (own & stand_ins).sum()}
+            right = {"dev": (own & (df["kind"] == "dev")).sum(), "test": (own & stand_ins).sum()}
             assert {evidence: int(np.sum(table)) for evidence, table in stored[name].items()} == right and min(right.values()) > 0
 
 

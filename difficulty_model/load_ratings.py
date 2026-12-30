@@ -2,18 +2,24 @@
 
 evaluate_models.py leaves the prediction for every run and run area in a file. This script copies those of the
 recommended model into the local PostGIS database, so that one query gives a run together with the model's rating.
-It fits and scores nothing, and changes no file.
+It fits nothing and changes no file.
 
-Reads <data-dir>/model/{candidates.json, metrics.json, predictions_all_runs.csv, oof_predictions.csv,
-difficulty_model_data.csv, difficulty_dataset.json, difficulty_cleaning.json}. Writes the schema "ratings":
+A development run is rated by the finished model, as on the 3D resort page, not with its stored out-of-fold
+prediction. The finished model was fitted on these runs (split "dev"), so it agrees with their official rating more
+often than with that of a new run: for accuracy quote the test (ratings.models), never a count over the table. All
+other runs get the stored prediction, which the finished model must reproduce, or nothing is written.
+
+Reads <data-dir>/model/{candidates.json, development.json, metrics.json, predictions_all_runs.csv,
+oof_predictions.csv, difficulty_model_data.csv, difficulty_dataset.json, difficulty_cleaning.json} and the model
+file of the recommended candidate in models/. Writes the schema "ratings":
 
     ratings.models           one row per training: which of its candidates is the recommended one, how good that was in
                              the final test, when it was frozen, tested and loaded, and the moment of the map it rated.
     ratings.run_ratings      one row per training and run: the most probable class (model_class 0 to 3,
                              model_difficulty in words), the expected class (model_score), the four probabilities, the
-                             official rating on the same scale (empty for unrated and freeride runs), and how the
-                             prediction was made: "oof" by a model that never saw the run's group (development runs),
-                             "final" by the finished model (test runs, and runs without an official rating).
+                             official rating on the same scale (empty for unrated and freeride runs), the split, and
+                             how the prediction was made: always "final", by the finished model (ratings that an
+                             earlier version loaded can hold "oof", by a copy that never saw the run's group).
     ratings.current_ratings  a view: the ratings of the training that was loaded last, for all runs and run areas that
                              are on the map, with their kind and name.
 
@@ -47,14 +53,18 @@ import json
 import sys
 from pathlib import Path
 
+import joblib
 import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "osm_data"))
 
+import build_dataset  # noqa: E402
 import evaluate_models as ev  # noqa: E402
 import model_config as mc  # noqa: E402
 import model_metrics as mm  # noqa: E402
+import train_models as tm  # noqa: E402
+import what_if as wi  # noqa: E402
 from common import DEFAULT_DATA_DIR, log, read_json, setup_logging  # noqa: E402
 from elevation import file_signature  # noqa: E402
 from feature_ids import members_of, pg_array  # noqa: E402
@@ -66,6 +76,7 @@ DATA_NAME = "difficulty_model_data.csv"         # the runs these predictions are
 KINDS = ("run", "run_area")                     # kinds of permanent id that get a rating; position = is_area
 P_COLUMNS = tuple(f"p_{name}" for name in mc.CLASS_NAMES)       # the probabilities, by class
 SAME_PROBA = 1e-9                               # largest difference between a probability and its copy in another file
+SAME_MODEL_PROBA = 1e-6                         # and between a stored probability and what the finished model gives now
 
 RESTORE = ("The ratings are not loaded. Restore the files as they were at the final test. Don't build the dataset again for "
            "this: that would need a new training.")
@@ -136,6 +147,8 @@ def read_results(folder: Path) -> tuple[dict, dict, str]:
     frozen = read_json(folder / "candidates.json")
     if not ev.was_scored(frozen):
         sys.exit("The final test of the candidates in candidates.json is not finished, so they have no ratings to load.")
+    model = tm.model_file(f"candidate_{frozen['recommended']}")
+    missing += [name for name in ("development.json", model) if not (folder / name).exists()]
     if missing:
         sys.exit(f"{folder} has no {', '.join(missing)}. {RESTORE}")
     metrics = read_json(folder / "metrics.json")
@@ -182,6 +195,61 @@ def check_results(predictions: pd.DataFrame, oof: pd.DataFrame, runs: pd.DataFra
     if ((predictions["prediction_type"] == "oof").to_numpy() != dev).any() or not np.isclose(
             proba[dev].to_numpy(), trained.to_numpy(), rtol=0, atol=SAME_PROBA).all():
         sys.exit(f"{ALL_RUNS_NAME} does not give the development runs the predictions of {OOF_NAME}.")
+
+
+def load_finished_model(folder: Path, frozen: dict, name: str) -> dict:
+    """Load the finished model of a candidate, after making sure that the file is that of the frozen training.
+
+    Args:
+        folder: The model folder.
+        frozen: The content of candidates.json.
+        name: The candidate, such as "candidate_3".
+
+    Returns:
+        What the file holds: model, temperature, family and columns.
+
+    Raises:
+        SystemExit: development.json is of another training, or the file is not the one it names.
+    """
+    path = folder / tm.model_file(name)
+    development = read_json(folder / "development.json")
+    if (development.get("candidates_md5") != frozen["candidates_md5"]
+            or (development.get("model_md5") or {}).get(path.name) != build_dataset.code_md5(path)[path.name]):
+        sys.exit(f"{path.name} is not that of this training. " + RESTORE)
+    return joblib.load(path)
+
+
+def with_finished_model(predictions: pd.DataFrame, runs: pd.DataFrame, saved: dict, name: str) -> pd.DataFrame:
+    """Give the development runs the rating of the finished model, as the 3D resort page shows it.
+
+    Their stored predictions are out-of-fold, by copies of the model. For every other run the finished model must
+    give what is stored, which shows that it is the model that was tested.
+
+    Args:
+        predictions: The table of predictions_all_runs.csv.
+        runs: The table of difficulty_model_data.csv.
+        saved: What load_finished_model returned.
+        name: The candidate.
+
+    Returns:
+        A copy of predictions in which the development runs have the probabilities, class and score of the finished
+        model, and prediction_type "final".
+
+    Raises:
+        SystemExit: The finished model gives another run than a development run another prediction than the stored one.
+    """
+    columns = [f"{name}_{column}" for column in ev.PROBA]
+    proba = wi.finished_probabilities(saved, runs.set_index("osm_key").loc[predictions["osm_key"]])
+    dev = (predictions["split"] == "dev").to_numpy()
+    if not np.isclose(proba[~dev], predictions.loc[~dev, columns].to_numpy(), rtol=0, atol=SAME_MODEL_PROBA).all():
+        sys.exit(f"{tm.model_file(name)} is not the model that was tested: it does not give the predictions of "
+                 f"{ALL_RUNS_NAME}. " + RESTORE)
+    table = predictions.copy()
+    table.loc[dev, columns] = proba[dev]
+    table.loc[dev, f"{name}_class"] = mm.hard_class(proba[dev])
+    table.loc[dev, f"{name}_score"] = mm.expected_score(proba[dev])
+    table.loc[dev, "prediction_type"] = "final"
+    return table
 
 
 def model_row(frozen: dict, metrics: dict) -> dict:
@@ -368,6 +436,7 @@ def main(argv: list[str] | None = None) -> None:
     name = f"candidate_{frozen['recommended']}"
     predictions, oof, runs = (mc.read_table(folder / file) for file in (ALL_RUNS_NAME, OOF_NAME, DATA_NAME))
     check_results(predictions, oof, runs, metrics, name)
+    predictions = with_finished_model(predictions, runs, load_finished_model(folder, frozen, name), name)
     ratings = rating_table(predictions, runs, name)
     check_ids(psql, args.dbname, snapshot, set(ratings["kind"]))
     sql(psql, args.dbname, load_script(

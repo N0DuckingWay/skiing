@@ -13,10 +13,12 @@ about areas and the figures of an area are measured another way. For areas the r
 those that share no ground with a run line (area_on_line = 0), like nearly all that are shown. Only two figures
 come from all runs, lines and areas: the rank of a run in its group and the size of the group (clean_dataset.py).
 
-Every prediction the page shows by itself is one that train_models.py or evaluate_models.py stored. For the field
-"Rate as if at" the page works out ratings of its own, and needs the finished models, the terrain of every group
-(as_if.js) and some figures of each run (field wi). what_if.py makes these, with predictions by the finished
-models that this script loads. It never fits a model.
+Every rating the page shows is by the finished candidates, so that a run has one rating at its own resort. They were
+trained on the development runs, so these agree with their official rating more often than runs that are new to a
+model; the page says so, and works out how far to trust a prediction from the out-of-fold ones that train_models.py
+stored (shown_predictions). For the field "Rate as if at" the page works out ratings of its own, and needs the
+finished models, the terrain of every group (as_if.js) and some figures of each run (field wi). what_if.py makes
+these. This script loads the models and never fits one.
 
 The test lock: until the final test of the frozen candidates is finished (tests_open), no file holds the
 rating of a run of the test sets, a prediction for it, what is needed to work one out, or anything that gives
@@ -112,7 +114,7 @@ OSM_CREDIT = "Map data: OpenStreetMap contributors (ODbL)"      # first line of 
 RATING_COLUMNS = ("y", "y6", "difficulty_raw", "label_conflict_values", "label_conflict")   # all that tells the rating of a run
 MAPPED_AS = ("line", "area")                    # runs are counted apart by how they are mapped; the value of is_area is the place
 SECRET_FIELDS = ("y", "raw", "also", "c", "p", "wi")        # fields of a run in a file that must be empty when it is held back
-FINAL_KINDS = ("test_out", "test_in", "pretend_test", "unrated", "freeride")    # kinds of run predicted by the final models
+FINAL_KINDS = ("test_out", "test_in", "pretend_test", "unrated", "freeride")    # kinds of run whose stored prediction is by the final models
 TEXT_FIGURES = tuple(column for column, (_, _, digits) in rs.FIGURES.items() if digits is None)     # figures that are words
 RANGE_FIGURES = tuple(column for column in rs.FIGURES if column not in (*TEXT_FIGURES, "gladed"))   # figures with a usual range
 RANGE_QUANTILES = (0.1, 0.9)                    # the usual range of a figure: the middle 80% of the development runs of a class
@@ -361,7 +363,7 @@ def read_runs(data_path: Path, quick: bool, opened: bool) -> pd.DataFrame:
     df = mc.read_table(data_path).copy()        # copy: a table from a wide CSV lies in pieces, and pandas warns when it grows
     df["kind"] = rs.run_kinds(df, ev.test_set_labels(df, quick), quick, opened)
     df["twin"] = drawn_twice(df, df["kind"] == "held_back")
-    for column, own in (("seen", df["kind"] == "dev_unseen"), ("near_tests", df["split"].isin(list(mc.TEST_SETS)))):
+    for column, own in (("seen", df["kind"] == "dev"), ("near_tests", df["split"].isin(list(mc.TEST_SETS)))):
         df[column] = df["group_id"].isin(df.loc[own, "group_id"])
     flags = [set((text(own) or "").split(";")) for own in df["elevation_flags"]]
     df = hide_ratings(df).assign(**{name: [name in own for own in flags] for name in rs.AREA_FLAGS})
@@ -384,7 +386,10 @@ def example(keys: Iterable[str]) -> str:
 
 
 def run_predictions(df: pd.DataFrame, oof: pd.DataFrame, all_runs: pd.DataFrame | None) -> tuple[np.ndarray, list[str]]:
-    """Find the probabilities each candidate gives each run, none of them by a model that was fitted on the run.
+    """Find the stored probabilities of each candidate for each run, none of them by a model that was fitted on the run.
+
+    The page does not show them for development runs (shown_predictions). They tell how often a prediction is right
+    for a run that a model has not learned from.
 
     Args:
         df: The runs, with osm_key and kind.
@@ -398,7 +403,7 @@ def run_predictions(df: pd.DataFrame, oof: pd.DataFrame, all_runs: pd.DataFrame 
         the model they should be by.
     """
     kind, proba = df["kind"], np.full((len(ev.CANDIDATES), len(df), len(ev.PROBA)), np.nan)
-    dev, final = (kind == "dev_unseen").to_numpy(), kind.isin(FINAL_KINDS).to_numpy()
+    dev, final = (kind == "dev").to_numpy(), kind.isin(FINAL_KINDS).to_numpy()
     stored = None if all_runs is None else all_runs.set_index("osm_key").reindex(df["osm_key"])
     differs = np.zeros(len(df), dtype=bool)
     for m, name in enumerate(ev.CANDIDATES):
@@ -445,6 +450,41 @@ def finished_problems(df: pd.DataFrame, proba: np.ndarray, models: list[dict]) -
     differs = ~np.isclose(now, proba[:, final], rtol=0, atol=SAME_PROBA).all(axis=(0, 2))
     return [f"the finished model gives another prediction than {ALL_RUNS_NAME} for "
             f"{example(df.loc[final, 'osm_key'][differs])}"] if differs.any() else []
+
+
+def shown_predictions(df: pd.DataFrame, proba: np.ndarray, models: list[dict]) -> np.ndarray:
+    """Find the probabilities the page shows: those the finished candidates give, also for the development runs.
+
+    The field "Rate as if at" rates with the finished candidates, so a run has the same rating with the field empty.
+    A development run was fitted on, so it agrees with its official rating more often than a new run would.
+
+    Args:
+        df: The runs (read_runs).
+        proba: Their stored probabilities (run_predictions). They say which runs have a prediction at all.
+        models: What load_candidates returned.
+
+    Returns:
+        A (candidates, runs, classes) array like proba, NaN for the same runs.
+    """
+    shown, predicted = proba.copy(), np.isfinite(proba).all(axis=(0, 2))
+    if predicted.any():                                 # a model can't predict for no runs
+        shown[:, predicted] = np.stack([wi.finished_probabilities(saved, df[predicted]) for saved in models])
+    return shown
+
+
+def development_table(df: pd.DataFrame, shown: np.ndarray) -> pd.DataFrame:
+    """Lay out the shown predictions of the development runs like oof_predictions.csv, for stored_counts.
+
+    Args:
+        df: The runs (read_runs).
+        shown: Their shown probabilities (shown_predictions).
+
+    Returns:
+        A row per candidate and development run, with osm_key, y, model and the four probabilities.
+    """
+    dev = (df["kind"] == "dev").to_numpy()
+    return pd.concat([df.loc[dev, ["osm_key", "y"]].assign(model=name, **dict(zip(ev.PROBA, shown[m, dev].T)))
+                      for m, name in enumerate(ev.CANDIDATES)], ignore_index=True)
 
 
 def usual_ranges(df: pd.DataFrame) -> dict[str, list[list[float | None]]]:
@@ -856,7 +896,7 @@ def run_facts(df: pd.DataFrame, proba: np.ndarray, nearby: pd.Series, inputs: li
 
     Args:
         df: The runs (read_runs).
-        proba: Their probabilities (run_predictions).
+        proba: The probabilities to show (shown_predictions).
         nearby: Whether a run is in its resort only because that is the nearest (read_scenes).
         inputs: What the page needs to rate each run elsewhere (what_if.run_inputs), None for a run without a prediction.
 
@@ -888,8 +928,8 @@ def compared(runs: Iterable[dict], evidence: str) -> list[dict]:
 
     Args:
         runs: Runs as in the files.
-        evidence: What the comparison must be worth (resort_shapes.KINDS): "dev" for development runs predicted out of
-            fold, "test" for test runs.
+        evidence: What the comparison must be worth (resort_shapes.KINDS): "dev" for development runs, which the
+            finished models learned from, "test" for test runs.
 
     Returns:
         The runs of that kind that have both a rating and a prediction.
@@ -930,7 +970,8 @@ def shared_facts(frozen: dict, df: pd.DataFrame, proba: np.ndarray, as_if: dict)
     Args:
         frozen: The content of candidates.json.
         df: All runs (read_runs), also those of resorts that are not built.
-        proba: Their probabilities (run_predictions).
+        proba: Their stored probabilities (run_predictions), not the ones shown: the bands of trust ask how often a
+            prediction is right for a run that the model had not learned from.
         as_if: The content of as_if.js (what_if.shared).
 
     Returns:
@@ -939,7 +980,7 @@ def shared_facts(frozen: dict, df: pd.DataFrame, proba: np.ndarray, as_if: dict)
         (MAPPED_AS), worked out from the development runs that are mapped in this way; for areas from those that share no
         ground with a run line, because nearly all areas shown are of that kind and the models do worse on them.
     """
-    dev, rated = (df["kind"] == "dev_unseen").to_numpy(), np.isfinite(proba).all(axis=(0, 2))
+    dev, rated = (df["kind"] == "dev").to_numpy(), np.isfinite(proba).all(axis=(0, 2))
     groups = {"line": dev & (df["is_area"] == 0).to_numpy(),
               "area": dev & (df["is_area"] == 1).to_numpy() & (df["area_on_line"] == 0).to_numpy()}
     return {
@@ -1021,14 +1062,14 @@ def share_counts(runs: list[dict]) -> dict[str, dict[str, np.ndarray]]:
     return counts
 
 
-def stored_counts(oof: pd.DataFrame, tested: pd.DataFrame | None, keys: set[str],
+def stored_counts(dev: pd.DataFrame, tested: pd.DataFrame | None, keys: set[str],
                   stand_ins: set[str]) -> dict[str, dict[str, np.ndarray]]:
-    """Take the counts that the files must agree with from the results of the training and of the final test.
+    """Take the counts that the files must agree with from the development runs and the results of the final test.
 
-    They are counted here from the stored predictions, because the counts in metrics.json are about lines and areas together.
+    They are counted here from the predictions, because the counts in metrics.json are about lines and areas together.
 
     Args:
-        oof: The table of oof_predictions.csv.
+        dev: The table of development_table.
         tested: The table of test_predictions.csv, or None if no test runs are shown.
         keys: osm_key of the runs to count.
         stand_ins: osm_key of the development runs that a quick run tests on.
@@ -1036,7 +1077,7 @@ def stored_counts(oof: pd.DataFrame, tested: pd.DataFrame | None, keys: set[str]
     Returns:
         The same as share_counts, without "test" when tested is None.
     """
-    sources, counts = {"dev": oof[~oof["osm_key"].isin(stand_ins)]} | ({} if tested is None else {"test": tested}), {}
+    sources, counts = {"dev": dev[~dev["osm_key"].isin(stand_ins)]} | ({} if tested is None else {"test": tested}), {}
     for name in ev.CANDIDATES:
         own = {evidence: table[(table["model"] == name) & table["osm_key"].isin(keys)] for evidence, table in sources.items()}
         counts[name] = {evidence: mm.confusion(rows["y"].to_numpy(int), rows[ev.PROBA].to_numpy())
@@ -1055,7 +1096,7 @@ def share_problems(counts: dict, stored: dict, mapped: str) -> list[str]:
     Returns:
         One message for each candidate and kind of evidence whose shares (model_metrics.match_shares) differ.
     """
-    sources, problems = {"dev": "oof_predictions.csv", "test": ev.PREDICTIONS_NAME}, []
+    sources, problems = {"dev": "the finished model", "test": ev.PREDICTIONS_NAME}, []
     for name, by_evidence in stored.items():
         for evidence, right in by_evidence.items():
             ours, theirs = (list(mm.match_shares(np.asarray(table)).values()) for table in (counts[name][evidence], right))
@@ -1355,8 +1396,8 @@ def main(argv: list[str] | None = None) -> None:
         print_report(scenes, df.set_index("osm_key")["kind"], target, part)
         return
 
-    as_if = wi.shared(models, df)
-    about = run_facts(df, proba, scenes["nearby"], wi.run_inputs(df, models, np.isfinite(proba).all(axis=(0, 2))))
+    as_if, shown = wi.shared(models, df), shown_predictions(df, proba, models)
+    about = run_facts(df, shown, scenes["nearby"], wi.run_inputs(df, models, np.isfinite(shown).all(axis=(0, 2))))
     ground, tmp = Ground(dem), tmp_path(target)
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir()
@@ -1378,7 +1419,7 @@ def main(argv: list[str] | None = None) -> None:
             # Not all areas are shown, so those in the files say which to count.
             keys = {"line": set(df.loc[df["is_area"] == 0, "osm_key"]), "area": {area["k"] for area in areas}}
             for mapped, own in keys.items():
-                stored = stored_counts(oof, tested if opened or quick else None, own, stand_ins)
+                stored = stored_counts(development_table(df, shown), tested if opened or quick else None, own, stand_ins)
                 failures += share_problems(counts[mapped], stored, mapped)
         stop_on_failures(failures)
         shutil.rmtree(target, ignore_errors=True)
