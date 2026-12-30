@@ -113,6 +113,8 @@ MADE_BY = {  # the script that writes each of them
     "model_data": "clean_dataset.py", "cleaning": "clean_dataset.py", "dataset": "build_dataset.py"}
 REVIEW_NAME = "difficulty_cleaning_review.html"     # the list of cleaned runs, beside the dataset files
 VIEWER_RECORD = "resorts/manifest.json"             # the record of the 3D page (resort_viewer.py), in the folder of the results
+PAGE_RATINGS = "resorts/ratings.csv"                # the class each run has on the 3D page, written beside VIEWER_RECORD
+PAGE_RATING = "3D page's rating"                    # the column of the largest misses that shows it
 WITH_CANDIDATES = ("development", "oof", "feature_spec")    # files of a training that the page shows beside the candidates
 
 BANNER_TITLES = {           # what a warning at the top is about -> its title, in page order; for files the process pages read too
@@ -882,6 +884,8 @@ def load_artifacts(model_dir: Path) -> dict:
           viewer: The record of the 3D page (VIEWER_RECORD) in model_dir, or None. It is no result, so it is not in
             found and leaves no gap, and that of the full run never stands in for it.
           viewer_signature: Its size and time of last change, or None.
+          page_ratings: The table of PAGE_RATINGS in model_dir, or None. Like the record, it is no result.
+          page_ratings_signature: Its size and time of last change, or None.
     """
     quick = model_dir.name == "quick"
     data_folder = model_dir.parent if quick else model_dir
@@ -894,11 +898,14 @@ def load_artifacts(model_dir: Path) -> dict:
             continue
         art[name] = read_json(path) if path.suffix == ".json" else mc.read_table(path)
         art["signatures"][file_name] = [path.stat().st_size, path.stat().st_mtime_ns]
-    record = model_dir / VIEWER_RECORD
-    signature = [record.stat().st_size, record.stat().st_mtime_ns] if record.exists() else None
+    record, ratings = model_dir / VIEWER_RECORD, model_dir / PAGE_RATINGS
+    signature, ratings_signature = (
+        [path.stat().st_size, path.stat().st_mtime_ns] if path.exists() else None for path in (record, ratings))
     # Whose results they are is asked first: only metrics.json tells, and it would be set aside if it lacked a key.
     art = drop_other_candidates(
-        art | {"found": sorted(art["signatures"]), "viewer": read_json(record), "viewer_signature": signature})
+        art | {"found": sorted(art["signatures"]), "viewer": read_json(record), "viewer_signature": signature,
+               "page_ratings": mc.read_table(ratings) if ratings.exists() else None,
+               "page_ratings_signature": ratings_signature})
     for name in EVALUATION_FILES:
         missing = None if art[name] is None else missing_key(name, art[name])
         if missing is not None:
@@ -937,7 +944,8 @@ def rules(art: dict) -> dict:
     modules = (mc, mm, tm, ev, clean_dataset, build_dataset)
     return {"config_hash": mc.config_hash(),
             "code_md5": build_dataset.code_md5(__file__, *(module.__file__ for module in modules)), "plotly": plotly.__version__,
-            "quick": art["quick"], "found": art["found"], "signatures": art["signatures"], "viewer": art["viewer_signature"]}
+            "quick": art["quick"], "found": art["found"], "signatures": art["signatures"], "viewer": art["viewer_signature"],
+            "page_ratings": art["page_ratings_signature"]}
 
 
 def rules_hash(art: dict) -> str:
@@ -4572,6 +4580,25 @@ def recommended_model(art: dict) -> str:
     return f"candidate_{(art['candidates'] or {'recommended': 1})['recommended']}"
 
 
+def ratings_of_3d_page(art: dict, model: str) -> dict[str, str] | None:
+    """Find the class that the 3D page shows for each run it rates.
+
+    Args:
+        art: The artifacts (load_artifacts). Uses candidates, viewer, page_ratings and metrics.
+        model: The candidate, such as "candidate_3".
+
+    Returns:
+        osm_key -> the name of the class; None when there is no 3D page to go by: it was not built, it was built
+        by an older resort_viewer.py, or viewer_problem has something to say about it.
+    """
+    frozen, record, table = art["candidates"], art["viewer"], art["page_ratings"]
+    if frozen is None or record is None or table is None or model not in table:
+        return None
+    if viewer_problem(frozen, record, art["metrics"], art["quick"]):
+        return None
+    return dict(zip(table["osm_key"], table[model]))
+
+
 def misses_part(art: dict) -> dict:
     """List the runs whose rating is furthest from the prediction, with links to look them up on the map and, for lines, in 3D.
 
@@ -4586,6 +4613,7 @@ def misses_part(art: dict) -> dict:
     if rows is None:
         return part(heading, gap(art, "difficulty_model_errors", "The list of the largest misses"))
     where = {"out": SPLIT_NAMES["test"], "in": SPLIT_NAMES["test_in"]}
+    on_page = ratings_of_3d_page(art, recommended_model(art))
 
     def record(row: dict) -> dict:
         """One run as a line of the table.
@@ -4594,12 +4622,14 @@ def misses_part(art: dict) -> dict:
             row: Its row of difficulty_model_errors.csv.
 
         Returns:
-            The row with run, map and members (cells with links) and set (which runs it belongs to).
+            The row with run, map and members (cells with links), set (which runs it belongs to) and on_page (the class
+            on the 3D page, when there is one to go by).
         """
         name = row["name"] if isinstance(row["name"], str) else "(no name)"
         members = row["member_links"].split() if isinstance(row["member_links"], str) else []
         in_3d = [{"text": "3D", "href": viewer_link(row["osm_key"])}] if row["mapped_as"] == "line" else []
         return row | {
+            "on_page": None if on_page is None else on_page.get(row["osm_key"], "not on the 3D page"),
             "run": {"text": name, "sort": name, "href": row["osm_link"]},
             "set": where.get(row["test_set"], "Development, out of fold"),
             "map": {"text": "", "sort": row["osm_key"], "links": [{"text": "map", "href": row["map_link"]}, *in_3d]},
@@ -4618,7 +4648,8 @@ def misses_part(art: dict) -> dict:
             [("Run", "run", "text"), ("On the map", "map", "text"), ("Mapped as", "mapped_as", "text"),
              ("Resort", "resort", "text"),
              ("Rating in OSM", "rating", "text"),
-             ("Rated class", "rated", "text"), ("Predicted class", "predicted", "text"), ("Score", "score", "number"),
+             ("Rated class", "rated", "text"), ("Predicted class", "predicted", "text"),
+             *([] if on_page is None else [(PAGE_RATING, "on_page", "text")]), ("Score", "score", "number"),
              ("Rating less score", "error", "number"), ("Runs of", "set", "text"),
              ("Pieces disagree", "label_conflict", "yes_no"),
              ("Length, m", "length_m", "count"), ("Vertical, m", "vertical_m", "count"),
@@ -4629,7 +4660,13 @@ def misses_part(art: dict) -> dict:
              f"harder official rating than predicted and {len(rows) - harder} an easier one. A miss can be the model's fault, "
              "but also a wrong rating or a wrong shape on the map, so the list is also a check of the ratings; nothing was "
              "changed because of it. The whole list: " + file_link(f"{ev.ERRORS_NAME}.html") +
-             f" and {ev.ERRORS_NAME}.csv beside it.")
+             f" and {ev.ERRORS_NAME}.csv beside it. " + (
+                 f"{PAGE_RATING} is missing here because there is no up-to-date 3D page to take it from: run "
+                 "difficulty_model/resort_viewer.py, then this script again." if on_page is None else
+                 f"{PAGE_RATING} is the class of the finished model, which the 3D page shows. It learned from the "
+                 "development runs too, so for those it can agree with the official rating where Predicted class does "
+                 "not; for test runs the two are the same. \"not on the 3D page\" marks a run that the page leaves out, "
+                 "such as a run area with a run line inside."))
 
 
 def direction_rows(art: dict, test_set: str) -> list[dict]:

@@ -276,9 +276,10 @@ PROJ_NETWORK=ON python difficulty_model/resort_viewer.py --data-dir "/Users/zdho
 | `resorts/index.js` | The list of all resorts, and what they share |
 | `resorts/as_if.js` | The finished models and the terrain of every group, loaded only when the field "Rate as if at" is used |
 | `resorts/<key>.js` | One resort: its ground, runs, run areas and lifts |
+| `resorts/ratings.csv` | The class each candidate gives each run on the page; the dashboard reads it |
 | `resorts/manifest.json` | What it was built from, counts, times |
 
-**Every rating on the page is by the finished model**, so a run has the same rating with the field "Rate as if at" empty or filled with its own resort. The finished models were trained on the development runs, so these agree with their official rating more often than a run at a new resort would (run lines, candidate 3: 72.8% instead of 66.5%). The page says so under its shares and in the panel of such a run; only the test runs show how accurate a model is. How sure a prediction is and how often such predictions were right is still counted from predictions by models that had not learned from the run. The database (step 8) holds the finished model's ratings too. The dashboard rates development runs by models that had not learned from them, so its rating of a development run can differ from the page's.
+**Every rating on the page is by the finished model**, so a run has the same rating with the field "Rate as if at" empty or filled with its own resort. The finished models were trained on the development runs, so these agree with their official rating more often than a run at a new resort would (run lines, candidate 3: 72.8% instead of 66.5%). The page says so under its shares and in the panel of such a run; only the test runs show how accurate a model is. How sure a prediction is and how often such predictions were right is still counted from predictions by models that had not learned from the run. The database (step 8) holds the finished model's ratings too. The dashboard rates development runs by models that had not learned from them, so its rating of a development run can differ from the page's. Its list of the largest misses shows both.
 
 The folder `resorts/` must stay beside the page, or the page has nothing to show. The links from and to the other three pages work as long as all four stay in one folder.
 
@@ -357,7 +358,7 @@ The page is a single file that opens in any browser without a network, in a ligh
 | 9. Calibration | Whether a probability of 70% comes true in 70% of the cases, predicted and rated class shares, and the temperature |
 | 10. Model comparison | The differences between the candidates with intervals and p values, how much better each is than the simple rules B1 and B2, how often they agree, and how far the results fall from the runs fitted on to the test runs |
 | 11. Stability and segments | Results by kind of run (run lines and run areas first) and by resort, known against new resorts, drift (PSI), the effect of the largest group, and the refits, each beside the frozen candidate on the same runs |
-| 12. Errors | The 50 largest misses with links to OpenStreetMap and, for run lines, to the run in the 3D page ("3D"), how often runs of each official rating are rated easier or harder, what the misses of a resort have in common, and doubtful ratings |
+| 12. Errors | The 50 largest misses with links to OpenStreetMap and, for run lines, to the run in the 3D page ("3D"), each with the predicted class and, beside it, the class the 3D page shows (only when the 3D page is up to date), how often runs of each official rating are rated easier or harder, what the misses of a resort have in common, and doubtful ratings |
 | 13. Unlabelled and freeride runs | What the models call the runs without a rating, and whether those are like the rated ones |
 | 14. Limits, definitions and provenance | What the numbers do not show, the formula of every metric, and the data, settings, seeds and library versions behind the page |
 
