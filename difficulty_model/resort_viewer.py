@@ -11,7 +11,8 @@ line. An area with a run line inside is not shown: the line stands for it. Lines
 together: every share, usual range and band is about one of the two, because the models are less often right
 about areas and the figures of an area are measured another way. For areas the ranges and bands come from
 those that share no ground with a run line (area_on_line = 0), like nearly all that are shown. Only two figures
-come from all runs, lines and areas: the rank of a run in its group and the size of the group (clean_dataset.py).
+come from all runs, lines and areas: the rank of a run in its group (clean_dataset.py) and the size of the group
+(run_groups.group_sizes), which is shown and which no model knows.
 
 Every rating the page shows is by the finished candidates, so that a run has one rating at its own resort. They were
 trained on the development runs, so these agree with their official rating more often than runs that are new to a
@@ -361,9 +362,11 @@ def read_runs(data_path: Path, quick: bool, opened: bool) -> pd.DataFrame:
           near_tests: whether its group has runs of the test sets by their split. self_checks finds out with it, and without
             kind and twin, which ratings must not be in a file.
           path_straight, path_wide: whether a run area has that flag of elevation.py (resort_shapes.AREA_FLAGS).
+          group_size: how many runs and run areas its ranks compare it with (run_groups.group_sizes).
     """
     df = mc.read_table(data_path).copy()        # copy: a table from a wide CSV lies in pieces, and pandas warns when it grows
     df["kind"] = rs.run_kinds(df, ev.test_set_labels(df, quick), quick, opened)
+    df["group_size"] = run_groups.group_sizes(df)
     df["twin"] = drawn_twice(df, df["kind"] == "held_back")
     for column, own in (("seen", df["kind"] == "dev"), ("near_tests", df["split"].isin(list(mc.TEST_SETS)))):
         df[column] = df["group_id"].isin(df.loc[own, "group_id"])

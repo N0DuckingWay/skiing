@@ -149,7 +149,7 @@ BLOCK_NAMES = {  # block of predictors (model_config.BLOCKS) -> what is in it; B
     "A": "slope summary", "B": "steepness bands", "C": "figures from the per-metre samples", "D": "size and shape",
     "E": "surroundings", "F": "OSM tags", "G": "local context", "H": "measurement quality", "I": "aspect",
     "J": "line or area", "X1": "geography", "X2": "words in the name", "B_alone": "steepness bands, beside the slope summary alone"}
-GROUP_CONSTANTS = ("grp_n_runs", "grp_vertical_m", "grp_slope_p90_median", "grp_slope_p90_iqr")     # block G: one value per group
+GROUP_CONSTANTS = ("grp_vertical_m", "grp_slope_p90_median", "grp_slope_p90_iqr")     # block G: one value per group
 BAND_COLUMNS = {  # column of a steepness band -> (what the slope is that of, the band in degrees), in the order of the page
     f"{kind}_{band.replace(' ', '_').replace('-', '_')}_pct": (measured, band)
     for kind, measured in (("slope", "Slope of the ground"), ("along", "Slope along the run"))
@@ -2528,7 +2528,7 @@ def ablation_part(art: dict) -> dict:
         points=["Local context compares a run with the other runs of its resort. The whole resort must be mapped first, a "
                 f"prediction can change when runs are added to it, and groups of fewer than {mc.MIN_GROUP_RUNS} runs get no "
                 "values at all (ctx_missing marks them).",
-                f"Four of these predictors ({', '.join(GROUP_CONSTANTS)}) are the same for every run of a resort. A model that "
+                f"Three of these predictors ({', '.join(GROUP_CONSTANTS)}) are the same for every run of a resort. A model that "
                 f"has them can recognise a resort it has seen, which helps only there.{known}",
                 "The tags for glades (gladed) and grooming (grooming_cat) come from mappers. A run without the tag counts as not "
                 "gladed or as untagged, so a prediction can change when a mapper adds one."])
@@ -4338,7 +4338,7 @@ def resort_note(art: dict) -> str:
     """
     users, names = resort_users(art), f"({', '.join(GROUP_CONSTANTS)})"
     if users is None:
-        return (f"Four of the local-context predictors {names} are the same for every run of a resort. A model that uses them "
+        return (f"Three of the local-context predictors {names} are the same for every run of a resort. A model that uses them "
                 "can recognise a resort it has seen, which helps on the in-resort runs only.")
     if not users:
         return (f"No candidate uses the local-context predictors that are the same for every run of a resort {names}, by which "

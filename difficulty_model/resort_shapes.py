@@ -100,7 +100,7 @@ WARNING_FLAGS = {   # code of WARNINGS -> the 0/1 column behind it; "nearby" com
     "tiny_group": "ctx_missing", "mixed_rating": "label_conflict", "coarse": "dem_coarse", "mixed_sources": "mixed_sources",
     "uphill": "drawn_uphill", "short": "very_short", "flat": "flat", "path_straight": "path_straight", "path_wide": "path_wide"}
 AREA_FLAGS = ("path_straight", "path_wide")     # the ones of them that only a run area can have (elevation.py)
-FIGURES = {     # column of the dataset -> (label, unit, decimals shown; None = text), in the order of the panel
+FIGURES = {     # column of the dataset, or group_size (run_groups.group_sizes) -> (label, unit, decimals shown; None = text), in the order of the panel
     "p90_grade_pct": ("Steepest tenth, along the run", "%", 0),
     "slope_p90_deg": ("Steepest tenth, ground slope", "°", 1),
     "steepest_100m_deg": ("Steepest 100 m, ground slope", "°", 1),
@@ -112,7 +112,7 @@ FIGURES = {     # column of the dataset -> (label, unit, decimals shown; None = 
     "along_over_40_pct": ("Share over 40°, along the run", "%", 0),
     "slope_p90_grp_rank": ("Rank among the runs and run areas around it, steepest tenth (1 = steepest)", "", 2),
     "steepest_100m_grp_rank": ("Rank among the runs and run areas around it, steepest 100 m (1 = steepest)", "", 2),
-    "grp_n_runs": ("Runs and run areas in and around this resort", "", 0),
+    "group_size": ("Runs and run areas in and around this resort", "", 0),
     "vertical_m": ("Vertical", "m", 0),
     "length_m": ("Length", "m", 0),
     "ele_max": ("Highest point", "m", 0),
@@ -124,8 +124,8 @@ FIGURES = {     # column of the dataset -> (label, unit, decimals shown; None = 
     "dem_source": ("Source of the heights", "", None),
     "dem_res_m": ("Spacing of the heights", "m", 0),
 }
-GROUP_FIGURES = {   # the same for block G of model_config.py: what a run is compared with, and how it compares
-    "grp_n_runs": ("Runs and run areas it is compared with, itself included", "", 0),
+GROUP_FIGURES = {   # the same for group_size and block G of model_config.py: what a run is compared with, and how it compares
+    "group_size": ("Runs and run areas it is compared with, itself included", "", 0),
     "grp_vertical_m": ("From the lowest to the highest point of these runs", "m", 0),
     "grp_slope_p90_median": ("Usual steepness of these runs (steepest tenth)", "°", 1),
     "grp_slope_p90_iqr": ("Range of steepness that the middle half of them covers", "°", 1),

@@ -970,8 +970,9 @@ def test_script_writes_the_cleaned_dataset(data_dir, big_frame, model_frame, cap
     assert df.loc[[11, 12], "drop_rule"].tolist() == ["R04", "R05"] and df["drop_rule"].notna().sum() == 2
     dropped = df["status"] == "dropped"
     assert df.loc[dropped, mc.BLOCKS["G"]].isna().all().all() and df.loc[~dropped, "ctx_missing"].notna().all()
-    assert df.loc[~dropped & (df["ctx_missing"] == 0)].groupby("group_id")["grp_n_runs"].first().equals(
-        df[~dropped].groupby("group_id").size().astype(float).rename("grp_n_runs"))         # dropped runs are nobody's neighbour
+    live = df[~dropped]
+    assert live["ctx_missing"].equals((live.groupby("group_id")["group_id"].transform("size") < mc.MIN_GROUP_RUNS).astype(
+        live["ctx_missing"].dtype))                                                         # dropped runs are nobody's neighbour
     printed = capsys.readouterr().out
     assert "4,060" in printed and "3,998" in printed
     assert str(json.loads(manifest_of(data_dir))["splits"]["seeds"]["r1"]) in printed

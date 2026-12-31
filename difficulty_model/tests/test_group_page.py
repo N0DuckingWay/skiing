@@ -40,7 +40,7 @@ def made(frame) -> dict:
     """What the page shows of all rated runs, with few draws. Change only a copy."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(gs, "DRAWS", 99)
-        return gp.compare_all(frame, opened=True, important=["slope_p90_deg", "gladed", "grp_n_runs", "slope_p90_grp_rank"])
+        return gp.compare_all(frame, opened=True, important=["slope_p90_deg", "gladed", "grp_vertical_m", "slope_p90_grp_rank"])
 
 
 @pytest.fixture(scope="module")
@@ -163,7 +163,7 @@ def test_the_verdict_goes_by_the_groups(p, status, words):
 
 
 def test_no_verdict_where_the_answer_is_built_in(made):
-    for name, difficulty in (("grp_n_runs", "all"), ("grp_n_runs", "easy"), ("slope_p90_grp_rank", "all")):
+    for name, difficulty in (("grp_vertical_m", "all"), ("grp_vertical_m", "easy"), ("slope_p90_grp_rank", "all")):
         shown = view(made, name, difficulty)
         assert shown["verdict"]["status"] == "none"
         assert {row[p] for row in shown["measures"] for p in ("group_p", "run_p", "chance")} == {md.DASH}
@@ -265,7 +265,7 @@ def test_the_table_at_the_top(made):
     table = gp.top_table(made["results"], made["important"])
     labels = [column["label"] for column in table["columns"]]
     rows = {row["cells"][0]["text"]: dict(zip(labels, row["cells"])) for row in table["rows"]}
-    assert list(rows) == ["Official rating", "slope_p90_deg", "gladed", "grp_n_runs", "slope_p90_grp_rank"]
+    assert list(rows) == ["Official rating", "slope_p90_deg", "gladed", "grp_vertical_m", "slope_p90_grp_rank"]
     steep, raw = rows["slope_p90_deg"], made["results"]["slope_p90_deg"]
     assert steep["Variable"]["href"] == "#v=slope_p90_deg" and steep["Variable"]["title"].startswith("90%")
     assert steep["KS distance D"]["sort"] == raw["all"]["ks"] and steep["Expert"]["sort"] == raw["expert"]["ks"]
@@ -278,7 +278,7 @@ def test_the_table_at_the_top(made):
     differs = [name for name in mc.CLASS_NAMES if raw[name].get("ks_group_p", 1) < gs.ALPHA]
     assert steep["Differs at"]["text"] == (", ".join(differs) or "none of the four")
     assert rows["gladed"]["KS distance D"]["text"] == md.DASH and rows["gladed"]["Easy"]["sort"] == raw_v(made, "gladed", "easy")
-    built_in = rows["grp_n_runs"]
+    built_in = rows["grp_vertical_m"]
     assert built_in["Differs at"]["text"] == "no verdict" and built_in["Easy"]["detail"] == "" != built_in["KS distance D"]["text"]
     assert built_in["p, groups relabelled"]["text"] == md.DASH
     assert rows["slope_p90_grp_rank"]["p, groups relabelled"]["text"] == md.DASH != rows["slope_p90_grp_rank"]["Easy"]["detail"]
@@ -646,7 +646,7 @@ def test_a_chart_that_was_hidden_while_the_window_changed_gets_its_new_width(vis
 
 @pytest.mark.parametrize("value, unit, sign, text", [
     (24.126, "degrees", False, "24.1 degrees"), (1531.6, "m", True, "+1,532 m"), (-0.0312, "", True, "-0.0312"), (0, "%", True, "0%"),
-    (12.54, "%", False, "12.5%"), (0.00001, "", False, "0.0000"), (1.0, "parts", False, "1 part"), (81.0, "runs", False, "81 runs"),
+    (12.54, "%", False, "12.5%"), (0.00001, "", False, "0.0000"), (1.0, "parts", False, "1 part"), (81.0, "parts", False, "81 parts"),
     (2.5, "parts", True, "+2.50 parts")])
 def test_numbers_have_three_digits_that_count(value, unit, sign, text):
     assert gp.number_text(value, unit, sign) == text

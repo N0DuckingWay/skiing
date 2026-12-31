@@ -200,7 +200,8 @@ def test_a_run_for_the_models_that_is_in_no_split_is_held_back(quick):
 
 
 def test_every_figure_is_in_the_dataset_and_every_code_has_a_text():
-    assert set(rs.FIGURES) - {"dem_source"} <= set(make_model_frame().columns)      # the made-up frame has no dem_source
+    # The made-up frame has no dem_source, and resort_viewer.read_runs adds group_size.
+    assert set(rs.FIGURES) - {"dem_source", "group_size"} <= set(make_model_frame().columns)
     assert all(len(v) == 3 and v[1] and v[2] for v in rs.KINDS.values()) and all(rs.WARNINGS.values())
     assert {kind for kind, (evidence, _, _) in rs.KINDS.items() if evidence} == {
         "dev", "test_out", "test_in", "pretend_test"}

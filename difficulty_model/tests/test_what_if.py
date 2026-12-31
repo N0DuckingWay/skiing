@@ -63,7 +63,7 @@ def test_the_steps_of_a_column_are_told_apart(small_models):
     inputs = wi.export_model(small_models[0])["inputs"]
     assert inputs["ctx_missing"]["indicator"] and inputs["ctx_missing"]["clip"] is None and not inputs["ctx_missing"]["log"]
     assert inputs["slope_p90_grp_rank"]["clip"] and not inputs["slope_p90_grp_rank"]["indicator"]
-    assert wi.export_model(small_models[1])["inputs"]["grp_n_runs"]["log"]
+    assert wi.export_model(small_models[1])["inputs"]["grp_vertical_m"]["log"]
 
 
 def test_the_other_layers_of_the_network_and_the_cuts_of_the_logit_are_there(small_models):
@@ -162,9 +162,11 @@ def test_here_has_the_temperature_and_nothing_for_a_model_without_an_export(smal
 def test_here_holds_the_group_figures_of_the_dataset(small_models, model_frame):
     inputs = wi.run_inputs(model_frame, small_models, everyone(model_frame))
     stored = np.array([own["here"]["g"] for own in inputs], dtype=float)
-    assert stored == pytest.approx(model_frame[G].to_numpy(float), rel=1e-6, nan_ok=True)
+    assert stored[:, 1:] == pytest.approx(model_frame[G].to_numpy(float), rel=1e-6, nan_ok=True)
     small = model_frame.index[model_frame["ctx_missing"] == 1][0]
     assert inputs[small]["here"]["g"] == [None] * 10 + [1]
+    sizes = model_frame.groupby("group_id")["group_id"].transform("size")
+    assert stored[:, 0] == pytest.approx(sizes.where(model_frame["ctx_missing"] == 0), nan_ok=True)
 
 
 def test_only_the_wanted_runs_have_inputs(small_models, model_frame):
@@ -245,7 +247,7 @@ def as_if_at(live: pd.DataFrame, key: str, group: str) -> pd.DataFrame:
 
 
 def by_the_page(tmp_path, runs: pd.DataFrame, models: list[dict], pairs: list[tuple[str, str]]) -> tuple[np.ndarray, np.ndarray]:
-    """The figures (pairs, 11) and the probabilities before rounding (pairs, models, 4) that the page's script works out."""
+    """The figures (pairs, 10) and the probabilities before rounding (pairs, models, 4) that the page's script works out."""
     inputs = dict(zip(runs["osm_key"], wi.run_inputs(runs, models, everyone(runs))))
     wanted = {key: {"wi": inputs[key]} for key, _ in pairs}
     figures, proba = run_js(tmp_path, f"""const RULES={json.dumps(wi.shared(models, runs))}, W={json.dumps(wanted)},
@@ -366,5 +368,5 @@ def test_a_moved_run_has_both_ratings_by_the_finished_model(tmp_path, small_mode
     assert [moved["figures"][c] for c in G] == pytest.approx(there[G].iloc[0].to_list(), abs=1e-9)
     assert (moved["evidence"], area["evidence"], none["evidence"]) == ("moved", "moved_area", "")
     assert same["c"] == own["here"]["c"] and same["p"] == own["here"]["p"] and same["here"] == moved["here"]
-    assert [same["figures"][c] for c in G] == own["here"]["g"] and none["c"] is None and "here" not in none
+    assert [same["figures"][c] for c in ["group_size", *G]] == own["here"]["g"] and none["c"] is None and "here" not in none
     assert moved["w"] == ["short"] and small["w"] == ["tiny_group"]             # the warning goes by the group there

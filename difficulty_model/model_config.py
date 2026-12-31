@@ -146,7 +146,7 @@ BLOCKS: dict[str, list[str]] = {
     # OSM tags (used only if they improve the models).
     "F": ["gladed", "grooming_cat", "lit", "oneway", "is_road"],
     # Local context: the group, then the run within its group (used only if they improve the models).
-    "G": ["grp_n_runs", "grp_vertical_m", "grp_slope_p90_median", "grp_slope_p90_iqr",
+    "G": ["grp_vertical_m", "grp_slope_p90_median", "grp_slope_p90_iqr",
           "slope_p90_grp_rank", "slope_p90_grp_z", "steepest_100m_grp_rank", "length_grp_rank", "vertical_grp_rank",
           "ele_top_rel", "ctx_missing"],
     # Measurement quality.

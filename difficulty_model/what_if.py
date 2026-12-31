@@ -34,6 +34,7 @@ from sklearn.preprocessing import FunctionTransformer, SplineTransformer, Standa
 import model_config as mc
 import model_metrics as mm
 import ordinal_models as om
+import run_groups as rg
 import train_models as tm
 
 GROUP_COLUMNS = tuple(mc.BLOCKS["G"])           # the predictors that change with the resort
@@ -221,7 +222,8 @@ def run_inputs(df: pd.DataFrame, saved_models: list[dict], wanted: np.ndarray) -
           own: its values of OWN_COLUMNS, then how high its top is above the lowest run of its group, in metres. These keep
             every digit, because the page looks for equal values.
           here: the ratings by the finished models at its own resort. c: the class per candidate, p: the four
-            probabilities in thousandths; both None for a model without an export. g: the values of GROUP_COLUMNS.
+            probabilities in thousandths; both None for a model without an export. g: the size of its
+            group (run_groups.group_sizes), then the values of GROUP_COLUMNS.
     """
     live, runs = df[df["status"] != "dropped"], df[wanted]
     lowest = runs["group_id"].map(live.groupby("group_id")["ele_min"].min())
@@ -236,7 +238,7 @@ def run_inputs(df: pd.DataFrame, saved_models: list[dict], wanted: np.ndarray) -
         proba = finished_probabilities(saved, runs) if exported else None
         classes.append([None] * len(runs) if proba is None else mm.hard_class(proba).tolist())
         thousandths.append([None] * len(runs) if proba is None else np.rint(1000 * proba).astype(int).tolist())
-    group = runs[list(GROUP_COLUMNS)].to_numpy(float)
+    group = np.column_stack([rg.group_sizes(df)[wanted], runs[list(GROUP_COLUMNS)].to_numpy(float)])
     entries = iter([{"x": numbers(x[i]), "fixed": [sums[i] for sums in fixed], "own": numbers(own[i]),
                      "here": {"c": [c[i] for c in classes], "p": [p[i] for p in thousandths],
                               "g": numbers(group[i], SHOWN_DIGITS)}} for i in range(len(runs))])

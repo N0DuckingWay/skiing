@@ -165,13 +165,13 @@ function rankAmong(values, own) {               // of own among the values and i
   return (below + (equal + 1) / 2) / (values.length + 1);
 }
 
-function groupFigures(own, group, rules) {      // the resort-related predictors there: block G of model_config.py
+function groupFigures(own, group, rules) {      // group_size, and block G of model_config.py there
   const [slope, steepest, length, vertical, top] = own, n = group.n + 1, small = n < rules.min_runs;
   const slopes = [...group.s, ...(slope === null ? [] : [slope])].sort((a, b) => a - b);
   const median = quantile(slopes, 0.5), iqr = quantile(slopes, 0.75) - quantile(slopes, 0.25);
   const high = Math.max(group.high, top);       // a run that rises above everything there makes that mountain higher
   const z = (slope - median) / (iqr / rules.iqr_per_sd);        // endless where the quartiles are equal, hence the limit
-  const figures = { grp_n_runs: n, grp_vertical_m: high, grp_slope_p90_median: median, grp_slope_p90_iqr: iqr,
+  const figures = { group_size: n, grp_vertical_m: high, grp_slope_p90_median: median, grp_slope_p90_iqr: iqr,
     slope_p90_grp_rank: rankAmong(group.s, slope),
     slope_p90_grp_z: slope === null ? null : slope === median ? 0 : Math.max(-rules.z_limit, Math.min(rules.z_limit, z)),
     steepest_100m_grp_rank: rankAmong(group.t, steepest), length_grp_rank: rankAmong(group.l, length),
@@ -243,7 +243,7 @@ function ratedAs(run, group, rules) {           // c, p: as in the file of a res
     p: all.map(proba => proba && proba.map(own => Math.round(1000 * own))) };
 }
 
-const GROUP_COLUMNS = ["grp_n_runs", "grp_vertical_m", "grp_slope_p90_median", "grp_slope_p90_iqr", "slope_p90_grp_rank",
+const GROUP_COLUMNS = ["group_size", "grp_vertical_m", "grp_slope_p90_median", "grp_slope_p90_iqr", "slope_p90_grp_rank",
   "slope_p90_grp_z", "steepest_100m_grp_rank", "length_grp_rank", "vertical_grp_rank", "ele_top_rel",
   "ctx_missing"];                               // in the order of the field here.g
 
@@ -434,7 +434,7 @@ function changeRows(run, figures) {
   const here = Object.fromEntries(GROUP_COLUMNS.map((column, at) => [column, run.wi.here.g[at]]));
   const text = (own, figure) => {               // a rank counts the run itself, which is not steeper or longer than itself
     const value = own[figure.column], isShare = figure.column.endsWith("_grp_rank") && value !== null;
-    return figureText(isShare ? 100 * Math.max(0, value - 1 / own.grp_n_runs) : value, figure); };
+    return figureText(isShare ? 100 * Math.max(0, value - 1 / own.group_size) : value, figure); };
   return figures.map(figure => ({ label: figure.label.replace(" (1 = yes)", ""), here: text(here, figure),
     there: text(run.figures, figure) }));
 }
@@ -472,8 +472,8 @@ function figureText(value, { column, unit, digits }) {
 // are mapped like this one, as text. strip: the same as {from, to} in percent of the width, and `at`, the place of this run.
 // Both are null if there are none. ranges: the part of INDEX.ranges for lines or for areas.
 function figureRows(run, figures, ranges) {
-  const around = figureOf(run, "grp_n_runs", figures);
-  return figures.filter(({ column }) => column !== "grp_n_runs").map(figure => {        // that number is in the ranks
+  const around = figureOf(run, "group_size", figures);
+  return figures.filter(({ column }) => column !== "group_size").map(figure => {        // that number is in the ranks
     const { column } = figure, own = figureOf(run, column, figures);
     const isRank = RANKS[column] && own !== null && around;     // a rank counts the run itself, which is not steeper than itself
     const value = isRank ? Math.max(0, own - 1 / around) : own;
