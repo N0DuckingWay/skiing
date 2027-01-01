@@ -212,7 +212,7 @@ def test_whether_the_models_agree_and_what_a_run_can_tell(tmp_path):
 @needs_jsc
 def test_figures_beside_what_is_usual(tmp_path):
     values = {"p90_grade_pct": 45.6, "slope_p90_deg": 24.26, "slope_p90_grp_rank": 0.82, "steepest_100m_grp_rank": 1,
-              "grp_n_runs": 143, "length_m": 1234.5, "gladed": 1, "grooming_cat": "untagged", "dem_source": "usgs-1m",
+              "group_size": 143, "length_m": 1234.5, "gladed": 1, "grooming_cat": "untagged", "dem_source": "usgs-1m",
               "dem_res_m": 1}
     figures = [{"column": column, "label": label, "unit": unit, "digits": digits}
                for column, (label, unit, digits) in rs.FIGURES.items()]
@@ -220,7 +220,7 @@ def test_figures_beside_what_is_usual(tmp_path):
               "slope_p90_grp_rank": [[0, 0.5], [0.25, 1], [None, None], [0.25, 1]], "dem_res_m": [[1, 5]] * 4}
     got = run_js(tmp_path, f"""const F={json.dumps(figures)}, U={json.dumps(ranges)}, V={json.dumps(values)};
         const rows=own=>Object.fromEntries(figureRows({{f:F.map(f=>own[f.column]??null)}},F,U).map(row=>[row.column,row]));
-        const rank=(own,n)=>rows({{...V,slope_p90_grp_rank:own,grp_n_runs:n}}).slope_p90_grp_rank;
+        const rank=(own,n)=>rows({{...V,slope_p90_grp_rank:own,group_size:n}}).slope_p90_grp_rank;
         const area=[[],["path_straight"]].map(w=>figureRows({{area:true,w,f:F.map(f=>V[f.column]??null)}},F,U)
           .find(row=>row.column==="length_m").label);
         print(JSON.stringify([rows(V),rows({{}}),rank(.125,8),rank(1,8),area]))""")
@@ -229,7 +229,7 @@ def test_figures_beside_what_is_usual(tmp_path):
     assert rows["p90_grade_pct"]["value"] == "46% grade (25°)" and rows["slope_p90_deg"]["value"] == "24.3°"
     assert rows["length_m"]["value"] == "1,235 m" and rows["dem_source"]["value"] == "usgs-1m"
     assert (rows["gladed"]["label"], rows["gladed"]["value"]) == ("Tagged as gladed", "yes")
-    assert rows["grooming_cat"]["value"] == "no tag (unknown)" and "grp_n_runs" not in rows             # it is in the ranks
+    assert rows["grooming_cat"]["value"] == "no tag (unknown)" and "group_size" not in rows             # it is in the ranks
     assert rows["slope_p90_grp_rank"]["label"] == ("Steepest tenth: steeper than 81% of the 143 runs and run areas in and around "
                                                   "this resort")
     assert rows["steepest_100m_grp_rank"]["label"].startswith("Steepest 100 m: steeper than 99% of the 143 runs and run areas")
@@ -970,7 +970,7 @@ def made_up_resort(key, runs, areas=()):
     runs: (id, name, kind, rating, classes of the candidates, tens of metres from the west edge). areas: the first five.
     """
     ground = [[50 * j for _ in range(17)] for j in range(13)]
-    values = {"p90_grade_pct": 20, "slope_p90_grp_rank": 0.5, "grp_n_runs": 20, "length_m": 280, "ele_max": 2070,
+    values = {"p90_grade_pct": 20, "slope_p90_grp_rank": 0.5, "group_size": 20, "length_m": 280, "ele_max": 2070,
               "grooming_cat": "untagged", "dem_source": "usgs-1m", "dem_res_m": 1}
     figures = [values.get(column) for column in rs.FIGURES]
 

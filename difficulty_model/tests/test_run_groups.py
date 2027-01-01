@@ -159,8 +159,8 @@ def test_context_features_of_one_group_by_hand():
     df = make_frame(big=range(10, 22))      # slopes 10-21, lengths 1000-890, vertical 100-111, 2000-2221 m high
     out = rg.context_features(df)
     assert list(out.columns) == mc.BLOCKS["G"] and out.index.equals(df.index)
-    group = ["grp_n_runs", "grp_vertical_m", "grp_slope_p90_median", "grp_slope_p90_iqr", "ctx_missing"]
-    assert (out[group] == [12, 221, 15.5, 5.5, 0]).all(axis=None)
+    group = ["grp_vertical_m", "grp_slope_p90_median", "grp_slope_p90_iqr", "ctx_missing"]
+    assert (out[group] == [221, 15.5, 5.5, 0]).all(axis=None)
 
     first, last = out.iloc[0], out.iloc[-1]
     assert first["slope_p90_grp_rank"] == pytest.approx(1 / 12)
@@ -177,7 +177,17 @@ def test_context_features_compare_runs_with_their_own_group_only():
     out = rg.context_features(mixed)
     assert out.index.equals(mixed.index)
     pd.testing.assert_frame_equal(out.loc[a.index], rg.context_features(a))
-    assert (out.loc[out.index.str.startswith("x"), "grp_n_runs"] == 15).all()
+
+
+def test_group_sizes_leave_out_dropped_runs_and_small_groups():
+    n = mc.MIN_GROUP_RUNS
+    df = make_frame(enough=range(n + 1), few=range(n)).assign(status="model")
+    few = df["group_id"] == "few"
+    dropped = [df.index[~few][0], df.index[few][0]]
+    df.loc[dropped, "status"] = "dropped"                               # leaves n and n - 1 runs
+    sizes = rg.group_sizes(df)
+    assert sizes.index.equals(df.index) and sizes[dropped].isna().all() and sizes[few].isna().all()
+    assert (sizes[~few].drop(dropped[0]) == n).all()
 
 
 def test_groups_need_enough_runs_for_context():

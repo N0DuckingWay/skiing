@@ -61,7 +61,7 @@ GROUP_SPEC = {  # real predictors, some of block G among them, prepared in every
                       "categorical": ["grooming_cat"]},     # with a category the preparation lists unused columns by name
     "tree": BASE | {"columns": ["slope_p90_deg", "steepest_100m_deg", "length_m", "vertical_m", "forest_total_pct", "grooming_cat",
                                 *mc.BLOCKS["G"]],
-                    "log": ["length_m", "grp_n_runs", "ctx_missing"], "share": ["forest_total_pct"],
+                    "log": ["length_m", "grp_vertical_m", "ctx_missing"], "share": ["forest_total_pct"],
                     "categorical": ["grooming_cat"], "monotone": ["slope_p90_deg", "slope_p90_grp_rank"]}}
 SMALL_FAMILIES = {"F1": ({}, None), "F6": ({"hidden_layer_sizes": [8], "max_iter": 30}, None),
                   "F5": ({"max_depth": 3}, [12, 15, 9])}    # family of candidates 1 to 3 -> settings, number of trees

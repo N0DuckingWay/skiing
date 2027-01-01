@@ -90,7 +90,7 @@ def test_the_figures_that_describe_the_group_itself_are_known():
 
 
 @pytest.mark.parametrize("column, everything, one_class", [
-    ("grp_n_runs", False, False), ("ctx_missing", False, False), ("slope_p90_grp_rank", False, True), ("ele_top_rel", False, True),
+    ("grp_vertical_m", False, False), ("ctx_missing", False, False), ("slope_p90_grp_rank", False, True), ("ele_top_rel", False, True),
     ("slope_p90_deg", True, True), ("gladed", True, True)])
 def test_no_verdict_where_the_answer_is_built_in(column, everything, one_class):
     assert gs.has_verdict(column, all_ratings=True) == everything and gs.has_verdict(column, all_ratings=False) == one_class

@@ -1305,7 +1305,7 @@ STEPS: tuple[Step, ...] = (
              "usual range of each figure and for how often predictions as sure as the one shown were right. For the areas the "
              "last two come from the development areas that share no ground with a run line, because nearly all areas shown are "
              "of that kind and the models do worse on them. The dashboard counts all lines and areas together, so its "
-             "shares differ. The rank of a run in its group and the size of that group come from the dataset, and they count lines and "
+             "shares differ. The rank of a run in its group, from the dataset, and the size of that group count lines and "
              "areas."),
             ("What is simplified", "The lines have far more points than a picture needs. Each is thinned out twice: as seen "
              "from above, where it may move by {resort_shapes.OUTLINE_M} m, and as a height profile, where it may move by "
@@ -1421,7 +1421,7 @@ STEPS: tuple[Step, ...] = (
              "{group_stats.ALPHA} of the time, as a share. \"No clear difference\" does not mean that the sets are the same: few groups "
              "have several resorts, so a small difference cannot be told from chance. Many variables and ratings are compared, so "
              "a few of them look different by chance."),
-            ("Where there is no verdict", "Some variables describe the group itself, such as its number of runs: {group_stats.GROUP_FIGURES}. "
+            ("Where there is no verdict", "Some variables describe the group itself, such as its vertical: {group_stats.GROUP_FIGURES}. "
              "They differ by what the sets are. Others compare a run with its group: {group_stats.WITHIN_GROUP_FIGURES}. How these are "
              "spread over all ratings together comes from the way they are worked out, so they get a verdict for one rating at a time "
              "only."),
@@ -1682,7 +1682,6 @@ PREDICTORS: dict[str, str] = {  # every predictor of model_config.BLOCKS -> what
     "oneway": "Whether it is tagged as one-way. One or zero, from the tags `oneway` and `piste:oneway` in OSM.",
     "is_road": "Whether it is a road or path as well. One or zero, from the tag `highway` in OSM.",
     # G: the run beside its group
-    "grp_n_runs": "Number of runs in the group of the run. A count, worked out by the cleaning.",
     "grp_vertical_m": "Highest point of all runs of the group less the lowest. In metres, worked out by the cleaning.",
     "grp_slope_p90_median": "Middle value of `slope_p90_deg` in the group: how steep its runs usually are. In degrees, worked "
                             "out by the cleaning.",
@@ -2457,21 +2456,21 @@ CHECKED: dict[str, str] = {
     "feature_ids.py": "6c5139dc4a4a7f01971ab8b0243375bc",
     "build_dataset.py": "505e1676c05377c7957a793f92c8a9b8",
     "sample_features.py": "648e4ff5d60fb6e779b413cb74a4bb4e",
-    "run_groups.py": "447c64418202264e1aedf08c66d4234a",
+    "run_groups.py": "1c57d5a0d729579a4429b86c0d5de545",
     "clean_dataset.py": "900cdd4a734759efdb18e1cfbfab5550",
     "variable_analysis.py": "f4ba1a55040f7ed96ae402e4c7d3fb98",
     "ordinal_models.py": "554738ca1b06ea94787816ecf6cbe43b",
     "train_models.py": "82d705f3b448680a85fab832b2247ed3",
     "model_metrics.py": "8f04910b1ec22ed5a2ab80af36230601",
     "evaluate_models.py": "f5a756bc172c676d5620fd89c65b1b93",
-    "model_dashboard.py": "a9c2a6774a7373d96f9a74dc19286ead",
-    "resort_viewer.py": "c2d52991bb3bffe88bc170421ee31413",
-    "resort_shapes.py": "4ad6a9d00ce1472a972c758d10704fbf",
-    "resort_page.py": "66e370b98a7a271321b34131d610ce54",
-    "what_if.py": "9ad2b6e2d560748d69031d00a8cd3ca8",
-    "model_config.py": "9dc7fe20fbe500f26959c2c7deb8cc34",
-    "group_stats.py": "1ccad72d16cf997226dca4cf137a2ec4",
-    "group_page.py": "c93b4b1426bb6c35b5cbeee10806608a",
+    "model_dashboard.py": "21bcf60a1c352b33afe1c2e9403e0029",
+    "resort_viewer.py": "e1ffb502ab582271493f8fc4ef9d2c5c",
+    "resort_shapes.py": "5dd20ed17e786e96b23a7fb388ad91ca",
+    "resort_page.py": "e72da62cbb3d6955428d0a66a5d2cb8e",
+    "what_if.py": "01cb1ed7786f87a64dcdb98ed361a9ff",
+    "model_config.py": "775a9bebe3b199f523584bcb98f04322",
+    "group_stats.py": "87a336e2b5f5dd1b26118d4bb70d886c",
+    "group_page.py": "f7d43163f0047e74731c431adadab2cc",
     "load_ratings.py": "6c2865d906dc78bd2ce08eb140750993",
     "process_pages.py": "125459416cb765045ba1219144e88971",
 }

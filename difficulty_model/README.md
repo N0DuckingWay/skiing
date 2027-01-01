@@ -2,18 +2,20 @@
 
 Learns how hard a downhill run is from its terrain. The training labels are the difficulty ratings mappers gave runs in OpenStreetMap; the predictors come from the files the OSM pipeline writes (slope, size, surroundings, tags). The result is three candidate models, tested on runs they never saw, and one dashboard page with every result.
 
-**Status:** built, trained on run lines and run areas, and tested once on 2026-12-25. The parts: the settings (`model_config.py`), the steepness figures worked out from the slope samples of each run line and run area (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), a 3D page of every resort with its runs (`resort_viewer.py`, with the shapes in `resort_shapes.py`, the text of the page in `resort_page.py`, and in `what_if.py` what the page needs to rate runs as if at another resort), the script that puts the ratings into the database (`load_ratings.py`), the pages that say how it was all made (`process_pages.py`, with their words in `process_text.py`), and their tests. Runs that are mapped as an area are rated like run lines, and the results show the two apart as well as together. The 3D page shows both and counts them apart.
+**Status:** built, trained on run lines and run areas, and tested on 2026-12-25 and again on 2026-12-31, after a new training without the number of runs in a group as a predictor. The parts: the settings (`model_config.py`), the steepness figures worked out from the slope samples of each run line and run area (`sample_features.py`), the groups of neighbouring runs with each run's place in its group (`run_groups.py`), the scripts of steps 1 to 4 (`build_dataset.py`, `clean_dataset.py`, `train_models.py`, `evaluate_models.py`), the dashboard (`model_dashboard.py`), the metrics the models are judged by (`model_metrics.py`), the models themselves (`ordinal_models.py`), the choice of predictors (`variable_analysis.py`), a 3D page of every resort with its runs (`resort_viewer.py`, with the shapes in `resort_shapes.py`, the text of the page in `resort_page.py`, and in `what_if.py` what the page needs to rate runs as if at another resort), the script that puts the ratings into the database (`load_ratings.py`), the pages that say how it was all made (`process_pages.py`, with their words in `process_text.py`), and their tests. Runs that are mapped as an area are rated like run lines, and the results show the two apart as well as together. The 3D page shows both and counts them apart.
 
-**Result of the final test** (recommended model, candidate 3; "slope rule" is baseline B1, which knows only how steep a run is):
+**Result of the second test** (recommended model, candidate 2; "slope rule" is baseline B1, which knows only how steep a run is):
 
 | Test runs | Runs | Same rating | At most one class off | Slope rule, same rating |
 |---|---|---|---|---|
-| Resorts the model never saw | 5,880 | 67.0% | 98.3% | 59.9% |
-| - run lines | 5,502 | 67.6% | 98.3% | 60.5% |
-| - run areas | 378 | 59.5% | 97.6% | 51.3% |
-| New trails at resorts it knows | 3,402 | 69.2% | 98.4% | 58.6% |
+| Resorts the model never saw | 5,880 | 67.5% | 98.3% | 59.9% |
+| - run lines | 5,502 | 67.8% | 98.3% | 60.5% |
+| - run areas | 378 | 61.9% | 97.9% | 51.3% |
+| New trails at resorts it knows | 3,402 | 69.3% | 98.5% | 58.6% |
 
-The figures for run areas at new resorts are uncertain (95% interval 52% to 66%), and lowest for areas that share no ground with a run line (51.6% of 126). Adding the areas to the training made no clear difference for run lines: trained on lines alone, the same model gives 67.9% of them their rating.
+The figures for run areas at new resorts are uncertain (95% interval 54% to 68%), and lowest for areas that share no ground with a run line (55.6% of 126). Adding the areas to the training made no clear difference for run lines: trained on lines alone, the same model gives 67.6% of them their rating.
+
+The same test runs were used both times, so the second test was not a first look. In the first one, on 2026-12-25, the recommended model gave 67.0% of the runs at new resorts and 69.2% of the new trails their rating. The new figures are 0.4 and 0.1 points higher, which is within chance (95% interval of the first difference: 0.3 points lower to 1.2 points higher).
 
 ## Requirements
 Everything is in the `coding-projects` conda env: pandas, numpy, scipy, geopandas, scikit-learn, xgboost, statsmodels, joblib, plotly, jinja2 and pytest.
@@ -51,9 +53,9 @@ Run times on the full data:
 
 - Step 1: 55 s, and 2.6 GB of memory when the per-run steepness figures are remade (memory measured before there were run areas). It writes 32,862 rows (30,729 run lines and 2,133 run areas) in 937 groups, the largest with 3.8% of the runs.
 - Step 2: 11 to 16 s and 0.8 GB. It leaves 29,472 runs for modeling (20,190 for development, 5,880 in the out-of-resort test, 3,402 in the in-resort test), 1,922 of them run areas; 3,075 are only scored and 315 dropped.
-- Step 3: 25 min 35 s with `--jobs 6` and 2.5 GB.
-- Step 4: 2 min 33 s with `--jobs 6` and 1.0 GB.
-- Step 5: 3 min 34 s and 2.3 GB. It writes 125 MB.
+- Step 3: 25 min 57 s with `--jobs 6` and 2.5 GB.
+- Step 4: 2 min 27 s with `--jobs 6` and 1.0 GB.
+- Step 5: 3 min 26 s and 2.3 GB. It writes 112 MB.
 - Step 6: 7 s. The page has 9 MB.
 - Step 7: 20 s. The page has 7 MB.
 - Step 8: 10 s.
@@ -279,7 +281,7 @@ PROJ_NETWORK=ON python difficulty_model/resort_viewer.py --data-dir "/Users/zdho
 | `resorts/ratings.csv` | The class each candidate gives each run on the page; the dashboard reads it |
 | `resorts/manifest.json` | What it was built from, counts, times |
 
-**Every rating on the page is by the finished model**, so a run has the same rating with the field "Rate as if at" empty or filled with its own resort. The finished models were trained on the development runs, so these agree with their official rating more often than a run at a new resort would (run lines, candidate 3: 72.8% instead of 66.5%). The page says so under its shares and in the panel of such a run; only the test runs show how accurate a model is. How sure a prediction is and how often such predictions were right is still counted from predictions by models that had not learned from the run. The database (step 8) holds the finished model's ratings too. The dashboard rates development runs by models that had not learned from them, so its rating of a development run can differ from the page's. Its list of the largest misses shows both.
+**Every rating on the page is by the finished model**, so a run has the same rating with the field "Rate as if at" empty or filled with its own resort. The finished models were trained on the development runs, so these agree with their official rating more often than a run at a new resort would (run lines, candidate 2: 75.0% instead of 66.4%). The page says so under its shares and in the panel of such a run; only the test runs show how accurate a model is. How sure a prediction is and how often such predictions were right is still counted from predictions by models that had not learned from the run. The database (step 8) holds the finished model's ratings too. The dashboard rates development runs by models that had not learned from them, so its rating of a development run can differ from the page's. Its list of the largest misses shows both.
 
 The folder `resorts/` must stay beside the page, or the page has nothing to show. The links from and to the other three pages work as long as all four stay in one folder.
 
@@ -326,7 +328,7 @@ In the view:
 
 **Rate as if at.** The models know a run's terrain and how it compares with the runs around it. This field changes the second part:
 
-- All eleven predictors of block G are worked out as `run_groups.context_features` would with this one run added to the runs of the other resort: the number of runs, their vertical, the usual steepness and its spread, the ranks of the run, its distance from the middle, the height of its top, and whether there are too few runs to compare with. Runs move one at a time, never together.
+- All ten predictors of block G are worked out as `run_groups.context_features` would with this one run added to the runs of the other resort: their vertical, the usual steepness and its spread, the ranks of the run, its distance from the middle, the height of its top, and whether there are too few runs to compare with. Runs move one at a time, never together.
 - "Resort" means its group, as in the models: the resort and its neighbours. For two resorts of one group no run is rated differently there than here, and the page says so. A resort whose runs were all left out of the modeling can't be chosen.
 - A run keeps its height above the lowest point of its own group, not its height above sea level.
 - Everything else stays as it is: slope, length, surroundings and tags of the run.

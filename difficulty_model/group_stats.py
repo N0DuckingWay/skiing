@@ -49,7 +49,7 @@ SAME_RESORT = {  # resort name in OSM -> the resort it counts as here. Only for 
 RATING = "y"                    # the column with the official rating, which is compared like a variable
 CATEGORICAL = (*mc.BLOCKS["F"], "ctx_missing", *mc.BLOCKS["H"], *mc.BLOCKS["J"], "country",
                *mc.BLOCKS["X2"], RATING)        # variables that sort the runs into kinds; all others are numbers
-GROUP_FIGURES = ("grp_n_runs", "grp_vertical_m", "grp_slope_p90_median", "grp_slope_p90_iqr",
+GROUP_FIGURES = ("grp_vertical_m", "grp_slope_p90_median", "grp_slope_p90_iqr",
                  "ctx_missing")                 # they describe the group itself, so they differ by what the sets are
 WITHIN_GROUP_FIGURES = ("slope_p90_grp_rank", "slope_p90_grp_z", "steepest_100m_grp_rank", "length_grp_rank",
                         "vertical_grp_rank", "ele_top_rel")     # they compare a run with its group: over all ratings together

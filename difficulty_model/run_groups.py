@@ -103,6 +103,24 @@ def assign_groups(points: np.ndarray, run_index: np.ndarray, resort: pd.Series, 
                    "rebuilt": rebuilt}
 
 
+def group_sizes(df: pd.DataFrame, min_runs: int = mc.MIN_GROUP_RUNS) -> pd.Series:
+    """Count the runs each run is compared with, itself included.
+
+    Only for texts that put a rank into words ("steeper than 81% of 143 runs"). It is not in the
+    dataset, and no model knows it.
+
+    Args:
+        df: One row per run, with group_id and status. Dropped runs don't count.
+        min_runs: Groups with fewer runs are too small to compare with.
+
+    Returns:
+        The size of each run's group, with the index of df. NaN for dropped runs and for runs of
+        groups under min_runs, which have no rank either.
+    """
+    n_runs = df.loc[df["status"] != "dropped"].groupby("group_id")["group_id"].transform("size")
+    return n_runs.where(n_runs >= min_runs).reindex(df.index)
+
+
 def context_features(df: pd.DataFrame, min_runs: int = mc.MIN_GROUP_RUNS) -> pd.DataFrame:
     """Compare every run with the other runs of its group (block G).
 
@@ -115,9 +133,8 @@ def context_features(df: pd.DataFrame, min_runs: int = mc.MIN_GROUP_RUNS) -> pd.
         min_runs: Groups with fewer runs are too small to compare with.
 
     Returns:
-        The columns of block G, with the index of df. About the group: grp_n_runs,
-        grp_vertical_m (its lowest to its highest point), grp_slope_p90_median and
-        grp_slope_p90_iqr (75th minus 25th percentile of slope_p90_deg). About the run within
+        The columns of block G, with the index of df. About the group: grp_vertical_m (its
+        lowest to its highest point), grp_slope_p90_median and grp_slope_p90_iqr (75th minus 25th percentile of slope_p90_deg). About the run within
         it: *_grp_rank (percentile rank, 1 = the highest value of the group), slope_p90_grp_z
         (distance from the group's median in standard deviations, estimated from the quartiles
         and limited to GROUP_Z_LIMIT either way) and ele_top_rel (height of the run's top: 0 =
@@ -133,7 +150,6 @@ def context_features(df: pd.DataFrame, min_runs: int = mc.MIN_GROUP_RUNS) -> pd.
     iqr = slope.transform("quantile", 0.75) - slope.transform("quantile", 0.25)
     z = (df["slope_p90_deg"] - median) / (iqr / mc.IQR_PER_SD)
     out = pd.DataFrame({
-        "grp_n_runs": n_runs,
         "grp_vertical_m": vertical,
         "grp_slope_p90_median": median,
         "grp_slope_p90_iqr": iqr,

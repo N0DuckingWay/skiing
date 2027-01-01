@@ -2323,10 +2323,10 @@ def test_note_on_resorts_names_only_what_a_candidate_uses(art):
     for model, family in md.candidate_families(art).items():
         assert (md.model_name(art, model) in note) == (mc.FAMILY_LISTS[family] == "tree")
     assert "same for every run of a resort" in note
-    lists["linear"]["columns"] = lists["linear"]["columns"] + ["grp_n_runs"]
+    lists["linear"]["columns"] = lists["linear"]["columns"] + ["grp_slope_p90_iqr"]
     note = md.resort_note(art | {"feature_spec": art["feature_spec"] | lists})
     first, second = re.search(r"Candidate 1 \(F1\) uses ([^;]+); ([^.]+)\.", note).groups()
-    assert first == "grp_n_runs" and "grp_vertical_m" in second and "grp_n_runs" not in second
+    assert first == "grp_slope_p90_iqr" and "grp_vertical_m" in second and "grp_slope_p90_iqr" not in second
 
 
 # ---------------------------------------------------------------- the candidates against the simple rules

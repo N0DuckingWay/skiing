@@ -34,6 +34,7 @@ import model_config as mc  # noqa: E402
 import model_dashboard as md  # noqa: E402
 import model_metrics as mm  # noqa: E402
 import resort_viewer as rv  # noqa: E402
+import run_groups as rg  # noqa: E402
 import train_models as tm  # noqa: E402
 import what_if as wi  # noqa: E402
 from conftest import CANDS, SMALL_FAMILIES, SPEC, fit_small, make_model_frame  # noqa: E402
@@ -389,7 +390,10 @@ def test_run_areas_in_the_dataset_change_nothing_about_the_lines(tmp_path, state
     table = pd.read_csv(path)
     table[table["is_area"] == 0].to_csv(tmp_path / "lines.csv", index=False)
     alone = rv.read_runs(tmp_path / "lines.csv", quick=False, opened=opened)
-    pd.testing.assert_frame_equal(own, alone, check_dtype=False)        # whole numbers may have become 1.0 beside a gap
+    size = "group_size"                         # the one figure that counts areas too
+    assert own[size].max() == 9 and alone[size].isna().all()
+    # check_dtype: whole numbers may have become 1.0 beside a gap.
+    pd.testing.assert_frame_equal(own.drop(columns=size), alone.drop(columns=size), check_dtype=False)
 
 
 @pytest.mark.parametrize("state", ["closed", "crashed", "refrozen", "open"])
@@ -814,7 +818,8 @@ def test_the_files_hold_what_the_schema_says(tmp_path):
     assert set(lift) == {"k", "n", "t", "l"} and (lift["n"], lift["t"]) == ("Big Chair", "chair_lift")
     assert runs["w2"]["m"] == ["w2", "w202"] and runs["w1"]["m"] is None
     assert [key for key, run in runs.items() if "mixed_sources" in run["w"]] == ["w2"] and "mixed_sources" in index["warnings"]
-    row = mc.read_table(data_dir / "model" / "difficulty_model_data.csv").set_index("osm_key").loc["w1"]
+    table = mc.read_table(data_dir / "model" / "difficulty_model_data.csv")
+    row = table.assign(group_size=rg.group_sizes(table)).set_index("osm_key").loc["w1"]
     columns = [figure["column"] for figure in index["figures"]]
     for column, value in zip(columns, runs["w1"]["f"], strict=True):
         if pd.isna(row[column]):
@@ -852,7 +857,7 @@ def test_every_run_with_a_prediction_can_be_rated_at_another_resort(tmp_path):
     assert {run["kind"] for run in rated} >= {"dev", "test_out"}
     assert all(run["wi"]["here"]["c"] == run["c"] and run["wi"]["here"]["p"] == run["p"] for run in rated)
     assert [own["movable"] for own in index["models"]] == [True] * 3
-    assert [own["column"] for own in index["group_figures"]] == mc.BLOCKS["G"]
+    assert [own["column"] for own in index["group_figures"]] == ["group_size", *mc.BLOCKS["G"]]
     assert {entry["group"] for entry in index["resorts"]} == {"g0", "g1", "g2"} == set(shared["groups"])
     assert all(entry["comparable"] for entry in index["resorts"])
 

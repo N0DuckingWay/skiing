@@ -74,8 +74,8 @@ CATEGORY_WORDS = {  # categorical variable -> its values, in the order of the sl
 YES_NO = {0: "no", 1: "yes"}            # the values of all other categorical variables
 UNITS = {"_deg": "degrees", "_pct": "%", "_m": "m"}     # end of a column name -> unit of its values
 OTHER_UNITS = {"lat": "degrees", "lon": "degrees", "grp_slope_p90_median": "degrees", "grp_slope_p90_iqr": "degrees",
-               "grp_n_runs": "runs", "n_parts": "parts"}
-COUNTED = ("runs", "parts")             # units of whole things
+               "n_parts": "parts"}
+COUNTED = ("parts",)                    # units of whole things
 MEASURES = {  # measure of group_stats.compare -> its name
     "ks": "Kolmogorov-Smirnov distance D", "v": "Cramér's V", "chi2": "Pearson's chi-squared",
     "psi": "Population stability index (PSI)", "medians": "Difference of the medians"}

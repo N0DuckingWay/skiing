@@ -549,7 +549,7 @@ def test_results_of_lines_and_areas_come_right_after_those_of_all_runs(rated, mo
 
 
 def test_run_segments_count_all_runs_of_a_group():
-    """Not only those of the test set, and also where grp_n_runs is missing because the group is small."""
+    """Not only those of the test set, and also where a group is too small for block G."""
     runs = pd.DataFrame({"group_id": ["a", "b", "c", "d", "e"], "country": "US", "resort": None, "grooming_cat": "classic",
                          "lon": [-115.1, -115, -102, -82, -70], "dem_res_m": [0.91, 1.5, 5, 7, 30],
                          "length_m": [99.9, 100, 999, 1000, 2000], "is_area": 0, "area_on_line": 0, "gladed": 0,
